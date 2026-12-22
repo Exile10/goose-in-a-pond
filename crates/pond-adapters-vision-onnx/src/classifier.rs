@@ -11,12 +11,11 @@ use pond_core::user_data::ports::vision::VisionClassifier;
 use pond_onnx_accel::{AcceleratedSession, ModelSpec};
 
 use crate::decode::{decode_yolox, nms, RawDetection};
-use crate::labels::coco_to_giap_label;
+use crate::labels::ClassSet;
 use crate::preprocess::letterbox_bgr_chw;
 
 /// YOLOX-Nano's released input resolution.
 const INPUT_SIZE: usize = 416;
-const NUM_CLASSES: usize = 80;
 /// Pre-NMS score floor; the pipeline's `MIN_CLASSIFIER_CONFIDENCE` gates on top.
 const SCORE_THRESH: f32 = 0.25;
 const IOU_THRESH: f32 = 0.45;
@@ -64,25 +63,27 @@ impl OnnxVisionClassifier {
         tokio::task::spawn_blocking(move || -> Result<Vec<DetectedObject>> {
             let input = letterbox_bgr_chw(&frame, INPUT_SIZE)?;
             let tensor = Tensor::from_array(input)?;
-            let raw = session.run(|sess| {
+            let (classes, raw) = session.run(|sess| {
                 let outputs = sess
                     .run(ort::inputs![tensor])
                     .context("vision classifier inference failed")?;
-                // Single output: [1, N, 85] raw predictions.
+                // Single output: [1, N, 5 + classes] raw predictions.
                 let (_name, value) = outputs
                     .iter()
                     .next()
                     .ok_or_else(|| anyhow!("vision model produced no outputs"))?;
-                let (_shape, data) = value
+                let (shape, data) = value
                     .try_extract_tensor::<f32>()
                     .context("failed to extract vision model output tensor")?;
-                Ok(decode_yolox(data, NUM_CLASSES, INPUT_SIZE, SCORE_THRESH))
+                let classes = ClassSet::from_output_shape(shape)?;
+                let raw = decode_yolox(data, classes.len(), INPUT_SIZE, SCORE_THRESH);
+                Ok((classes, raw))
             })?;
             let scale = letterbox_scale(&frame, INPUT_SIZE);
             Ok(nms(raw, IOU_THRESH)
                 .into_iter()
                 .filter_map(|det| {
-                    let label = coco_to_giap_label(det.class_idx)?;
+                    let label = classes.label(det.class_idx)?;
                     Some(DetectedObject {
                         label: label.to_string(),
                         confidence: det.score as f64,

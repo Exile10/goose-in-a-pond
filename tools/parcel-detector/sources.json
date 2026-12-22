@@ -13,6 +13,30 @@
     "by_hand": true
   },
   {
+    "name": "package-at-front-door",
+    "title": "package at front door (Roboflow Universe)",
+    "licence": "MIT",
+    "attribution": "package detection, package at front door, https://universe.roboflow.com/package-detection/package-at-front-door",
+    "url": "https://universe.roboflow.com/package-detection/package-at-front-door/dataset/2",
+    "checked": "2026-12-22",
+    "parcel_labels": [
+      "package"
+    ],
+    "by_hand": true
+  },
+  {
+    "name": "smartdoorbell-parcels",
+    "title": "Parcels (SmartDoorBell, Roboflow Universe)",
+    "licence": "CC-BY-4.0",
+    "attribution": "SmartDoorBell, Parcels, https://universe.roboflow.com/smartdoorbell/parcels-xybfq",
+    "url": "https://universe.roboflow.com/smartdoorbell/parcels-xybfq/dataset/1",
+    "checked": "2026-12-22",
+    "parcel_labels": [
+      "parcel"
+    ],
+    "by_hand": true
+  },
+  {
     "name": "parcel2d-real",
     "title": "Parcel2D Real (FZI / KIT)",
     "licence": "CC-BY-4.0",

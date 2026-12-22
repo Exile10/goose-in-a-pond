@@ -11,7 +11,17 @@ from pathlib import Path
 
 from PIL import Image
 
-from . import NUM_CLASSES, PARCEL_CLASS, coco, evaluate, fetch, records, split, synth
+from . import (
+    NUM_CLASSES,
+    PARCEL_CLASS,
+    coco,
+    evaluate,
+    fetch,
+    openimages,
+    records,
+    split,
+    synth,
+)
 from .teacher import COCO_CLASSES, Detector
 
 HERE = Path(__file__).resolve().parent.parent
@@ -28,6 +38,20 @@ def fetch_sources(args: argparse.Namespace) -> int:
             failed += 1
             print(f"not fetched: {error}", file=sys.stderr)
     return 1 if failed else 0
+
+
+def fetch_open_images(args: argparse.Namespace) -> int:
+    chosen = openimages.photos(args.data, args.negatives, args.seed)
+    boxed = sum(bool(photo.boxes) for photo in chosen)
+    print(f"{openimages.SOURCE}: {boxed} photos with boxes, {len(chosen) - boxed} without")
+    if args.count_only:
+        return 0
+    found, missed = openimages.fetch(chosen, args.data)
+    records.write(found, args.data / f"{openimages.SOURCE}.jsonl")
+    for reason in missed:
+        print(f"not fetched: {reason}", file=sys.stderr)
+    print(f"{openimages.SOURCE}: {len(found)} photos fetched, {len(missed)} left out")
+    return 0 if found else 1
 
 
 def _synthesise(real: list[records.ImageRecord], out: Path, each: int, seed: int) -> list[records.ImageRecord]:
@@ -54,6 +78,11 @@ def build(args: argparse.Namespace) -> int:
             everything += coco.read(source, folder)
         else:
             print(f"{source.name}: not fetched, left out", file=sys.stderr)
+    listed = args.data / f"{openimages.SOURCE}.jsonl"
+    if listed.is_file():
+        everything += records.read(listed)
+    else:
+        print(f"{openimages.SOURCE}: not fetched, left out", file=sys.stderr)
     if args.backgrounds:
         everything += records.read(args.backgrounds)
     if not everything:
@@ -97,6 +126,11 @@ def main(argv: list[str] | None = None) -> int:
     step = commands.add_parser("fetch", help="download the licensed sources")
     step.add_argument("--sources", type=Path, default=HERE / "sources.json")
     step.set_defaults(run=fetch_sources)
+    step = commands.add_parser("fetch-open-images", help="download photos of boxes, and of bags and doors without any")
+    step.add_argument("--negatives", type=int, default=1500, help="photos without a box from each part")
+    step.add_argument("--seed", type=int, default=1)
+    step.add_argument("--count-only", action="store_true", help="download the lists, say how many photos match, and stop")
+    step.set_defaults(run=fetch_open_images)
     step = commands.add_parser("build", help="make the train, val and test splits")
     step.add_argument("--sources", type=Path, default=HERE / "sources.json")
     step.add_argument("--teacher", type=Path, required=True, help="the current YOLOX-Nano, as ONNX")

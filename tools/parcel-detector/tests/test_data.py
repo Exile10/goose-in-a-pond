@@ -24,7 +24,7 @@ def record(location: str, kind: str = "real", **changes) -> records.ImageRecord:
 
 
 def test_every_listed_source_carries_an_allowed_licence():
-    assert len(fetch.load(ROOT / "sources.json")) == 3
+    assert len(fetch.load(ROOT / "sources.json")) == 5
 
 
 @pytest.mark.parametrize("licence", ["CC-BY-NC-SA-4.0", "CC-BY-SA-4.0", "GPL-3.0", "", "unknown"])

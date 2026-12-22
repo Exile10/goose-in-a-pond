@@ -2,5 +2,6 @@
   "parcel_recall_min": 0.85,
   "false_per_thousand_negatives_max": 5.0,
   "person_recall_drop_max": 0.02,
-  "group_parcel_recall_min": 0.7
+  "group_parcel_recall_min": 0.7,
+  "group_parcels_min": 10
 }

@@ -55,12 +55,12 @@ def match(truth: list[Box], predicted: list[Box], cls: int, threshold: float = 0
 
 
 def score(records: list[ImageRecord], predictions: dict[str, list[Box]], cls: int) -> dict[str, Counts]:
-    """Counts per location group, plus the overall total under "*"."""
+    """Counts per location group and per source, plus the overall total under "*"."""
     groups: dict[str, Counts] = defaultdict(Counts)
     for record in records:
         found, missed, false = match(list(record.boxes), predictions.get(record.path, []), cls)
         negative = not any(b.cls == cls for b in record.boxes)
-        for key in (record.location, "*"):
+        for key in {record.location, f"source {record.source}", "*"}:
             c = groups[key]
             c.found += found
             c.missed += missed
@@ -77,6 +77,9 @@ class Gate:
     false_per_thousand_negatives_max: float
     person_recall_drop_max: float
     group_parcel_recall_min: float
+    #: Fewer labelled parcels than this say nothing about a group: one web photo is a group of its
+    #: own, and a single miss in it would refuse every model.
+    group_parcels_min: int
 
     @classmethod
     def load(cls, path: Path) -> Gate:
@@ -104,7 +107,7 @@ def verdict(gate: Gate, parcels: dict[str, Counts], people: dict[str, Counts],
     if drop > gate.person_recall_drop_max:
         reasons.append(f"person recall fell {drop:.3f} below the teacher's, over {gate.person_recall_drop_max}")
     for group, counts in sorted(parcels.items()):
-        if group != "*" and counts.labelled and counts.recall < gate.group_parcel_recall_min:
+        if group != "*" and counts.labelled >= gate.group_parcels_min and counts.recall < gate.group_parcel_recall_min:
             reasons.append(f"group {group}: parcel recall {counts.recall:.3f} is under {gate.group_parcel_recall_min}")
     return reasons
 

@@ -31,21 +31,35 @@ COCO proxy stays.
 ## Data
 
 Every image carries a record: its source, licence (SPDX), attribution, and **location group**, the
-scene it was taken in. A source whose licence is not on the allowlist (`CC0-1.0`, `CC-BY-4.0`,
-`Apache-2.0`, `MIT`) is refused before anything is downloaded; share-alike and non-commercial
+scene it was taken in. A source whose licence is not on the allowlist (`CC0-1.0`, `CC-BY-2.0`,
+`CC-BY-4.0`, `Apache-2.0`, `MIT`) is refused before anything is downloaded; share-alike and non-commercial
 licences are left out, since the model ships in a product. `ATTRIBUTION.md` is generated from the
 records, as CC BY requires.
 
-Sources checked on 2026-12-17, and listed in `sources.json` unless noted:
+Sources checked on 2026-12-17 and 2026-12-22, and listed in `sources.json` unless noted:
 
 | Source | Licence | What it adds |
 |---|---|---|
 | Roboflow "Packages" | CC0-1.0 | 26 real photos of parcels at apartment and house doors; downloaded by hand |
+| "package at front door" (Roboflow Universe) | MIT | 1,293 photos of parcels at front doors, night frames and couriers included; needs a free Roboflow key |
+| SmartDoorBell "Parcels" (Roboflow Universe) | CC-BY-4.0 | About 1,480 doorbell photos of parcels and people; needs a free Roboflow key |
+| Open Images, validation and test parts (`parceldet/openimages.py`) | CC-BY-2.0 per photo, labels CC-BY-4.0 | Real photos of boxes in many scenes, and photos of backpacks, handbags, doors, porches and stairs that a person checked and found no box in |
 | Parcel2D Real (FZI / KIT, Zenodo 8031971) | CC-BY-4.0 | About 400 real photos of cuboid parcels |
 | "warehouse parcel detection 4" (Roboflow Universe) | CC-BY-4.0 | 3,500 photos of parcels; needs a free Roboflow key |
 | Warehouse synthetic (Hugging Face `Mact0/warehouse-object-detection`) | CC-BY-4.0 | 6,200 rendered warehouse images with a box class; 9.8 GB, not listed yet |
 
 Left out: SCD (CC BY-NC-SA), PackDet (CC BY-NC), the QuailModel sample (CC BY-NC-SA).
+
+**Open Images** answers for negatives: the old proxy's false alarms were mostly bags, and a photo
+counts as a negative only when a person checked it for boxes, since an unlabelled photo may hold one
+nobody marked. Google does not vouch for a photo's licence, so one is taken only when its own row
+says CC BY 2.0, and its author is credited. Its "Box" also covers boxes that are not deliveries, such
+as a shoebox on a shelf; whether that costs precision is for the gate to show.
+
+**What to expect.** open-nvr trained YOLOv8n on the front-door set and the CC0 one at this same 416
+input: precision 0.97 and recall 0.80 on 26 held-out photos. YOLOv8's code is AGPL and that
+model knows only parcels, so it is a yardstick here, not a candidate. Its weak cases are ours to
+cover: two parcels side by side, padded mailers, white boxes on pale stone, and steep angles.
 
 **Synthetic parcels** fill what the real sets lack: doorsteps, hallways and porches of many kinds,
 at night and in rain. Parcels are drawn procedurally (boxes in perspective with tape and labels,
@@ -69,8 +83,9 @@ A model is released only when, on unseen location groups:
 - person recall does not fall below the teacher's by more than the tolerance (so tracking does not
   regress),
 - the test split holds parcels, people and frames without a parcel (an empty one refuses), and
-- no single location group falls below the per-group floor, so one kind of scene cannot hide behind
-  an average.
+- no source, and no location group with at least `group_parcels_min` parcels, falls below the
+  per-group floor, so one kind of scene cannot hide behind an average. A smaller group says nothing:
+  a web photo is a group of its own, and one miss in it would refuse every model.
 
 The numbers live in `tools/parcel-detector/gate.json`, and the report records each group's result.
 
@@ -87,8 +102,9 @@ The result is exported to ONNX at 416 x 416 and checked against the gate before 
 | Source manifest, licence allowlist, checked download, per-image records, attribution | Built (`tools/parcel-detector`) |
 | Location-grouped split | Built |
 | Synthetic parcels and hard negatives | Built (procedural, 2D); a Blender renderer is a later option |
-| Parcel-free doorstep backgrounds to draw on | **Not chosen**: a permissive public set is still to be picked; without it the synthetic step has little to work with |
+| Parcel-free backgrounds and real negatives | Chosen and built: Open Images photos of doors, porches, stairs and bags checked to hold no box; not downloaded yet |
 | Teacher labels from YOLOX-Nano | Built |
 | Evaluation by location group and the release gate | Built |
 | Training and ONNX export | Not built; no dataset has been downloaded and no model trained |
-| The Pond side: 81-class label map, consent download, model choice | Not built |
+| The Pond side: reading a model with a parcel class | Built: the class count is read from the model's output, and bags stop standing in for parcels when it has the class |
+| The Pond side: consent download, model choice | Not built |

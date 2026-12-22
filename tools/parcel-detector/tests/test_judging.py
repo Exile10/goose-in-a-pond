@@ -1,3 +1,4 @@
+import dataclasses
 from pathlib import Path
 
 import numpy as np
@@ -39,10 +40,23 @@ def test_an_empty_test_split_is_a_refusal():
 
 
 def test_a_weak_scene_cannot_hide_behind_the_average():
-    images = [image(f"d{i}", "door", PARCEL, PERSON) for i in range(19)] + [image("p", "porch", PARCEL)]
-    images.append(image("n", "yard"))
-    predicted = {i.path: list(i.boxes) for i in images} | {"p": []}
+    porch = [image(f"p{i}", "porch", PARCEL) for i in range(10)]
+    images = [image(f"d{i}", "door", PARCEL, PERSON) for i in range(90)] + porch + [image("n", "yard")]
+    predicted = {i.path: list(i.boxes) for i in images} | {i.path: [] for i in porch}
     assert judged(images, predicted) == ["group porch: parcel recall 0.000 is under 0.7"]
+
+
+def test_one_miss_in_a_photo_that_is_its_own_scene_does_not_refuse_the_model():
+    images = [image(f"d{i}", f"photo-{i}", PARCEL, PERSON) for i in range(40)] + [image("n", "yard")]
+    predicted = {i.path: list(i.boxes) for i in images} | {"d0": [PERSON]}
+    assert judged(images, predicted) == []
+
+
+def test_a_weak_source_cannot_hide_behind_the_average():
+    images = [image(f"d{i}", f"photo-{i}", PARCEL, PERSON) for i in range(90)] + [image("n", "yard")]
+    weak = [dataclasses.replace(image(f"w{i}", f"weak-{i}", PARCEL), source="hallways") for i in range(10)]
+    predicted = {i.path: list(i.boxes) for i in images} | {i.path: [] for i in weak}
+    assert judged(images + weak, predicted) == ["group source hallways: parcel recall 0.000 is under 0.7"]
 
 
 def test_false_parcels_are_counted_against_the_frames_that_hold_none():
