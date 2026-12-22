@@ -11,7 +11,7 @@ Verified against code 2026-08-03.
 > outside the phase list: `language` is collected at onboarding but never written to
 > `profiles.preferences` (section 4b), and what sections 4f and 4g still list. The conversation list
 > and the chat routes were closed 2026-11-05 (section 4f); what one member may change of another's,
-> 2026-12-22 (section 4g).
+> 2026-12-22 (sections 4g and 4h).
 > Programme summary: [checklist section 0](./00-checklist.md).
 
 ---
@@ -958,8 +958,8 @@ from 13 to 4.
   a guest's own conversation from one a deleted member left needs a session's device recorded.
 - Schedules have no owner. Until they do, a schedule on a pond of two members runs without personal
   memories.
-- A member's `forget`, and a long task's step, which holds the whole `giap-memory` group, can delete
-  a household memory. Whether any member may is a decision, not a bug.
+- A member's `forget`, and a long task's step, which holds the whole `giap-memory` group, could delete
+  a household memory. Closed in section 4h: only the owner may.
 
 ## 4g. What belongs to a member is changed by them or the owner (2026-12-22)
 
@@ -1001,8 +1001,52 @@ unlinked tablet. All five fail on the code before this change. Not yet run on ha
 
 - `refuse_another_members_session` counts the session's own identity as evidence, so an unlinked
   phone that knows another member's session id can continue it on the chat routes.
-- Any member may delete a household memory. Decided 2026-12-22: only the owner may. Not built.
 - Section 4f's conversations with no owner, and schedules with none.
+
+## 4h. Every route says who it is for (2026-12-22)
+
+4g fixed the routes somebody had noticed. Nothing stopped the next one from forgetting to ask, and
+of the router's 494 routes 190 had handlers that never looked at the caller.
+
+### What the pond did
+
+- Any paired device read the logs, live, as rows or as a file. They hold every member's day.
+- A guest could register an extension, which runs a command on the pond; set or delete stored keys;
+  rewrite prompts, instructions and skills; delete models; trust a mesh peer; and empty the
+  household's event log.
+- Anyone who knew a session id read that conversation's per-turn figures.
+- Any member could delete a memory the household shares, from the phone or by asking Goose.
+
+### What changed
+
+- `audience.rs` lists the routes for the owner and those for any member but a guest, and refuses
+  everyone else in front of the handlers. Its tests list the rest: routes whose handler checks the
+  caller, and routes for anyone paired. A route in no list, or in two, fails
+  `every_route_names_its_audience`. A route said to check the caller whose handler never takes one
+  fails `a_handler_said_to_check_the_caller_takes_the_caller`; that proves it can look, not that it
+  looks correctly.
+- The logs and a test Pond's debug switch are the owner's (decided 2026-12-22).
+- A memory with no member is deleted only by the owner, over HTTP and through `forget_memory`
+  (decided 2026-12-22). A member still deletes their own.
+- A session's telemetry follows the conversation's own rule, so another member's reads as missing.
+- Refusals are logged as `route_refused` and `shared_memory_delete_refused`, with the device.
+
+In a home of several members, a phone or dashboard linked to nobody counts as a guest here. The
+pond's own screen does not: it acts as the primary member. Deleting that member empties the setting,
+which `scripts/live-test.sh` found; the screen then keeps the owner's permissions, or nobody there
+could set the household up again, but it is nobody, so it reads and changes no member's own data.
+
+### Tests
+
+`pond-api` `route_audiences.rs`, through the router with an owner, a member, a guest and an unlinked
+tablet, and `pond-mcp-server` `only_the_owner_has_a_shared_memory_forgotten`. Not yet run on
+hardware.
+
+### Still open
+
+- Any member may still reword or re-tier a shared memory, which can empty it of its meaning.
+- Every paired device, a guest's included, reads the household's event log (`GET /activity`), and
+  creates and changes schedules and rules until those have owners.
 
 ---
 

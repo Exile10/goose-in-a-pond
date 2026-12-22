@@ -29,6 +29,10 @@ pub const REASON_OWNER_ONLY_REMOTE_ACCESS: &str =
 pub const REASON_OWNER_ONLY_RESET: &str = "only the owner may reset this Pond";
 pub const REASON_OWNER_ONLY_ROLES: &str =
     "only the owner may change a household member's role or device access";
+pub const REASON_OWNER_ONLY_LOGS: &str = "only the owner may read this Pond's logs";
+pub const REASON_OWNER_ONLY_SHARED_MEMORY: &str =
+    "only the owner may delete a memory the whole household shares";
+pub const REASON_NOT_FOR_GUESTS: &str = "a guest may not change how this household is set up";
 pub const REASON_NOT_THEIR_OWN: &str = "only this member or the owner may see or change their data";
 pub const REASON_GUEST_DEVICE_NOT_ALLOWED: &str =
     "this guest has not been given access to this device";
@@ -73,6 +77,29 @@ pub fn may_manage_member(is_self: bool, role: Option<Role>) -> PermissionDecisio
         PermissionDecision::Allowed
     } else {
         owner_only(role, REASON_NOT_THEIR_OWN)
+    }
+}
+
+/// The logs hold every member's day, whoever they are about.
+pub fn may_read_logs(role: Option<Role>) -> PermissionDecision {
+    owner_only(role, REASON_OWNER_ONLY_LOGS)
+}
+
+/// A memory with no member is everyone's, so losing it is the owner's call. Members still delete
+/// their own.
+pub fn may_delete_shared_memory(role: Option<Role>) -> PermissionDecision {
+    owner_only(role, REASON_OWNER_ONLY_SHARED_MEMORY)
+}
+
+/// Extensions, keys, models, rooms, skills and prompts: any member's to change, never a guest's or
+/// a caller's linked to nobody in a home of several.
+pub fn may_change_household(role: Option<Role>) -> PermissionDecision {
+    match role {
+        Some(Role::Owner | Role::Member | Role::Developer) => PermissionDecision::Allowed,
+        Some(Role::Guest) | None => PermissionDecision::Denied {
+            reason: REASON_NOT_FOR_GUESTS,
+            grantable_by: Role::Owner,
+        },
     }
 }
 
@@ -137,6 +164,30 @@ mod tests {
             None,
         ] {
             denied_with(may_remove_device(role), REASON_OWNER_ONLY_REMOVE);
+        }
+    }
+
+    #[test]
+    fn the_logs_and_shared_memories_are_the_owners_and_the_setup_is_not_a_guests() {
+        allowed(may_read_logs(Some(Role::Owner)));
+        allowed(may_delete_shared_memory(Some(Role::Owner)));
+        for role in [
+            Some(Role::Member),
+            Some(Role::Guest),
+            Some(Role::Developer),
+            None,
+        ] {
+            denied_with(may_read_logs(role), REASON_OWNER_ONLY_LOGS);
+            denied_with(
+                may_delete_shared_memory(role),
+                REASON_OWNER_ONLY_SHARED_MEMORY,
+            );
+        }
+        for role in [Role::Owner, Role::Member, Role::Developer] {
+            allowed(may_change_household(Some(role)));
+        }
+        for role in [Some(Role::Guest), None] {
+            denied_with(may_change_household(role), REASON_NOT_FOR_GUESTS);
         }
     }
 

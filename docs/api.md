@@ -132,7 +132,10 @@ caller's own device routes. The rest of the API waits for onboarding.
 
 ### Checks inside handlers
 
-The route summary's "Also" column names these.
+The route summary's "Also" column names these. Every route is also in one list of
+`crates/pond-api/src/audience.rs` or its tests: the owner's, any member's but a guest's, one whose
+handler checks the caller, or anyone paired. The first two are enforced in front of the handlers,
+and a test fails for a route in none of the lists.
 
 | Check | Rule | Refusal |
 |---|---|---|
@@ -148,6 +151,9 @@ The route summary's "Also" column names these.
 | run owner | Only the device that started the run; unknown and not-yours are the same `404` | `404 unknown run` |
 | internal | The internal extension token as the bearer | `401` |
 | self or owner | The caller is the member named, or the owner; the pond's own screen acts as the main member, and in a household of one an unlinked caller is that member (`member_access::require_manages`) | `403` naming the owner |
+| owner | The caller's member is the owner, or the caller is the pond's own screen, acting as the main member or while none is set (`audience::enforce`, or the handler where a rule needs more than the route) | `403` naming the owner |
+| not a guest | Any member but a guest. A caller linked to nobody counts as a guest, unless the household is one person (`audience::enforce`) | `403` naming the owner |
+| owner if shared | A memory with no member is the household's, and only the owner deletes it | `403` naming the owner |
 | own chat | The conversation is the caller's own member's or nobody's. The device it was started on may change it too, but not say whose it is (`member_access::require_session`) | `404`, as for a missing conversation |
 | scoped | Results are scoped to the member the caller resolves to (`session_id` query plus the caller's device) | narrower results, or `403` for a write |
 | consent | The stored `cameras_enabled` setting is on, read on every request (`camera::require_camera_consent`) | `403 {"reason": "cameras_disabled"}` |
@@ -202,7 +208,7 @@ The route summary's "Also" column names these.
 | GET | /weather | token +onb | | Weather widget data |
 | GET | /usage/summary | token +onb | | Token usage across all sessions |
 | GET | /lane | token +onb | | Background jobs and what each waits for |
-| POST | /lane/jobs/{job}/run | token +onb | | Wake one background job |
+| POST | /lane/jobs/{job}/run | token +onb | not a guest | Wake one background job |
 
 #**Where the Pond is.** A Pond has no GPS. Typed place names are geocoded to the town's centre and
 `weather_location_source` records `geocoded`; coordinates sent as coordinates record `manual`.
@@ -294,7 +300,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | POST | /sessions/{session_id}/messages/{message_id}/offer | token +onb | | Take or pass over the suggestion a message offers |
 | GET | /sessions/{session_id}/attachments/{attachment_id} | token +onb | | Raw bytes of one chat image |
 | POST | /sessions/{session_id}/compact | token +onb | own chat | Compact this session now |
-| POST | /sessions/retitle | token +onb | | Run the titling job's next pass now |
+| POST | /sessions/retitle | token +onb | not a guest | Run the titling job's next pass now |
 | POST | /sessions/{session_id}/retitle | token +onb | own chat | Retitle one session |
 
 ### Voice and audio
@@ -312,12 +318,12 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | POST | /voice/takes | token +onb | self or owner | Teach Voice Match from one recorded take |
 | GET | /voice/prints | token +onb | | Every member's Voice Match state |
 | DELETE | /voice/prints/{profile_id} | token +onb | self or owner | Forget a member's voice; their face stays |
-| POST | /voice/prints/model | token +onb | | Fetch the speaker model again |
+| POST | /voice/prints/model | token +onb | not a guest | Fetch the speaker model again |
 | GET | /voice/prints/model/file | token +onb | | The speaker model, for a phone that checks its own wake phrase |
 | POST | /voice/wake/check | token | | Whether a phone's speech segment opens with the household's wake phrase |
 | POST | /transcribe | token +onb | | Transcribe multipart audio |
 | GET | /voice/room | token +onb | | Room voice: switched on, able to listen or why not, its state, wake detector and last speaker |
-| PUT | /voice/room | token +onb | `{enabled}` | Switch room voice on or off now, saved as `voice_room_enabled` |
+| PUT | /voice/room | token +onb | `{enabled}`, not a guest | Switch room voice on or off now, saved as `voice_room_enabled` |
 | GET | /voice/room/events | token +onb | `?levels=1` | SSE: each `data:` is one NDJSON line of the room's loop (`state`, `wake`, `interrupt`, ...); `audio_level` only with `levels=1` |
 | POST | /voice/room/interrupt | token +onb | | End the room's turn in flight (204) |
 | GET | /audio/devices | token +onb | | Which microphone and speaker are in use, and why |
@@ -329,24 +335,24 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 |---|---|---|---|---|
 | GET | /models | token | | The catalog, grouped by category |
 | GET | /models/download/progress | token | | Downloads in flight and recently finished |
-| POST | /models/download/control | token | | Pause, resume or cancel a download |
-| POST | /models/{category}/{name}/download | token | | Download a catalog model |
+| POST | /models/download/control | token | not a guest | Pause, resume or cancel a download |
+| POST | /models/{category}/{name}/download | token | not a guest | Download a catalog model |
 | POST | /models/{category}/{name}/activate | token | | Assign a model to a role |
-| POST | /models/download/url | token +onb | | Download a model file from an HTTPS URL |
-| POST | /models/{category}/{name}/companions/pictures | token +onb | | Add picture support to a model |
-| POST | /models/{category}/{name}/revoke | token +onb | | Revoke a model's role |
-| DELETE | /models/{category}/{name} | token +onb | | Delete the file, keep the catalog row |
+| POST | /models/download/url | token +onb | not a guest | Download a model file from an HTTPS URL |
+| POST | /models/{category}/{name}/companions/pictures | token +onb | not a guest | Add picture support to a model |
+| POST | /models/{category}/{name}/revoke | token +onb | not a guest | Revoke a model's role |
+| DELETE | /models/{category}/{name} | token +onb | not a guest | Delete the file, keep the catalog row |
 | GET | /models/capabilities | token +onb | | The active model's capabilities |
 | GET | /models/vision-status | token +onb | | Picture support for the active chat model |
 | GET | /models/memory-status | token +onb | | The LLM memory budget |
 | GET | /models/active-roles | token +onb | | Which model holds each role |
-| POST | /models/rollback | token | | Return a role to the model that last answered |
-| POST | /models/registry/refresh | token +onb | | Refresh the catalog from upstream |
-| POST | /models/scan | token +onb | | Scan the models directory for new files |
-| POST | /models/cleanup | token +onb | | Sweep unreferenced Hugging Face cache blobs |
+| POST | /models/rollback | token | not a guest | Return a role to the model that last answered |
+| POST | /models/registry/refresh | token +onb | not a guest | Refresh the catalog from upstream |
+| POST | /models/scan | token +onb | not a guest | Scan the models directory for new files |
+| POST | /models/cleanup | token +onb | not a guest | Sweep unreferenced Hugging Face cache blobs |
 | GET | /models/disk-usage | token +onb | | Bytes per category and in the cache |
 | GET | /models/ollama | token +onb | | Ollama's local models |
-| POST | /models/ollama/pull | token +onb | | `ollama pull` a model |
+| POST | /models/ollama/pull | token +onb | not a guest | `ollama pull` a model |
 | GET | /models/search/gguf | token +onb | | Search Hugging Face for GGUF models |
 | GET | /models/search/gguf/files | token +onb | | The `.gguf` files in a Hugging Face repo |
 | GET | /models/search/llamafile | token +onb | | llamafile releases on GitHub |
@@ -392,9 +398,12 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | POST | /devices/{id}/heartbeat | token +onb | | Refresh `last_seen` |
 | POST | /devices/{id}/offline | token +onb | | Mark a device off |
 | GET | /devices/events | token | | Device state changes (SSE) |
-| POST | /devices/commission | token +onb | | Commission a Matter device |
+| POST | /devices/commission | token +onb | not a guest | Commission a Matter device |
 | GET | /matter/status | token +onb | | The Matter controller's state |
 | GET | /rooms | token +onb | | The household's rooms |
+| POST | /rooms | token +onb | not a guest | Add a room |
+| DELETE | /rooms/{id} | token +onb | not a guest | Remove a room |
+| PUT | /rooms/{id} | token +onb | not a guest | Rename a room |
 | PUT | /rooms/{id}/guest-access | token +onb | owner | Open a room's devices to guests, or close them |
 
 ### Sensors, camera and rules
@@ -414,7 +423,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | GET | /camera/{camera_id}/stream | token +onb | `?token=`, consent | A camera as MJPEG |
 | GET | /vision/status | token +onb | | What the camera pipeline is doing, and why when it is not |
 | GET | /vision/config | token +onb | | The vision settings as the pipeline applies them |
-| PUT | /vision/config | token +onb | | Change and save vision settings |
+| PUT | /vision/config | token +onb | not a guest | Change and save vision settings |
 | GET | /vision/events/stream | token +onb | consent | Camera events as they happen (SSE) |
 | GET | /rules | token +onb | | Every sensor rule |
 | POST | /rules | token +onb | | Create a sensor rule |
@@ -446,10 +455,10 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | GET | /memories | token +onb | | The 50 most recent memories |
 | POST | /memories | token +onb | | Save a memory |
 | PUT | /memories/{id} | token +onb | | Reword or re-tier a memory |
-| DELETE | /memories/{id} | token +onb | | Delete a memory |
+| DELETE | /memories/{id} | token +onb | scoped, owner if shared | Delete a memory |
 | GET | /memories/extraction-status | token +onb | | What the extraction engine is doing |
-| POST | /memory/consolidate | token +onb | | Run consolidation (SSE) |
-| POST | /memory/consolidate/stop | token +onb | | Stop consolidation |
+| POST | /memory/consolidate | token +onb | not a guest | Run consolidation (SSE) |
+| POST | /memory/consolidate/stop | token +onb | not a guest | Stop consolidation |
 | GET | /reminders | token +onb | scoped | Pending reminders |
 | POST | /reminders/{id}/dismiss | token +onb | scoped | Dismiss a reminder |
 | GET | /suggestions | token +onb | scoped | What the household might want to ask |
@@ -464,45 +473,48 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | GET | /context/sources | token +onb | scoped | Sources this caller may see |
 | POST | /context/sources | token +onb | scoped | Connect a source |
 | DELETE | /context/sources/{id} | token +onb | scoped | Disconnect a source |
-| POST | /context/sync | token +onb | | Pull every connected account now |
+| POST | /context/sync | token +onb | not a guest | Pull every connected account now |
 | GET | /context/items | token +onb | scoped | What the pond has read, keyword search |
 | GET | /context/index/health | token +onb | | The vector index's coverage |
-| POST | /context/index/rebuild | token +onb | | Empty the index for the sweep to refill |
+| POST | /context/index/rebuild | token +onb | not a guest | Empty the index for the sweep to refill |
 
 ### Activity, logs and telemetry
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
 | GET | /activity | token +onb | | Recent events, newest first |
-| DELETE | /activity | token +onb | | Clear the event log, or a filtered part |
+| DELETE | /activity | token +onb | not a guest | Clear the event log, or a filtered part |
 | GET | /activity/summary | token +onb | | Per-category counts |
-| GET | /security/policy-report | token +onb | | What the policy would deny under enforcement |
-| GET | /logs | token +onb | | Recent `event_log` rows |
-| GET | /logs/export | token +onb | | The event log as CSV |
+| GET | /security/policy-report | token +onb | not a guest | What the policy would deny under enforcement |
+| GET | /logs | token +onb | owner | Recent `event_log` rows |
+| GET | /logs/export | token +onb | owner | The event log as CSV |
+| GET | /logs/stream | token +onb | owner | The log, live (SSE) |
 | GET | /developer/debug | token +onb | | Whether this is a test Pond, and its debug switch |
-| PUT | /developer/debug | token +onb | | Turn a test Pond's debug switch on or off |
-| GET | /telemetry/turns | token +onb | | Per-turn metrics for a session |
-| GET | /telemetry/summary | token +onb | | Aggregated metrics for a session |
+| PUT | /developer/debug | token +onb | owner | Turn a test Pond's debug switch on or off |
+| GET | /telemetry/turns | token +onb | own chat | Per-turn metrics for a session |
+| GET | /telemetry/summary | token +onb | own chat | Aggregated metrics for a session |
 
 ### Extensions, marketplace, secrets and sign-in
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
 | GET | /extensions | token +onb | | Active MCP extensions |
-| POST | /extensions | token +onb | | Register an extension |
-| PATCH | /extensions/{name} | token +onb | | Enable or disable |
-| DELETE | /extensions/{name} | token +onb | | Remove with its saved config |
-| GET | /extensions/{name}/secrets | token +onb | | Secret requirements and which are set |
-| POST | /extensions/{name}/secrets | token +onb | | Set several secrets |
+| POST | /extensions | token +onb | not a guest | Register an extension |
+| PATCH | /extensions/{name} | token +onb | not a guest | Enable or disable |
+| DELETE | /extensions/{name} | token +onb | not a guest | Remove with its saved config |
+| GET | /extensions/{name}/secrets | token +onb | not a guest | Secret requirements and which are set |
+| POST | /extensions/{name}/secrets | token +onb | not a guest | Set several secrets |
 | GET | /marketplace | token +onb | | The curated extension registry |
-| POST | /marketplace/{id}/install | token +onb | | Install from the registry |
-| GET | /secrets | token +onb | | Stored secret names, never values |
-| PUT | /secrets/{key} | token +onb | | Set a secret |
-| DELETE | /secrets/{key} | token +onb | | Delete a secret |
-| GET | /secrets/{key}/exists | token +onb | | Whether a secret is set |
+| POST | /marketplace/{id}/install | token +onb | not a guest | Install from the registry |
+| POST | /browser/install | token +onb | not a guest | Fetch the pond's own page browser |
+| DELETE | /browser | token +onb | not a guest | Remove it |
+| GET | /secrets | token +onb | not a guest | Stored secret names, never values |
+| PUT | /secrets/{key} | token +onb | not a guest | Set a secret |
+| DELETE | /secrets/{key} | token +onb | not a guest | Delete a secret |
+| GET | /secrets/{key}/exists | token +onb | not a guest | Whether a secret is set |
 | GET | /web-search | token +onb | | Web search provider and key status |
-| PUT | /web-search/key | token +onb | | Check and store a Brave key |
-| DELETE | /web-search/key | token +onb | | Remove the key |
+| PUT | /web-search/key | token +onb | not a guest | Check and store a Brave key |
+| DELETE | /web-search/key | token +onb | not a guest | Remove the key |
 | GET | /oauth/providers | token +onb | | Supported sign-in providers |
 | POST | /oauth/authorize | token +onb | | Start a PKCE sign-in |
 | GET | /oauth/callback | open +onb | | The provider's redirect target |
@@ -518,21 +530,23 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | POST | /mcp/tools/call | token +onb | as the caller | MCP Apps `callServerTool()` |
 | GET | /mcp/resources | token +onb | | An MCP App `ui://` resource |
 | GET | /agent/extras | token +onb | | System prompt extras |
-| POST | /agent/extras | token +onb | | Create or replace an extra |
-| DELETE | /agent/extras/{key} | token +onb | | Delete an extra |
+| POST | /agent/extras | token +onb | not a guest | Create or replace an extra |
+| DELETE | /agent/extras/{key} | token +onb | not a guest | Delete an extra |
 | GET | /prompts | token +onb | | Prompt templates |
 | GET | /prompts/{name} | token +onb | | One template |
-| PUT | /prompts/{name} | token +onb | | Create or replace a template |
-| DELETE | /prompts/{name} | token +onb | | Delete a user template |
-| POST | /prompts/{name}/reset | token +onb | | Restore a built-in template |
+| PUT | /prompts/{name} | token +onb | not a guest | Create or replace a template |
+| DELETE | /prompts/{name} | token +onb | not a guest | Delete a user template |
+| POST | /prompts/{name}/reset | token +onb | not a guest | Restore a built-in template |
 | GET | /skills | token +onb | | Skills |
-| POST | /skills | token +onb | | Create a skill |
-| PUT | /skills/{id} | token +onb | | Update a skill |
-| DELETE | /skills/{id} | token +onb | | Delete a skill |
+| POST | /skills | token +onb | not a guest | Create a skill |
+| PUT | /skills/{id} | token +onb | not a guest | Update a skill |
+| DELETE | /skills/{id} | token +onb | not a guest | Delete a skill |
 | GET | /recipes | token +onb | | Recipes |
 | POST | /recipes | token +onb | | Create a recipe |
-| PUT | /recipes/{id} | token +onb | | Update a recipe |
-| DELETE | /recipes/{id} | token +onb | | Delete a recipe |
+| PUT | /recipes/{id} | token +onb | not a guest | Update a recipe |
+| DELETE | /recipes/{id} | token +onb | not a guest | Delete a recipe |
+| POST | /agents/prefills/rebuild | token +onb | not a guest | Rebuild every agent's saved prompt cache |
+| POST | /agents/{name}/prefill/rebuild | token +onb | not a guest | Rebuild one agent's |
 | POST | /recipes/{name}/run | token +onb | | Run a recipe (SSE) |
 
 ### Music player
@@ -618,8 +632,8 @@ Contract and refusals: [pond administrator](architecture/pond-administrator.md#w
 | PUT | /faces/profile/{profile_id}/threshold | token +onb | self or owner | Set the override |
 | DELETE | /faces/profile/{profile_id}/threshold | token +onb | self or owner | Clear the override |
 | GET | /faces/models | token +onb | | Face model files on disk |
-| GET | /faces/debug/pairwise | token +onb | | Pairwise similarities |
-| GET | /faces/debug/eval | token +onb | | FAR/FRR threshold sweep |
+| GET | /faces/debug/pairwise | token +onb | not a guest | Pairwise similarities |
+| GET | /faces/debug/eval | token +onb | not a guest | FAR/FRR threshold sweep |
 | DELETE | /users/{profile_id}/biometrics | token +onb | self or owner | Forget a member's biometric data |
 
 ### Mesh
@@ -628,9 +642,9 @@ Contract and refusals: [pond administrator](architecture/pond-administrator.md#w
 |---|---|---|---|---|
 | GET | /mesh/self | token +onb | | This pond's peer id and invite link |
 | GET | /mesh/peers | token +onb | | Trusted peers, connection and credit |
-| POST | /mesh/peers | token +onb | | Trust a peer |
-| DELETE | /mesh/peers/{peer_id} | token +onb | | Revoke trust |
-| POST | /mesh/peers/{peer_id}/credit | token +onb | | Top up a peer's credit |
+| POST | /mesh/peers | token +onb | not a guest | Trust a peer |
+| DELETE | /mesh/peers/{peer_id} | token +onb | not a guest | Revoke trust |
+| POST | /mesh/peers/{peer_id}/credit | token +onb | not a guest | Top up a peer's credit |
 | GET | /mesh/peers/{peer_id}/capabilities | token +onb | | A peer's capabilities, asked live |
 | GET | /mesh/settlement | token +onb | | The rate and each peer's pending usage |
 

@@ -817,7 +817,13 @@ pub fn api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             require_onboarding_complete,
         ));
 
-    public_routes.merge(protected_routes).with_state(state)
+    let routes = public_routes.merge(protected_routes);
+    routes
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::audience::enforce,
+        ))
+        .with_state(state)
 }
 
 // ───────────────────────── Web Dashboard Routes ─────────────────────
@@ -5285,8 +5291,10 @@ struct TelemetryQuery {
 /// Return per-turn telemetry metrics for a session.
 async fn get_telemetry_turns(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Query(query): Query<TelemetryQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_session(&state, &caller, &query.session_id).await?;
     let telemetry = state.telemetry.as_ref().ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -5307,8 +5315,10 @@ async fn get_telemetry_turns(
 /// Return an aggregated telemetry summary for a session.
 async fn get_telemetry_summary(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Query(query): Query<TelemetryQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_session(&state, &caller, &query.session_id).await?;
     let telemetry = state.telemetry.as_ref().ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -17381,10 +17391,10 @@ async fn memory_in_reach(
     state: &Arc<AppState>,
     principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
     id: &str,
-) -> Result<(), axum::response::Response> {
+) -> Result<pond_core::user_data::domain::memory::MemoryFragment, axum::response::Response> {
     let scope = memory_caller_scope(state, principal).await;
     match state.memory_repo.get_in_scope(id, &scope).await {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(memory)) => Ok(memory),
         Ok(None) => Err((
             StatusCode::NOT_FOUND,
             Json(json!({"error": format!("memory not found: {id}")})),
@@ -17740,13 +17750,37 @@ async fn run_lane_job(
     }
 }
 
+/// `DELETE /api/v1/memories/{id}`: a member's own, or, for the owner, one the household shares.
 async fn delete_memory(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> impl axum::response::IntoResponse {
-    if let Err(refused) = memory_in_reach(&state, principal.as_ref(), &id).await {
-        return refused;
+    use pond_core::user_data::services::household_permission::{
+        may_delete_shared_memory, PermissionDecision,
+    };
+
+    let memory = match memory_in_reach(&state, caller.principal(), &id).await {
+        Ok(memory) => memory,
+        Err(refused) => return refused,
+    };
+    if memory.profile_id.is_none() {
+        let role = crate::member_access::caller_role(&state, &caller).await;
+        if let PermissionDecision::Denied {
+            reason,
+            grantable_by,
+        } = may_delete_shared_memory(role)
+        {
+            tracing::warn!(
+                kind = "shared_memory_delete_refused",
+                memory_id = %id,
+                device = caller.device().unwrap_or("none"),
+                "a caller who is not the owner tried to delete a shared memory"
+            );
+            return permission_denied(&state, reason, grantable_by)
+                .await
+                .into_response();
+        }
     }
     match state.memory_repo.delete(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -22304,7 +22338,7 @@ async fn resolve_turn_identity(
 }
 
 /// The device the *pond* proved; every turn-resolving handler must get its device here.
-fn proven_device(
+pub(crate) fn proven_device(
     principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
 ) -> ProvenDevice {
     match principal {
@@ -22330,7 +22364,7 @@ pub(crate) async fn resolve_role(state: &Arc<AppState>, scope: &ProfileScope) ->
 /// For a handler with no chat session (device removal, settings, model activation, remote-access
 /// enrollment): resolves this caller's role from its paired device, the same trust boundary
 /// `resolve_turn_scope` uses for a turn, just without a session identity to read or persist into.
-async fn resolve_role_from_principal(
+pub(crate) async fn resolve_role_from_principal(
     state: &Arc<AppState>,
     principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
 ) -> Option<Role> {
@@ -23008,7 +23042,7 @@ async fn rebuild_context_index(
 }
 
 /// Same stand-in as [`proposal_repo`], for the device-attribution repository.
-fn device_attribution(
+pub(crate) fn device_attribution(
     state: &Arc<AppState>,
 ) -> pond_infra::sqlite_device_attribution::SqliteDeviceAttribution {
     pond_infra::sqlite_device_attribution::SqliteDeviceAttribution::new(state.db.system.clone())

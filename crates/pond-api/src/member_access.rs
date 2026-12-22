@@ -8,14 +8,17 @@ use axum::{
     http::{request::Parts, StatusCode},
     Extension, Json,
 };
+use pond_core::security::domain::proven_device::DeviceRung;
 use pond_core::security::ports::policy::Principal;
 use pond_core::security::ports::remote_access::TailnetMachine;
-use pond_core::user_data::domain::profile::ProfileScope;
+use pond_core::user_data::domain::profile::{ProfileScope, Role};
+use pond_core::user_data::ports::device_attribution::DeviceAttribution;
 use pond_core::user_data::services::household_permission::{may_manage_member, PermissionDecision};
 use serde_json::{json, Value};
 
 use crate::routes::{
-    acting_member, caller_may_read_session, on_this_host, permission_denied, resolve_role,
+    acting_member, caller_may_read_session, device_attribution, on_this_host, permission_denied,
+    proven_device, resolve_role, resolve_role_from_principal,
 };
 use crate::AppState;
 
@@ -45,8 +48,50 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
 }
 
 impl Caller {
-    fn device(&self) -> Option<&str> {
+    pub(crate) fn principal(&self) -> Option<&Extension<Principal>> {
+        self.principal.as_ref()
+    }
+
+    pub(crate) fn device(&self) -> Option<&str> {
         self.principal.as_ref()?.device_id.as_deref()
+    }
+}
+
+/// The caller's role: their device's member's, else the main member's for the pond's own screen. A
+/// caller linked to nobody has none, unless the household is one person.
+pub(crate) async fn caller_role(state: &Arc<AppState>, caller: &Caller) -> Option<Role> {
+    match acting_member(state, caller.principal.as_ref(), caller.on_host).await {
+        Some(member) => resolve_role(state, &ProfileScope::Owner(member)).await,
+        None => match resolve_role_from_principal(state, caller.principal.as_ref()).await {
+            None if own_screen_without_a_primary(state, caller).await => Some(Role::Owner),
+            role => role,
+        },
+    }
+}
+
+/// The pond's own screen while no primary member is set, as after that member is deleted. It keeps
+/// the owner's permissions, or nobody there could set the household up again; it still acts as no
+/// member, so [`manages`] gives it nobody's data. A failed read is not such a screen.
+async fn own_screen_without_a_primary(state: &Arc<AppState>, caller: &Caller) -> bool {
+    if !caller.on_host {
+        return false;
+    }
+    let device = proven_device(caller.principal.as_ref());
+    if let Some(device_id) = device.id() {
+        let read = device_attribution(state).device_profile(device_id).await;
+        match device.rung(read) {
+            DeviceRung::NoDevice | DeviceRung::Unattributed => {}
+            DeviceRung::Member(_) | DeviceRung::Unavailable(_) => return false,
+        }
+    }
+    match state.settings_repo.get().await {
+        Ok(settings) => settings
+            .primary_profile_id
+            .is_none_or(|id| id.trim().is_empty()),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the primary member; not the owner's screen");
+            false
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 mod about_me;
 mod agent_notes;
 mod anchors;
+mod audience;
 pub mod audio_devices;
 mod browser;
 mod camera;
