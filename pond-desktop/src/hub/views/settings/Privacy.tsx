@@ -184,7 +184,7 @@ export function PrivacyDetail({ go }: PrivacyDetailProps) {
     <>
       {confirmClear && (
         <ConfirmModal
-          message="This will permanently delete all conversation history. This action cannot be undone."
+          message="This will permanently delete every conversation this screen can see. Other members keep theirs. This action cannot be undone."
           onConfirm={handleClearConversations}
           onCancel={() => setConfirmClear(false)}
           busy={clearing}

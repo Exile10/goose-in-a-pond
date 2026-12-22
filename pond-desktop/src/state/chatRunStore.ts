@@ -228,7 +228,8 @@ export interface RefusedDraft {
 /** App state and dispatch from `AppContextProvider`; the module-scope driver has neither. */
 export interface ChatRunBridge {
   readonly serverOnline: boolean;
-  onSessionId(sessionId: string): void;
+  /** Null once the conversation is let go of. */
+  onSessionId(sessionId: string | null): void;
   onResponseMeta(meta: LastResponseMeta): void;
   onContextCard(card: ContextCardType): void;
 }
@@ -809,10 +810,12 @@ async function runTurn(turn: SendTurn): Promise<void> {
       );
       // Handed back, not revoked: the composer's tray renders them again.
       for (const url of previewUrls) state.ownedPreviews.delete(url);
+      // The draft says so; nothing of a conversation this screen may not read stays above it.
+      if (isMissing(e)) leaveMissingConversation([]);
       state.refusedDraft = {
         text,
         attachments,
-        message: e.message,
+        message: isMissing(e) ? NOT_HERE : e.message,
         code: refusalCode(e),
         ...(turn.deepResearch ? { deepResearch: true } : {}),
       };
@@ -1030,6 +1033,29 @@ function replaceMessages(next: Message[]): void {
   commit();
 }
 
+export const NOT_HERE =
+  "This conversation isn't available on this screen. Your next message starts a new one.";
+
+/** The pond's answer for a conversation that is gone, or that this screen may not read. */
+export function isMissing(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 404;
+}
+
+/** Let go of a conversation the pond says is not there, or every message sent in it fails again. */
+function leaveMissingConversation(left: Message[]): void {
+  console.warn("The pond has no such conversation for this screen; starting afresh");
+  state.sessionId = undefined;
+  state.bridge?.onSessionId(null);
+  replaceMessages(left);
+}
+
+const notHereMessage = (): Message => ({
+  id: ++_msgId,
+  role: "agent",
+  text: NOT_HERE,
+  error: true,
+});
+
 /** Lay down a persisted transcript, then fetch the images it refers to. */
 function replayHistory(raw: readonly SessionMessage[]): void {
   const { messages, images } = sessionMessagesToMessages(raw);
@@ -1060,7 +1086,9 @@ export async function openSession(
     if (state.sessionId !== sessionId) return;
     replayHistory(msgs ?? []);
   } catch (err) {
-    console.warn("Could not open conversation (non-fatal):", err);
+    if (isMissing(err)) {
+      if (state.sessionId === sessionId) leaveMissingConversation([notHereMessage()]);
+    } else console.warn("Could not open conversation (non-fatal):", err);
   } finally {
     state.loadingSession = false;
     commit();
@@ -1080,7 +1108,9 @@ export async function followExternalSession(sessionId: string): Promise<void> {
     if (state.sessionId !== sessionId) return;
     replayHistory(msgs ?? []);
   } catch (err) {
-    console.warn("Could not load session history (non-fatal):", err);
+    if (isMissing(err)) {
+      if (state.sessionId === sessionId) leaveMissingConversation([notHereMessage()]);
+    } else console.warn("Could not load session history (non-fatal):", err);
   }
 }
 

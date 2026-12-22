@@ -222,6 +222,11 @@ fn reminder(id: &str, about: &str, said_ago: Duration) -> CapturedReminder {
 
 // ── HTTP helpers ─────────────────────────────────────────────────────────────
 
+/// The pond's own screen: only there does a session bound as `Explicit` say who is asking.
+fn own_screen() -> axum::extract::ConnectInfo<std::net::SocketAddr> {
+    axum::extract::ConnectInfo(([127, 0, 0, 1], 40_000).into())
+}
+
 async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
     send(app, "GET", uri).await
 }
@@ -238,6 +243,7 @@ async fn send(app: &axum::Router, method: &str, uri: &str) -> (StatusCode, Value
                 .method(method)
                 .uri(uri)
                 .header("Authorization", "Bearer test-token")
+                .extension(own_screen())
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -402,9 +408,15 @@ async fn a_member(h: &Harness, name: &str) -> String {
 }
 
 async fn a_session_of(h: &Harness, id: &str, profile_id: &str) -> String {
-    use pond_core::user_data::domain::session::{IdentificationSource, SessionIdentity};
+    use pond_core::user_data::domain::session::{
+        IdentificationSource, SessionIdentity, SessionSurface,
+    };
     use pond_core::user_data::ports::session_storage::SessionStorage;
     h.storage.create_session(id.to_string()).await.unwrap();
+    h.storage
+        .mark_surface(id, SessionSurface::Pond, None)
+        .await
+        .unwrap();
     h.storage
         .set_session_identity(
             id,

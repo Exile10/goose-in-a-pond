@@ -414,8 +414,9 @@ fn every_turn_resolution_is_handed_a_device() {
         "expected exactly one `async fn resolve_turn_scope`; found {definitions}. Two \
          resolvers is two answers to whose turn it is, and the deeper one wins silently."
     );
+    // `chat`, `chat_stream_inner` (which a recipe's run goes through too) and `agent_chat_stream`.
     assert!(
-        call_sites.len() >= 4,
+        call_sites.len() >= 3,
         "only {} call sites of `resolve_turn_scope` were found in routes.rs, which is fewer \
          than the handlers that resolve a turn -- this guard has gone blind: {call_sites:#?}",
         call_sites.len()
@@ -446,13 +447,14 @@ fn handlers_take_the_device_from_the_principal() {
         "routes.rs no longer builds a ProvenDevice from a Principal; whatever it builds one \
          from now is the thing to argue about"
     );
-    let readers = ROUTES.matches("proven_device(principal.as_ref())").count();
+    // `Caller` carries the same principal, so either spelling reads what the auth layer proved.
+    let readers = ROUTES.matches("proven_device(principal.as_ref())").count()
+        + ROUTES.matches("proven_device(caller.principal())").count();
     assert!(
-        readers >= 5,
-        "only {readers} handlers read the device off their principal. `resolve_turn_scope` has \
-         five threading points (chat, chat_stream, run_recipe, agent_chat_stream, and the two \
-         proposal routes through `proposal_caller`); a handler that stopped taking a Principal \
-         resolves every turn as if no device existed."
+        readers >= 8,
+        "only {readers} handlers read the device off their principal. A turn route (chat, \
+         chat_stream, run_recipe, agent_chat_stream) that stopped taking one resolves every turn \
+         as if no device existed."
     );
 }
 
@@ -562,20 +564,20 @@ fn top_level_fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
 /// This is a source tripwire because a behavioural test would need a real paired device.
 #[test]
 fn the_device_rung_is_persisted_as_a_claim_never_by_strength_alone() {
-    // `resolve_turn_scope` is `resolve_turn_identity`'s scope; the rung lives in the latter.
-    let body = top_level_fn_body(ROUTES, "async fn resolve_turn_identity(");
+    // `resolve_turn_scope` checks the conversation is still the speaker's; `speaker_scope` claims.
+    let body = top_level_fn_body(ROUTES, "async fn speaker_scope(");
     assert!(
         body.contains("DeviceRung::Member"),
-        "vacuity: this did not find resolve_turn_scope's device arm, so every assertion \
+        "vacuity: this did not find speaker_scope's device arm, so every assertion \
          below would pass by reading nothing"
     );
     assert!(
         body.contains(".claim_session_identity("),
-        "resolve_turn_scope no longer persists the device rung as a claim"
+        "speaker_scope no longer persists the device rung as a claim"
     );
     assert!(
         !body.contains(".set_session_identity_if_stronger("),
-        "resolve_turn_scope persists the device rung by strength alone again -- a paired \
+        "speaker_scope persists the device rung by strength alone again -- a paired \
          phone reading another member's conversation will take it from them"
     );
 }

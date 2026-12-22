@@ -2093,14 +2093,19 @@ async fn profile_context_follows_the_identified_member_not_the_primary() {
         assert_eq!(resp.status(), StatusCode::OK, "preference write failed");
     }
 
-    // Liz is the one talking.
-    app.clone()
-        .oneshot(put(
-            "/api/v1/sessions/sess-1/user",
-            serde_json::json!({ "profile_id": liz }),
-        ))
-        .await
-        .unwrap();
+    // Liz is the one talking, and says so on the pond's own screen.
+    let mut said_here = put(
+        "/api/v1/sessions/sess-1/user",
+        serde_json::json!({ "profile_id": liz }),
+    );
+    said_here
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            40000,
+        ))));
+    let resp = app.clone().oneshot(said_here).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "naming the speaker failed");
 
     // The session resolves to Liz, which is what the prompt will be built from.
     let identity = storage.get_session_identity("sess-1").await.unwrap();

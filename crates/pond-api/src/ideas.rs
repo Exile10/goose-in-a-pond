@@ -219,11 +219,15 @@ async fn start_research(state: &AppState, member: &str, idea: &Idea) -> Result<S
         .create_session(session_id.clone())
         .await
         .map_err(server_error)?;
-    let _ = state
+    if let Err(e) = state
         .session_storage
         .update_title(&session_id, idea.title.clone())
-        .await;
-    let _ = state
+        .await
+    {
+        tracing::warn!(error = %e, %session_id, "could not title an idea's research");
+    }
+    // Refused if it can't be kept: the report would go to a conversation any member reads.
+    state
         .session_storage
         .set_session_identity(
             &session_id,
@@ -233,7 +237,8 @@ async fn start_research(state: &AppState, member: &str, idea: &Idea) -> Result<S
                 confidence: None,
             },
         )
-        .await;
+        .await
+        .map_err(server_error)?;
     let task = pond_core::shared::services::deep_research::research_task(
         member,
         &question,

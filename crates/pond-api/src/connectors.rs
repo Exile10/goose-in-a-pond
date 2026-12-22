@@ -257,6 +257,7 @@ async fn switch(
 async fn connect(
     State(state): State<Arc<AppState>>,
     principal: Caller,
+    caller: crate::member_access::Caller,
     headers: HeaderMap,
     Path(id): Path<String>,
     body: Option<Json<Value>>,
@@ -307,12 +308,9 @@ async fn connect(
                 },
             }))
             .map_err(server_error)?;
-            let Json(made) = crate::routes::connect_context_source(
-                State(state.clone()),
-                principal,
-                Json(request),
-            )
-            .await?;
+            let Json(made) =
+                crate::routes::connect_context_source(State(state.clone()), caller, Json(request))
+                    .await?;
             if made["profile_id"] != json!(member) {
                 return Err(failure(
                     StatusCode::FORBIDDEN,

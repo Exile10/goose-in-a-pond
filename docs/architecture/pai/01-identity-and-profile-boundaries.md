@@ -954,8 +954,7 @@ from 13 to 4.
 
 ### Still open
 
-- A conversation with no owner is readable by any device, a guest's included (`readable_by`). Telling
-  a guest's own conversation from one a deleted member left needs a session's device recorded.
+- A conversation with no owner was readable by any device, a guest's included. Closed in section 4j.
 - Schedules have no owner. They have since section 4i; one for the household still runs without
   personal memories, on purpose.
 - A member's `forget`, and a long task's step, which holds the whole `giap-memory` group, could delete
@@ -999,9 +998,8 @@ unlinked tablet. All five fail on the code before this change. Not yet run on ha
 
 ### Still open
 
-- `refuse_another_members_session` counts the session's own identity as evidence, so an unlinked
-  phone that knows another member's session id can continue it on the chat routes.
-- Section 4f's conversations with no owner. (Schedules have had one since section 4i.)
+Nothing. A conversation's own member counting as proof of who is asking, and conversations with no
+owner, were left here; both are closed in section 4j.
 
 ## 4h. Every route says who it is for (2026-12-22)
 
@@ -1089,6 +1087,86 @@ hardware.
 ### Still open
 
 - A run's history and its live event are still everyone's to read for a household schedule.
+
+## 4j. A conversation never says who is asking for it (2026-12-22)
+
+### What the pond did
+
+- A conversation with no owner was open to every paired device: listed, read, continued, deleted. That
+  is what is said in the room, at the pond's own screen, on a shared tablet, and before surfaces were
+  recorded.
+- The chat routes took the conversation's stored member as evidence of who was asking. An unlinked
+  phone that named a member's conversation was that member: it continued it, and the tools behind the
+  turn read that member's other conversations, mail and calendar. `/proposals`, `/context/*`,
+  `/suggestions` and `/reminders` did the same.
+- `POST /recipes/{name}/run` never looked at the conversation it was given.
+- Those same reading routes claimed an unowned conversation for the member whose device named it, so
+  a guest's phone could take one by looking.
+- A device could write a member's name on its own conversation and be believed.
+- Following or stopping a run the pond had started itself was open to every device.
+- The household was told, by broadcast, that a cut turn had been answered, with a link to a
+  conversation only one member could open.
+
+### What changed
+
+- `SessionReader::reads` is the rule. A member's conversation is theirs. Nobody's is read by any member
+  who is not a guest, by the pond's own screen, and by the device it began on. A guest, or a device
+  linked to nobody in a home of several, reads no other: a device that was never recorded matches
+  nobody's.
+- The caller comes from their device and never from the conversation. One exception, for a shared
+  screen: a device linked to nobody, in a conversation begun on it that a **face** identified, goes on
+  as that member (`identified_here`). A device's own word (`PUT /sessions/{id}/user`) counts only on
+  the pond's own screen. A voice match never counts: only the room writes one, in a conversation no
+  screen began. Once the member's own phone takes a turn in such a conversation, it holds what they
+  said there too, and the screen stops being able to go on with it.
+- Who is asking is settled once per turn, by the check that lets it in (`TurnSpeaker`). It used to be
+  read again after a recording or document had been prepared, seconds later, when the conversation
+  could have come to name somebody else. `resolve_turn_scope` then refuses a turn whose conversation
+  became another member's in that time, before anything is saved (`turn_conversation_taken`), and it
+  is checked again after a compaction or a model starting has been waited for; the refused question is
+  taken back out, or a restart would have it answered as the new member's.
+- A turn the pond runs by itself, for a late answer or after a stop, goes by the conversation's member
+  (`stored_speaker`), except where that is only a device's own word for who was using it. The pond's
+  own dashboard is a device too, so a cut turn there is answered as nobody's when its member was only
+  said, not proved.
+- A member's Goose thread is theirs from its first row, whoever's turn made it, and one left as
+  nobody's is claimed for them the next time the pond writes in it.
+- The engine's own session is found only through the pairing the pond recorded. A conversation id that
+  matched one of Goose's (`20261222_3`) used to be handed that session, whoever's it was.
+- A pond that can't read whose conversation it is, or who is asking, says so with a `503`. The apps let
+  go of a conversation on a `404`.
+- A run the pond started itself is nobody's to follow once its conversation is deleted.
+- The pond's own screen stays the household's when its main member is made a guest.
+- Every route that runs a turn checks the conversation first (`turn_session`), recipes included. An id
+  the pond has never seen is a new conversation, except its own `goose-` and `sched-` ones: beginning a
+  member's Goose thread would have taken it. A member may begin their own again.
+- Only a turn claims a conversation. Reading, and naming one to a list, claims nothing.
+- A locked phone's turn goes on only in what began on that phone and is nobody's, on
+  `/agent/chat/stream` too, which ignored `device_locked`.
+- A guest is told what the room is doing, not what is said in it, by whom, or in which conversation.
+- A cut turn in a phone's unowned conversation is answered as nobody's. Only a locked phone, or one
+  linked to nobody, leaves one there, and which it was is not kept.
+- An answered cut turn is told to its member, else to the device it began on, else to the household.
+- An interview and an idea's research are their member's from the first line, not from the first reply.
+
+Refusals are the `404` of a missing conversation, logged as `session_change_refused`.
+
+### Tests
+
+`pond-api` `unowned_conversations.rs`, through the router with an owner, a member, a guest and an
+unlinked tablet, a conversation taken mid-turn included; `session_read_scope.rs`, `locked_phone_turns.rs`, `cut_turns.rs` and
+`proposal_surface.rs`. Not yet run on hardware.
+
+### Still open
+
+- Deleting a member releases their conversations, which any other member can then read.
+- A device that pairs again as itself keeps the conversations it began, whoever holds it now.
+- Whether a member may hear, live, what another says to the room. Today they may.
+- `GET /usage/summary` counts tokens over every conversation. Totals only, no words or ids.
+- Ownerless memories, reminders, notes and long tasks are the household's, a guest with a profile
+  included.
+- Deleting a member does not sign their devices out. In a home that leaves with one member, their old
+  phone counts as that member's, as any unlinked device in a home of one does.
 
 ---
 

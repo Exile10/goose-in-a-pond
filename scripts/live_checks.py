@@ -177,8 +177,8 @@ def setup_code(*args):
 
 
 def member_token(profile_id, client_id):
-    """The token of a phone paired as `profile_id`, or None. These checks call through the
-    loopback bypass, which identifies nobody: once the household has two members that caller is
+    """The token of a phone paired as `profile_id`, or as nobody's for None; None if it did not
+    pair. These checks call through the loopback bypass, which identifies nobody: once the household has two members that caller is
     a guest, so an owner-only action has to come from the owner's own device. A pairing claims
     a fresh pond, so the claim is put back as it was found."""
     import pond_cpace
@@ -190,7 +190,11 @@ def member_token(profile_id, client_id):
     code, body = call(
         "POST",
         "/api/v1/handshake/pairing-code",
-        {"profile_id": profile_id, "test": True, "approved": True},
+        dict(
+            {"profile_id": profile_id} if profile_id else {"unattributed": True},
+            test=True,
+            approved=True,
+        ),
         headers=host,
     )
     if code != 200:
@@ -293,6 +297,11 @@ def section_schema():
 def section_identity():
     print("\n=== P3: identification, provenance, and the strength ordering ===")
     seed_session("sess-identity")
+    # Begun on the pond's own screen, which is where its word for who is there counts.
+    con = db()
+    con.execute("UPDATE sessions SET surface = 'pond' WHERE id = 'sess-identity'")
+    con.commit()
+    con.close()
 
     code, body = call("GET", "/api/v1/sessions/sess-identity/user")
     expect(
@@ -359,14 +368,13 @@ def section_identity():
         body,
     )
     code, body = call("GET", "/api/v1/sessions/sess-identity/user")
-    expect(
-        "the stronger binding survived the attempt",
-        code,
-        200,
-        body,
-        ("still Jerry, not Liz", body and body.get("profile_id") == jerry),
-        ("still paired_device", body and body.get("identification_source") == "paired_device"),
-    )
+    expect("once his own phone spoke in it, a screen that is nobody's can't read it", code, 404, body)
+    con = db()
+    kept = con.execute(
+        "SELECT profile_id, identification_source FROM sessions WHERE id = 'sess-identity'"
+    ).fetchone()
+    con.close()
+    check("the stronger binding survived the attempt", kept == (jerry, "paired_device"), str(kept))
 
     code, body = call("PUT", "/api/v1/sessions/sess-identity/user", {"profile_id": "   "})
     expect("an empty profile_id is rejected", code, 400, body)
@@ -381,16 +389,17 @@ def section_identity():
 
 def section_schedule_owners(jerry, liz):
     """Two paired phones: whose schedule may be changed, and who can read a private one. Leaves the
-    owner's schedule for the restart pass and Liz's private one for section_deletion."""
+    owner's schedule for the restart pass and Liz's private one for section_deletion. Returns Liz's
+    phone's token."""
     print("\n=== a schedule is changed by its maker or the owner ===")
     if not jerry or not liz:
-        return
+        return None
     # Jerry, the first member, is the owner.
     global OWNER_TOKEN
     OWNER_TOKEN = member_token(jerry, "live-owner-phone")
     liz_token = member_token(liz, "live-liz-phone")
     if not OWNER_TOKEN or not liz_token:
-        return
+        return None
 
     yearly = {"cron": "0 0 3 1 1 *", "timezone": "UTC"}
     code, owned = call(
@@ -401,7 +410,7 @@ def section_schedule_owners(jerry, liz):
     )
     if not expect("the owner makes a schedule", code, 201, owned,
                   ("made by him", lambda b: b.get("made_by") == jerry)):
-        return
+        return liz_token
     path = "/api/v1/schedules/" + owned["id"]
     code, body = call("DELETE", path, token=liz_token)
     expect("another member may not delete it", code, 403, body,
@@ -419,7 +428,7 @@ def section_schedule_owners(jerry, liz):
     )
     if not expect("a member sets a private one from her phone", code, 201, private,
                   ("for her", lambda b: b.get("kind", {}).get("profile_id") == liz)):
-        return
+        return liz_token
 
     def prompt_as(token):
         status, tasks = call("GET", "/api/v1/schedules", token=token)
@@ -432,6 +441,107 @@ def section_schedule_owners(jerry, liz):
     code, body = call("DELETE", "/api/v1/schedules/" + private["id"], token=OWNER_TOKEN)
     expect("the owner may not delete it", code, 403, body,
            ("as private", lambda b: b.get("code") == "private_reminder"))
+    return liz_token
+
+
+def section_whose_conversation(liz, liz_token):
+    """Which conversations each paired device may read, and that naming a member's conversation does
+    not make a device that member's. Every call here comes from this machine, so the device linked to
+    nobody is the pond's own screen; one elsewhere in the house is `unowned_conversations.rs`'s."""
+    print("\n=== a conversation never says who is asking for it ===")
+    if not liz_token or not OWNER_TOKEN:
+        return
+    guest = new_profile("Ada")
+    guest_phone = guest and member_token(guest, "live-guest-phone")
+    own_screen = member_token(None, "live-own-screen")
+    if not guest_phone or not own_screen:
+        return
+    con = db()
+    con.execute("UPDATE profiles SET role = 'guest' WHERE id = ?", (guest,))
+    con.commit()
+    linked = {
+        name: con.execute(
+            "SELECT id, profile_id FROM devices WHERE id LIKE ? OR name LIKE ?",
+            ("%" + name + "%", "%" + name + "%"),
+        ).fetchone()
+        for name in ("live-guest-phone", "live-own-screen")
+    }
+    con.close()
+    row = linked["live-guest-phone"]
+    if not check("a phone is the guest's and a screen is nobody's",
+                 row and row[1] == guest and linked["live-own-screen"]
+                 and linked["live-own-screen"][1] is None, str(linked)):
+        return
+    for sid, member, device in (
+        ("live-nobodys", None, None),
+        ("live-lizs", liz, None),
+        ("live-begun-there", None, row[0]),
+    ):
+        seed_session(sid)
+        con = db()
+        con.execute(
+            "UPDATE sessions SET profile_id = ?, identification_source = ?, surface = ?, "
+            "surface_device_id = ? WHERE id = ?",
+            (
+                member,
+                "paired_device" if member else "unknown",
+                "phone" if device else "room",
+                device,
+                sid,
+            ),
+        )
+        con.execute(
+            "INSERT INTO session_messages (id, session_id, role, content, created_at) "
+            "VALUES (?, ?, 'user', 'the bins go out on Friday', datetime('now'))",
+            (sid + "-m1", sid),
+        )
+        con.commit()
+        con.close()
+
+    for who, token, mine in (
+        ("the guest", guest_phone, {"live-begun-there"}),
+        ("the pond's own screen", own_screen, {"live-nobodys", "live-begun-there"}),
+        ("Liz", liz_token, {"live-nobodys", "live-lizs", "live-begun-there"}),
+        ("the owner", OWNER_TOKEN, {"live-nobodys", "live-begun-there"}),
+    ):
+        code, body = call("GET", "/api/v1/sessions", token=token)
+        listed = body.get("sessions", body) if isinstance(body, dict) else body
+        ours = {"live-nobodys", "live-lizs", "live-begun-there"}
+        seen = {c.get("id") or c.get("session_id") for c in listed or [] if isinstance(c, dict)}
+        check("%s lists only what they may read" % who, code == 200 and seen & ours == mine,
+              "HTTP %s %s" % (code, seen & ours))
+        for sid in sorted(ours):
+            code, body = call("GET", "/api/v1/sessions/%s/messages" % sid, token=token)
+            check("%s asks for %s" % (who, sid), code == (200 if sid in mine else 404),
+                  "HTTP %s: %s" % (code, body))
+
+    for who, token in (("the guest", guest_phone), ("the pond's own screen", own_screen)):
+        for path in ("/api/v1/chat", "/api/v1/chat/stream", "/api/v1/agent/chat/stream"):
+            code, body = call("POST", path, {"session_id": "live-lizs", "message": "What did I say?"},
+                              token=token)
+            expect("%s refuses %s in a member's conversation" % (path, who), code, 404, body)
+        code, body = call("POST", "/api/v1/chat", {"session_id": "goose-" + liz, "message": "Hi"},
+                          token=token)
+        expect("nor may %s begin a member's own Goose conversation" % who, code, 404, body)
+        code, body = call("PUT", "/api/v1/sessions/live-lizs/user", {"profile_id": guest}, token=token)
+        expect("nor may %s say whose it is" % who, code, 404, body)
+    code, body = call("PUT", "/api/v1/sessions/live-nobodys/user", {"profile_id": liz},
+                      token=guest_phone)
+    expect("a guest does not say whose nobody's conversation is", code, 404, body)
+    con = db()
+    owners = dict(con.execute("SELECT id, profile_id FROM sessions WHERE id LIKE 'live-%'").fetchall())
+    con.close()
+    check("looking claimed nothing", owners.get("live-nobodys") is None
+          and owners.get("live-begun-there") is None and owners.get("live-lizs") == liz, str(owners))
+    for sid, token in (
+        ("live-lizs", liz_token),
+        ("live-nobodys", liz_token),
+        ("live-begun-there", guest_phone),
+    ):
+        code, body = call("DELETE", "/api/v1/sessions/" + sid, token=token)
+        expect("whoever may read %s deletes it" % sid, code, 204, body)
+    code, body = call("DELETE", "/api/v1/profiles/" + guest, token=OWNER_TOKEN)
+    check("the guest is removed again", code in (200, 204), "HTTP %s: %s" % (code, body))
 
 
 def section_schedule_owners_after_restart():
@@ -2554,7 +2664,8 @@ def main():
     else:
         section_schema()
         jerry, liz = section_identity()
-        section_schedule_owners(jerry, liz)
+        liz_token = section_schedule_owners(jerry, liz)
+        section_whose_conversation(liz, liz_token)
         section_deletion(jerry, liz)
         section_legacy_rows(jerry)
         section_secret_store()

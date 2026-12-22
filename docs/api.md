@@ -148,14 +148,14 @@ and a test fails for a route in none of the lists.
 | unlocked | A member's device that unlocked My Pond with the admin card in the last 15 minutes ([pond administrator](architecture/pond-administrator.md)) | `403 admin_members_only`, `403 admin_locked` |
 | changer | The host credential, the device that claimed the pond, or a member's device (`connection_changes`) | `403 not_allowed` |
 | main member | The host credential, the pairing lock's main member's device, or a member's device with My Pond unlocked (`factory_reset_authority`); a household role alone never counts | `403 factory_reset_main_member_only` |
-| run owner | Only the device that started the run; unknown and not-yours are the same `404` | `404 unknown run` |
+| run owner | Only the device that started the run, or for one the pond started itself, whoever may use its conversation, until it is deleted; unknown and not-yours are the same `404` | `404 unknown run` |
 | internal | The internal extension token as the bearer | `401` |
 | self or owner | The caller is the member named, or the owner; the pond's own screen acts as the main member, and in a household of one an unlinked caller is that member (`member_access::require_manages`) | `403` naming the owner |
 | owner | The caller's member is the owner, or the caller is the pond's own screen, acting as the main member or while none is set (`audience::enforce`, or the handler where a rule needs more than the route) | `403` naming the owner |
 | not a guest | Any member but a guest. A caller linked to nobody counts as a guest, unless the household is one person (`audience::enforce`) | `403` naming the owner |
 | owner if shared | A memory with no member is the household's, and only the owner deletes it | `403` naming the owner |
-| own chat | The conversation is the caller's own member's or nobody's. The device it was started on may change it too, but not say whose it is (`member_access::require_session`) | `404`, as for a missing conversation |
-| scoped | Results are scoped to the member the caller resolves to (`session_id` query plus the caller's device) | narrower results, or `403` for a write |
+| own chat | The conversation is the caller's own member's; or nobody's, for a member who is not a guest and for the device it began on. A shared screen a face identified goes on with that conversation, but can't say whose it is (`member_access::require_session`). A turn may also begin a conversation under a new id, but not under `goose-` or `sched-`, which the pond writes itself. A turn whose conversation became another member's while its recording was heard ends with the same words as an `error` event | `404`, as for a missing conversation; `503` when the pond could not look it up |
+| scoped | Results are scoped to the member the caller resolves to: their device's, else the one a face named in a conversation begun on this shared screen (`session_id`), never one a conversation names by itself | narrower results, or `403` for a write |
 | consent | The stored `cameras_enabled` setting is on, read on every request (`camera::require_camera_consent`) | `403 {"reason": "cameras_disabled"}` |
 | `?token=` | The session token may also come as a percent-encoded `token` query parameter (`GET` only) | `401` when it does not validate |
 
@@ -279,13 +279,13 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
-| POST | /chat | token +onb | | One turn, answered whole |
-| POST | /chat/stream | token +onb | | One turn as SSE; resumable on request |
+| POST | /chat | token +onb | own chat | One turn, answered whole |
+| POST | /chat/stream | token +onb | own chat | One turn as SSE; resumable on request |
 | GET | /chat/runs/{run_id}/events | token +onb | run owner | Reattach to a run (SSE) |
 | POST | /chat/runs/{run_id}/cancel | token +onb | run owner | Stop a run |
 | GET | /sessions/{session_id}/active-run | token +onb | run owner | The run in flight for a session |
 | DELETE | /sessions/{session_id}/active-run | token +onb | run owner | Stop the run in flight for a session |
-| POST | /agent/chat/stream | token +onb | | One turn through the agent loop as SSE (not resumable) |
+| POST | /agent/chat/stream | token +onb | own chat | One turn through the agent loop as SSE (not resumable) |
 
 ### Sessions
 
@@ -322,9 +322,9 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | GET | /voice/prints/model/file | token +onb | | The speaker model, for a phone that checks its own wake phrase |
 | POST | /voice/wake/check | token | | Whether a phone's speech segment opens with the household's wake phrase |
 | POST | /transcribe | token +onb | | Transcribe multipart audio |
-| GET | /voice/room | token +onb | | Room voice: switched on, able to listen or why not, its state, wake detector and last speaker |
+| GET | /voice/room | token +onb | | Room voice: switched on, able to listen or why not, its state, wake detector and last speaker. A guest gets `null` for the last speaker and the conversation |
 | PUT | /voice/room | token +onb | `{enabled}`, not a guest | Switch room voice on or off now, saved as `voice_room_enabled` |
-| GET | /voice/room/events | token +onb | `?levels=1` | SSE: each `data:` is one NDJSON line of the room's loop (`state`, `wake`, `interrupt`, ...); `audio_level` only with `levels=1` |
+| GET | /voice/room/events | token +onb | `?levels=1` | SSE: each `data:` is one NDJSON line of the room's loop (`state`, `wake`, `interrupt`, ...); `audio_level` only with `levels=1`. A guest gets only `state`, `audio_level`, `interrupt`, `warmup` and `exit` |
 | POST | /voice/room/interrupt | token +onb | | End the room's turn in flight (204) |
 | GET | /audio/devices | token +onb | | Which microphone and speaker are in use, and why |
 | POST | /audio/devices/test | token +onb | | Re-test the audio devices, optionally with a chime |
@@ -547,7 +547,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | DELETE | /recipes/{id} | token +onb | not a guest | Delete a recipe |
 | POST | /agents/prefills/rebuild | token +onb | not a guest | Rebuild every agent's saved prompt cache |
 | POST | /agents/{name}/prefill/rebuild | token +onb | not a guest | Rebuild one agent's |
-| POST | /recipes/{name}/run | token +onb | | Run a recipe (SSE) |
+| POST | /recipes/{name}/run | token +onb | own chat | Run a recipe (SSE) |
 
 ### Music player
 

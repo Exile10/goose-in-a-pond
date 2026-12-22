@@ -571,6 +571,45 @@ describe("a refused turn", () => {
   });
 });
 
+/** The pond answers a conversation this screen may not read as it answers a deleted one. */
+describe("a conversation the pond says is not there", () => {
+  const missing = () => new ApiError(404, "Session not found: s-theirs");
+
+  it.each([
+    ["opened from the wall", openSession],
+    ["followed from a link", followExternalSession],
+  ])("is let go and explained when %s", async (_how, open) => {
+    const b = bridge();
+    setChatRunBridge(b);
+    vi.mocked(api.getSessionMessages).mockRejectedValue(missing());
+    await open("s-theirs");
+
+    const run = getChatRun();
+    expect(run.sessionId).toBeUndefined();
+    // Voice mode sends its turns with the app's own copy of the id.
+    expect(b.onSessionId).toHaveBeenLastCalledWith(null);
+    expect(run.messages).toHaveLength(1);
+    expect(run.messages[0]).toMatchObject({ role: "agent", error: true });
+    expect(run.messages[0].text).toContain("isn't available on this screen");
+  });
+
+  it("hands the message back and starts afresh when it refuses a turn", async () => {
+    vi.mocked(api.getSessionMessages).mockResolvedValue([
+      { id: "m1", session_id: "s-theirs", role: "user", content: "kept", created_at: "" },
+    ] as never);
+    await openSession("s-theirs");
+    vi.mocked(api.chatStream).mockReturnValue(rejectedStream(missing()) as never);
+    sendTurn({ text: "and now?", attachments: [] });
+    await flush();
+
+    expect(getChatRun().messages).toEqual([]);
+    expect(getChatRun().sessionId).toBeUndefined();
+    const draft = takeRefusedDraft();
+    expect(draft?.text).toBe("and now?");
+    expect(draft?.message).toContain("starts a new one");
+  });
+});
+
 /** `<img src>` can't send the bearer header, so replayed images are fetched and shown as owned object URLs. */
 describe("history images", () => {
   /** A user row carrying `ids` as attachments, shaped as the history read sends it. */

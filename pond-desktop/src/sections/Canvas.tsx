@@ -7,6 +7,7 @@ import {
 import { useAppState, useAppDispatch } from "../state/useAppContext";
 import { api } from "../api/PondApiClient";
 import { spokenClip } from "../modes/voice/webAudioUtils";
+import { isMissing, NOT_HERE } from "../state/chatRunStore";
 import { nextCardId } from "../state/reducer";
 import { readWaitReason } from "../api/types";
 import type { ChatEvent } from "../api/types";
@@ -393,10 +394,16 @@ export function Canvas() {
         }
       }
     } catch (e) {
+      const gone = isMissing(e) && sessionIdRef.current !== undefined;
+      if (gone) {
+        console.warn("The pond has no such conversation for this screen; the next message starts afresh");
+        sessionIdRef.current = undefined;
+        dispatch({ type: "SET_SESSION_ID", payload: null });
+      }
       setThread((t) => {
         const last = t[t.length - 1];
         if (!last || last.role !== "assistant") return t;
-        return [...t.slice(0, -1), { ...last, text: `Error: ${String(e)}` }];
+        return [...t.slice(0, -1), { ...last, text: gone ? NOT_HERE : `Error: ${String(e)}`, error: true }];
       });
     } finally {
       setStreaming(false);

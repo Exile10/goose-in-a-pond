@@ -16,6 +16,7 @@ use pond_core::shared::domain::agent::WorkflowEvent;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::member_access::{is_member, Caller};
 use crate::AppState;
 
 const SETTING: &str = "voice_room_enabled";
@@ -31,11 +32,16 @@ fn no_room() -> Response {
         .into_response()
 }
 
-/// `GET /api/v1/voice/room`
-pub async fn status(State(state): State<Arc<AppState>>) -> Response {
-    match &state.room_voice {
-        Some(room) => Json(room.status()).into_response(),
-        None => no_room(),
+/// `GET /api/v1/voice/room`. A guest is not told who spoke last, or in which conversation.
+pub(crate) async fn status(State(state): State<Arc<AppState>>, caller: Caller) -> Response {
+    let Some(room) = &state.room_voice else {
+        return no_room();
+    };
+    let status = room.status();
+    match is_member(&state, &caller).await {
+        Ok(true) => Json(status).into_response(),
+        Ok(false) => Json(status.for_a_guest()).into_response(),
+        Err(refusal) => refusal.into_response(),
     }
 }
 
@@ -84,16 +90,22 @@ pub struct EventsQuery {
     levels: Option<String>,
 }
 
-/// `GET /api/v1/voice/room/events`: each `data:` is one NDJSON line of the room's loop.
-pub async fn events(
+/// `GET /api/v1/voice/room/events`: each `data:` is one NDJSON line of the room's loop. A guest,
+/// who may be nowhere near the room, gets what it is doing and none of what is said there.
+pub(crate) async fn events(
     State(state): State<Arc<AppState>>,
+    caller: Caller,
     Query(query): Query<EventsQuery>,
 ) -> Response {
     let Some(room) = state.room_voice.clone() else {
         return no_room();
     };
     let levels = query.levels.as_deref() == Some("1");
-    Sse::new(event_stream(room.subscribe(), levels))
+    let words = match is_member(&state, &caller).await {
+        Ok(words) => words,
+        Err(refusal) => return refusal.into_response(),
+    };
+    Sse::new(event_stream(room.subscribe(), levels, words))
         .keep_alive(KeepAlive::default())
         .into_response()
 }
@@ -101,11 +113,13 @@ pub async fn events(
 fn event_stream(
     mut events: tokio::sync::broadcast::Receiver<RoomEvent>,
     levels: bool,
+    words: bool,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
         loop {
             match events.recv().await {
                 Ok(RoomEvent::Loop(WorkflowEvent::AudioLevel { .. })) if !levels => {}
+                Ok(event) if !words && !event.is_for_guests() => {}
                 Ok(event) => {
                     if let Some(line) = event.to_ndjson() {
                         yield Ok(Event::default().data(line));

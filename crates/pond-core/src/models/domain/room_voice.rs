@@ -84,6 +84,17 @@ pub struct RoomStatus {
     pub paused_until: Option<String>,
 }
 
+impl RoomStatus {
+    /// Without who spoke last and in which conversation, which are not a guest's to know.
+    pub fn for_a_guest(self) -> Self {
+        Self {
+            last_heard: None,
+            session_id: None,
+            ..self
+        }
+    }
+}
+
 /// The longest pause `POST /voice/room/pause` takes.
 pub const MAX_ROOM_PAUSE_SECONDS: u64 = 300;
 /// How long the room stays deaf after an enrolment take, for phones that do not pause it.
@@ -112,6 +123,22 @@ struct StateLine<'a> {
 }
 
 impl RoomEvent {
+    /// Whether a guest may have this line: what the room is doing, never what was said in it, by
+    /// whom, or in which conversation.
+    pub fn is_for_guests(&self) -> bool {
+        match self {
+            Self::Paused { .. } | Self::Resumed { .. } => true,
+            Self::Loop(event) => matches!(
+                event,
+                WorkflowEvent::Warmup { .. }
+                    | WorkflowEvent::StateChanged { .. }
+                    | WorkflowEvent::AudioLevel { .. }
+                    | WorkflowEvent::Interrupt { .. }
+                    | WorkflowEvent::Exit { .. }
+            ),
+        }
+    }
+
     /// The same NDJSON line `chat --voice --json-events` prints; a pause is a `state` line too.
     pub fn to_ndjson(&self) -> Option<String> {
         let (state, paused_until) = match self {

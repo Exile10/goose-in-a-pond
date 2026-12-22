@@ -162,14 +162,32 @@ impl SessionIdentity {
     pub fn supersedes(&self, existing: &SessionIdentity) -> bool {
         self.source.rank() <= existing.source.rank()
     }
+}
 
-    /// Whether a caller at `scope` may read this conversation: their own, or nobody's.
-    /// A named member narrows even without evidence, since a read must never widen on doubt.
-    pub fn readable_by(&self, scope: &ProfileScope) -> bool {
-        match (self.profile_id.as_deref(), scope) {
-            (_, ProfileScope::Household) | (None, _) => true,
+/// Who is asking for a conversation, known from their device and never from the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionReader {
+    pub scope: ProfileScope,
+    /// A member who is not a guest, or the pond's own screen. A guest with a profile resolves to
+    /// `Owner` like anyone else, so `scope` alone can't say.
+    pub is_member: bool,
+    pub device_id: Option<String>,
+}
+
+impl SessionReader {
+    /// Whether they may read this conversation: their own, or nobody's. A guest, or a device linked
+    /// to nobody, reads nobody's only where it was begun on that very device; one with no recorded
+    /// device is the members'. A named member narrows even without evidence, since a read must
+    /// never widen on doubt.
+    pub fn reads(&self, session: &Session) -> bool {
+        match (session.profile_id.as_deref(), &self.scope) {
+            (_, ProfileScope::Household) => true,
             (Some(owner), ProfileScope::Owner(caller)) => owner == caller,
             (Some(_), ProfileScope::Guest) => false,
+            (None, _) => {
+                self.is_member
+                    || (self.device_id.is_some() && self.device_id == session.surface_device_id)
+            }
         }
     }
 }
@@ -307,6 +325,7 @@ impl Session {
 #[cfg(test)]
 mod session_identity_tests {
     use super::*;
+    use crate::user_data::domain::profile::{EXEMPLAR_OWNER_ID, SECOND_EXEMPLAR_OWNER_ID};
 
     #[test]
     fn every_surface_round_trips_through_its_stored_form() {
@@ -406,43 +425,60 @@ mod session_identity_tests {
         assert_eq!(Session::new("s1".to_string()).profile_id, None);
     }
 
-    #[test]
-    fn a_members_conversation_is_readable_by_them_and_the_household_only() {
-        use crate::user_data::domain::profile::{EXEMPLAR_OWNER_ID, SECOND_EXEMPLAR_OWNER_ID};
-        let theirs = identity(IdentificationSource::PairedDevice, EXEMPLAR_OWNER_ID);
-        assert!(theirs.readable_by(&ProfileScope::Owner(EXEMPLAR_OWNER_ID.into())));
-        assert!(theirs.readable_by(&ProfileScope::Household));
-        assert!(!theirs.readable_by(&ProfileScope::Owner(SECOND_EXEMPLAR_OWNER_ID.into())));
-        assert!(!theirs.readable_by(&ProfileScope::Guest));
-    }
-
-    #[test]
-    fn an_unattributed_conversation_stays_readable_by_every_caller() {
-        let nobody = SessionIdentity::unknown();
-        for scope in ProfileScope::every_shape() {
-            assert!(
-                nobody.readable_by(&scope),
-                "{scope:?} lost a shared conversation"
-            );
+    fn reader(scope: ProfileScope, is_member: bool, device: Option<&str>) -> SessionReader {
+        SessionReader {
+            scope,
+            is_member,
+            device_id: device.map(str::to_owned),
         }
     }
 
-    /// `resolve` ignores an id with no source; reading must not, or the member's words leak.
-    #[test]
-    fn a_member_named_without_evidence_still_narrows_the_read() {
-        use crate::user_data::domain::profile::{EXEMPLAR_OWNER_ID, SECOND_EXEMPLAR_OWNER_ID};
-        let unproven = identity(IdentificationSource::Unknown, EXEMPLAR_OWNER_ID);
-        assert!(!unproven.readable_by(&ProfileScope::Owner(SECOND_EXEMPLAR_OWNER_ID.into())));
-        assert!(!unproven.readable_by(&ProfileScope::Guest));
-        assert!(unproven.readable_by(&ProfileScope::Owner(EXEMPLAR_OWNER_ID.into())));
+    fn conversation(owner: Option<&str>, began_on: Option<&str>) -> Session {
+        Session {
+            profile_id: owner.map(str::to_owned),
+            surface_device_id: began_on.map(str::to_owned),
+            ..Session::new("s".into())
+        }
     }
-}
 
-#[cfg(test)]
-mod ranked_table_tests {
-    use super::*;
+    #[test]
+    fn a_members_conversation_is_read_by_them_and_the_household_only() {
+        let theirs = conversation(Some(EXEMPLAR_OWNER_ID), Some("phone"));
+        let owner = |id: &str| ProfileScope::Owner(id.into());
+        assert!(reader(owner(EXEMPLAR_OWNER_ID), true, None).reads(&theirs));
+        // A guest reads their own too.
+        assert!(reader(owner(EXEMPLAR_OWNER_ID), false, None).reads(&theirs));
+        assert!(reader(ProfileScope::Household, true, None).reads(&theirs));
+        for device in [None, Some("phone")] {
+            assert!(!reader(owner(SECOND_EXEMPLAR_OWNER_ID), true, device).reads(&theirs));
+            assert!(!reader(ProfileScope::Guest, true, device).reads(&theirs));
+            assert!(!reader(ProfileScope::Guest, false, device).reads(&theirs));
+        }
+    }
 
-    /// SQL uses `ALL_RANKED` and memory uses `rank()`; drift would cause silent downgrades.
+    #[test]
+    fn nobodys_conversation_is_the_members_and_the_device_it_began_on() {
+        let linked = || ProfileScope::Owner(EXEMPLAR_OWNER_ID.into());
+        for began_on in [None, Some("tablet")] {
+            let nobodys = conversation(None, began_on);
+            assert!(reader(linked(), true, Some("phone")).reads(&nobodys));
+            assert!(reader(ProfileScope::Household, true, None).reads(&nobodys));
+            // The pond's own screen, linked to nobody.
+            assert!(reader(ProfileScope::Guest, true, Some("screen")).reads(&nobodys));
+            for scope in [linked(), ProfileScope::Guest] {
+                assert!(!reader(scope.clone(), false, Some("phone")).reads(&nobodys));
+                assert!(
+                    !reader(scope.clone(), false, None).reads(&nobodys),
+                    "two missing devices are not the same device"
+                );
+                assert_eq!(
+                    reader(scope, false, Some("tablet")).reads(&nobodys),
+                    began_on.is_some()
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_ranked_table_agrees_with_rank_and_covers_every_source() {
         for source in [

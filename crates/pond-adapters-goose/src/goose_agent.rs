@@ -1092,22 +1092,8 @@ impl GooseAdapter {
                 }
             }
         }
-        // Try using the GIAP session_id as-is (e.g. if Goose already stored it).
-        if self
-            .session_manager
-            .get_session(giap_sid, false)
-            .await
-            .is_ok()
-        {
-            self.remember_goose_session(giap_sid, giap_sid).await;
-            tracing::info!(
-                giap_sid = %giap_sid,
-                goose_sid = %giap_sid,
-                branch = "id-as-is",
-                "resolved the engine session"
-            );
-            return giap_sid.to_string();
-        }
+        // Never by the id itself: the engine's are `YYYYMMDD_N`, so a caller could name one and be
+        // handed the conversation it holds.
         // Create a brand-new Goose session; use the GIAP id as the human name.
         match self
             .session_manager
@@ -1135,7 +1121,8 @@ impl GooseAdapter {
             }
             Err(e) => {
                 tracing::warn!("Failed to create Goose session for '{}': {e}", giap_sid);
-                giap_sid.to_string()
+                // No engine session has such an id, so the turn fails rather than finding one.
+                format!("unpaired-{giap_sid}")
             }
         }
     }
@@ -6406,6 +6393,45 @@ mod tests {
     }
 
     use super::*;
+
+    /// A caller picks its conversation's id, and the engine's own ids are easy to guess.
+    #[tokio::test]
+    async fn a_conversation_named_like_an_engine_session_is_not_given_that_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut adapter = GooseAdapter::new(
+            Arc::new(pond_core::user_data::mocks::mock_settings::MockSettingsRepository::new()),
+            Arc::new(
+                pond_core::user_data::mocks::mock_prompt_template::MockPromptTemplateRepository::default(),
+            ),
+            Arc::new(
+                pond_core::user_data::mocks::mock_prompt_extra::MockPromptExtraRepository::default(),
+            ),
+            Arc::new(pond_core::user_data::mocks::mock_skill::MockSkillRepository::default()),
+            Arc::new(pond_core::user_data::mocks::mock_memory::MockMemoryRepository::default()),
+            "http://127.0.0.1:8080".to_string(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Never the developer's own store.
+        adapter.session_manager = Arc::new(SessionManager::new(dir.path().to_path_buf()));
+
+        let lizs = adapter.resolve_goose_session("lizs-conversation").await;
+        assert_eq!(
+            adapter.resolve_goose_session("lizs-conversation").await,
+            lizs,
+            "control: hers is found again"
+        );
+        let named_like_it = adapter.resolve_goose_session(&lizs).await;
+        assert_ne!(named_like_it, lizs);
+        let session = adapter
+            .session_manager
+            .get_session(&named_like_it, false)
+            .await
+            .unwrap();
+        assert_eq!(session.name, lizs, "it has a session of its own");
+    }
 
     #[test]
     fn a_compacted_turn_does_not_count_as_already_shown() {

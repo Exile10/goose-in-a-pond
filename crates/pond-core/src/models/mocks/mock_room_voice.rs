@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::models::domain::room_voice::{
-    RoomEvent, RoomInterrupts, RoomState, RoomStatus, RoomUnavailable, RoomWake,
+    LastHeard, RoomEvent, RoomInterrupts, RoomState, RoomStatus, RoomUnavailable, RoomWake,
 };
 use crate::models::domain::wake_detector::{WakeDetector, WakeDetectorReason};
 use crate::models::ports::room_voice::RoomVoiceControl;
@@ -54,6 +54,15 @@ impl MockRoomVoice {
             s.session_id = None;
         }
         mock
+    }
+
+    /// The room last heard this member.
+    pub fn heard(self, who: LastHeard) -> Self {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_heard = Some(who);
+        self
     }
 
     /// Delivered to every subscriber; returns how many there were.

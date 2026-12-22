@@ -33,6 +33,7 @@ use pond_core::security::ports::handshake::{
     ChallengeResponse, HandshakeRequest, HandshakeResponse, InitRequest, PakeChallenge,
     PakeInitRequest, PakeRefusal, PakeVerifyRequest, RefreshRequest, VerifyRequest,
 };
+use pond_core::shared::domain::session_activity::SessionOrigin;
 use pond_core::shared::ports::event_bus::BusEvent;
 use pond_core::shared::services::chat::ChatService;
 use pond_core::user_data::domain::config_change::{ConfigChange, ConfigChangeKind};
@@ -44,7 +45,7 @@ use pond_core::user_data::domain::schedule::{
 };
 use pond_core::user_data::domain::sensor::SensorReading;
 use pond_core::user_data::domain::session::{
-    IdentificationSource, SessionIdentity, SessionSurface,
+    IdentificationSource, SessionIdentity, SessionReader, SessionSurface,
 };
 use pond_core::user_data::domain::settings::Settings;
 use pond_core::user_data::ports::device_attribution::DeviceAttribution;
@@ -2311,16 +2312,34 @@ struct ChatRequest {
     /// runs as an unidentified speaker's, with no personal data or tools, until it is unlocked.
     #[serde(default)]
     device_locked: bool,
+    /// Whom else the turn may take for its speaker, settled by the handler and never read from the
+    /// body.
+    #[serde(skip)]
+    speaker: TurnSpeaker,
+}
+
+/// Whom a turn takes for its speaker when its device is linked to nobody.
+#[derive(Debug, Clone, Default)]
+enum TurnSpeaker {
+    /// Nobody: the device alone says who is asking.
+    #[default]
+    DeviceOnly,
+    /// Whom a face named on this shared screen, as read by the check that let the turn in. Read
+    /// again later, the conversation could name somebody who joined it while a recording was heard.
+    NamedHere(SessionIdentity),
+    /// The conversation's own member ([`stored_speaker`]): the pond runs this turn itself, to answer
+    /// what they asked.
+    Stored,
 }
 
 /// Non-streaming chat turn; creates the session when `session_id` is absent.
 async fn chat(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     body: Result<Json<ChatRequest>, JsonRejection>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     // From the principal, before the body is parsed, so no body field can stand in for it.
-    let device = proven_device(principal.as_ref());
+    let device = proven_device(caller.principal());
 
     // Resets the inactivity clock and interrupts any background consolidation.
     state.note_user_activity().await;
@@ -2352,42 +2371,34 @@ async fn chat(
         ));
     }
     let session_id = req.session_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-    refuse_another_members_session(&state, principal.as_ref(), &session_id).await?;
-    let session_id = match req.device_locked {
-        true => locked_turn_session(&state, session_id).await,
-        false => session_id,
-    };
+    let (session_id, speaker) =
+        turn_session(&state, &caller, &device, session_id, req.device_locked).await?;
     refuse_without_a_model(&state).await?;
     let storage = &state.session_storage;
 
-    if storage.get_session(&session_id).await.is_err() {
-        storage
-            .create_session(session_id.clone())
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": format!("Failed to create session: {}", e)})),
-                )
-            })?;
-        mark_session_surface(&state, &session_id, &device).await;
-    }
+    begin_session(&state, &session_id, &device)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("Failed to create session: {e:#}")})),
+            )
+        })?;
 
     let model_role = "chat";
 
-    // Scope resolved exactly as /chat/stream does, so both endpoints agree on the speaker.
-    let scope = match req.device_locked {
-        true => locked_turn_scope(&session_id),
-        false => resolve_turn_scope(&state, &session_id, &device).await,
-    };
-    let service = ChatService::new(state.agent.clone(), session_id.clone(), storage.clone())
-        .with_profile_scope(scope)
-        .with_device_locked(req.device_locked);
-
-    // As every turn path does before the model: wait out a quiet compaction in the way.
+    // As every turn path does before the model: wait out a quiet compaction in the way. Before the
+    // scope, which checks the conversation is still the speaker's.
     if let Some(wait) = state.runs.quiet_passes().turn_arrives(&session_id) {
         wait.until_the_pass_ends().await;
     }
+
+    // Scope resolved exactly as /chat/stream does, so both endpoints agree on the speaker.
+    let scope =
+        resolve_turn_scope(&state, &session_id, &device, &speaker, req.device_locked).await?;
+    let service = ChatService::new(state.agent.clone(), session_id.clone(), storage.clone())
+        .with_profile_scope(scope)
+        .with_device_locked(req.device_locked);
 
     let response_text = service.chat_once(req.message).await.map_err(|e| {
         (
@@ -2737,6 +2748,7 @@ async fn tts_synthesise(
 /// Streams a chat turn as SSE JSON frames, ending with `{"done": true, ...}` once persisted.
 async fn chat_stream(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
     peer: Result<
         axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -2770,19 +2782,19 @@ async fn chat_stream(
         )
     })?;
 
-    if let Some(session_id) = req.session_id.as_deref() {
-        refuse_another_members_session(&state, principal.as_ref(), session_id).await?;
+    if let Some(asked) = req.session_id.take() {
+        let (session_id, speaker) =
+            turn_session(&state, &caller, &device, asked, req.device_locked).await?;
         // A turn there waits on questions: the typed words answer them as "Other".
         if !req.device_locked && req.audio.is_empty() {
-            if let Some(answered) = typed_answer(&state, session_id, &req.message).await {
+            if let Some(answered) = typed_answer(&state, &session_id, &req.message).await {
                 return Ok(answered.into_response());
             }
         }
+        req.session_id = Some(session_id);
+        req.speaker = speaker;
     }
     if req.device_locked {
-        if let Some(session_id) = req.session_id.take() {
-            req.session_id = Some(locked_turn_session(&state, session_id).await);
-        }
         // A research task would run as the phone's member, which a locked phone does not prove.
         req.deep_research = false;
     }
@@ -2852,6 +2864,15 @@ async fn chat_stream(
         })?;
 
     let run = new_run(&req, &device, crate::runs::RunPolicy::Detached);
+    // Before the run is told of: whoever asks for it by its conversation must find that too.
+    begin_session(&state, &run.session_id, &device)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("Failed to create session: {e:#}")})),
+            )
+        })?;
     state.runs.registry.insert(run.clone()).map_err(|e| {
         let crate::runs::RegistryFull::AtCap { active, max } = e;
         (
@@ -3869,12 +3890,25 @@ pub async fn answer_cut_turns(state: Arc<AppState>, since: chrono::DateTime<chro
         if pond_made || turn.text.trim().is_empty() {
             continue;
         }
-        let Ok(req) = serde_json::from_value::<ChatRequest>(json!({
+        let Ok(mut req) = serde_json::from_value::<ChatRequest>(json!({
             "session_id": turn.session_id,
             "message": turn.text,
             "resumable": true,
         })) else {
             continue;
+        };
+        req.speaker = TurnSpeaker::Stored;
+        // Only a locked phone's turn leaves its phone's conversation nobody's, or an unlinked
+        // phone's. Answered as anyone else's, it would keep a member's answer where the next person
+        // to hold the locked phone hears it.
+        req.device_locked = match state.session_storage.get_session(&turn.session_id).await {
+            Ok(session) => {
+                session.profile_id.is_none() && session.surface == Some(SessionSurface::Phone)
+            }
+            Err(error) => {
+                tracing::warn!(%error, session_id = %turn.session_id, "could not read whose turn a stop cut off; leaving it unanswered");
+                continue;
+            }
         };
         let Ok(run_permit) = state.runs.permits.clone().try_acquire_owned() else {
             break;
@@ -3917,12 +3951,46 @@ pub async fn answer_cut_turns(state: Arc<AppState>, since: chrono::DateTime<chro
                     QUIET_PASS_KEY,
                 ),
             };
-            if let Err(error) = sender.broadcast(notice).await {
-                tracing::warn!(%error, "could not tell the household a cut turn was answered");
-            }
+            tell_whose_turn_it_was(&state, sender.as_ref(), &turn.session_id, notice).await;
         }
     }
     answered
+}
+
+/// Tells whoever a conversation belongs to: its member, else the device it was begun on. One begun
+/// at the pond itself is the household's.
+async fn tell_whose_turn_it_was(
+    state: &AppState,
+    sender: &dyn pond_core::mcp::ports::notification::NotificationSender,
+    session_id: &str,
+    mut notice: pond_core::mcp::ports::notification::Notification,
+) {
+    let session = match state.session_storage.get_session(session_id).await {
+        Ok(session) => session,
+        Err(error) => {
+            tracing::warn!(%error, session_id, "could not read whose cut turn was answered; telling nobody");
+            return;
+        }
+    };
+    let told = match (session.profile_id, session.surface_device_id) {
+        (Some(member), _) => match &state.member_notifier {
+            Some(notifier) => {
+                notifier.notify_member(&member, notice).await;
+                Ok(())
+            }
+            None => Err(anyhow::anyhow!(
+                "this pond has nothing to reach a member with"
+            )),
+        },
+        (None, Some(device)) => {
+            notice.target = device;
+            sender.send(notice).await
+        }
+        (None, None) => sender.broadcast(notice).await,
+    };
+    if let Err(error) = told {
+        tracing::warn!(%error, session_id, "could not say a cut turn was answered");
+    }
 }
 
 /// Sends `message` into `session_id` as the member's next message and runs the turn detached,
@@ -3933,13 +4001,14 @@ pub(crate) async fn answer_in_session(
     session_id: String,
     message: String,
 ) -> bool {
-    let Ok(req) = serde_json::from_value::<ChatRequest>(json!({
+    let Ok(mut req) = serde_json::from_value::<ChatRequest>(json!({
         "session_id": session_id,
         "message": message,
         "resumable": true,
     })) else {
         return false;
     };
+    req.speaker = TurnSpeaker::Stored;
     let Ok(run_permit) = state.runs.permits.clone().try_acquire_owned() else {
         tracing::warn!(%session_id, "late answers could not start a turn: the run cap is full");
         return false;
@@ -4000,14 +4069,11 @@ async fn drive_turn(
     let session_id = run.session_id.clone();
     let storage = &state.session_storage;
 
-    if storage.get_session(&session_id).await.is_err() {
-        if let Err(e) = storage.create_session(session_id.clone()).await {
-            let data = json!({"error": format!("Failed to create session: {}", e)}).to_string();
-            run.push(data, true);
-            run.finish(crate::runs::RunState::Failed);
-            return;
-        }
-        mark_session_surface(state, &session_id, &device).await;
+    if let Err(e) = begin_session(state, &session_id, &device).await {
+        let data = json!({"error": format!("Failed to create session: {e:#}")}).to_string();
+        run.push(data, true);
+        run.finish(crate::runs::RunState::Failed);
+        return;
     }
 
     let settings = state.settings_repo.get().await.unwrap_or_default();
@@ -4018,9 +4084,21 @@ async fn drive_turn(
     let model_role = "chat";
 
     // Shared with the AgentRequest so memory is written under the identity it was read under.
-    let turn_scope = match req.device_locked {
-        true => locked_turn_scope(&session_id),
-        false => resolve_turn_scope(state, &session_id, &device).await,
+    let turn_scope = match resolve_turn_scope(
+        state,
+        &session_id,
+        &device,
+        &req.speaker,
+        req.device_locked,
+    )
+    .await
+    {
+        Ok(scope) => scope,
+        Err((_, Json(refusal))) => {
+            run.push(refusal.to_string(), true);
+            run.finish(crate::runs::RunState::Failed);
+            return;
+        }
     };
 
     let mut chat_service = pond_core::shared::services::chat::ChatService::new(
@@ -4121,6 +4199,16 @@ async fn drive_turn(
             .to_string();
             run.push(status, false);
         }
+    }
+
+    // Again, after those waits: the engine is about to read the conversation.
+    if let Err((_, Json(refusal))) =
+        still_the_speakers(state, &session_id, &turn_scope, &req.speaker).await
+    {
+        take_back_question(state, &session_id, &user_message_id).await;
+        run.push(refusal.to_string(), true);
+        run.finish(crate::runs::RunState::Failed);
+        return;
     }
 
     let mut usage_prompt_tokens: u32 = 0;
@@ -4786,32 +4874,55 @@ fn attach_sse(
 
 // ── Reattaching to a run in flight ────────────────────────────────────────────
 
-/// May this caller follow this run? Only the device that started it: frames can be private.
-fn may_reattach(run: &crate::runs::RunHandle, device: &ProvenDevice) -> bool {
+/// May this caller follow this run? The device that started it: frames can be private. One the pond
+/// started itself, answering late or after a stop, is whoever's may use its conversation, and
+/// nobody's once that is deleted.
+async fn may_reattach(
+    state: &Arc<AppState>,
+    run: &crate::runs::RunHandle,
+    caller: &crate::member_access::Caller,
+) -> Result<bool, (StatusCode, Json<Value>)> {
     match &run.owner {
-        crate::runs::RunOwner::Device(owner) => device.id() == Some(owner.as_str()),
-        crate::runs::RunOwner::Unattributed => true,
+        crate::runs::RunOwner::Device(owner) => Ok(caller.device() == Some(owner.as_str())),
+        crate::runs::RunOwner::Unattributed => {
+            crate::member_access::caller_may_use_session(state, caller, &run.session_id).await
+        }
     }
 }
 
 /// Finds the run; unknown and not-yours are the same 404, so run ids can't be probed.
-fn lookup_run(
-    state: &AppState,
+async fn lookup_run(
+    state: &Arc<AppState>,
     run_id: &str,
-    device: &ProvenDevice,
+    caller: &crate::member_access::Caller,
 ) -> Result<Arc<crate::runs::RunHandle>, (StatusCode, Json<Value>)> {
     let not_found = || (StatusCode::NOT_FOUND, Json(json!({"error": "unknown run"})));
     let run = state.runs.registry.get(run_id).ok_or_else(not_found)?;
-    if !may_reattach(&run, device) {
+    if !may_reattach(state, &run, caller).await? {
         tracing::warn!(
             target: "giap::runs",
             run_id = %run_id,
-            asking_device = ?device.id(),
+            asking_device = ?caller.device(),
             "refused a reattach: the run belongs to another device"
         );
         return Err(not_found());
     }
     Ok(run)
+}
+
+/// The run in flight in this conversation, or the 404 that says there is none the caller may follow.
+async fn active_run(
+    state: &Arc<AppState>,
+    session_id: &str,
+    caller: &crate::member_access::Caller,
+) -> Result<Arc<crate::runs::RunHandle>, (StatusCode, Json<Value>)> {
+    match state.runs.registry.for_session(session_id) {
+        Some(run) if may_reattach(state, &run, caller).await? => Ok(run),
+        _ => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no active run for this session"})),
+        )),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -4827,21 +4938,10 @@ struct ReattachQuery {
 /// What a client that only knows its session id needs to find its way back.
 async fn session_active_run(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(session_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let device = proven_device(principal.as_ref());
-    let run = state
-        .runs
-        .registry
-        .for_session(&session_id)
-        .filter(|r| may_reattach(r, &device))
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "no active run for this session"})),
-            )
-        })?;
+    let run = active_run(&state, &session_id, &caller).await?;
     Ok(Json(json!({
         "run_id": run.run_id,
         "session_id": run.session_id,
@@ -4856,14 +4956,12 @@ async fn session_active_run(
 /// Follow a run that is already in flight, or replay one that just finished.
 async fn reattach_run_events(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(run_id): Path<String>,
     Query(q): Query<ReattachQuery>,
     headers: axum::http::HeaderMap,
 ) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)>
 {
-    let device = proven_device(principal.as_ref());
-
     // Another epoch's run died with the last process: 410, distinguishable from an aged-out 404.
     if let Some(epoch) = q.epoch.as_deref() {
         if epoch != state.runs.epoch {
@@ -4879,7 +4977,7 @@ async fn reattach_run_events(
         }
     }
 
-    let run = lookup_run(&state, &run_id, &device)?;
+    let run = lookup_run(&state, &run_id, &caller).await?;
 
     // Browsers resend `Last-Event-ID` themselves; `after_seq` survives a restart. The larger wins.
     let from_header = headers
@@ -4911,12 +5009,11 @@ async fn reattach_run_events(
 /// Stops a run (dropping the connection doesn't stop a detached one). Idempotent.
 async fn cancel_run(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(run_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let device = proven_device(principal.as_ref());
-    let run = lookup_run(&state, &run_id, &device)?;
-    cancel_handle(&run, device.id());
+    let run = lookup_run(&state, &run_id, &caller).await?;
+    cancel_handle(&run, caller.device());
     Ok(Json(json!({
         "run_id": run.run_id,
         "state": run.state(),
@@ -4927,22 +5024,11 @@ async fn cancel_run(
 /// The same stop, for a caller that knows the session rather than the run.
 async fn cancel_session_run(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(session_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let device = proven_device(principal.as_ref());
-    let run = state
-        .runs
-        .registry
-        .for_session(&session_id)
-        .filter(|r| may_reattach(r, &device))
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "no active run for this session"})),
-            )
-        })?;
-    cancel_handle(&run, device.id());
+    let run = active_run(&state, &session_id, &caller).await?;
+    cancel_handle(&run, caller.device());
     Ok(Json(json!({
         "run_id": run.run_id,
         "state": run.state(),
@@ -4965,6 +5051,33 @@ fn cancel_handle(run: &crate::runs::RunHandle, requested_by: Option<&str>) {
     run.cancel.cancel();
 }
 
+/// Makes the conversation a turn is about to run in, unless the pond has it: a member's own Goose
+/// thread as theirs, any other as begun on `device`.
+async fn begin_session(
+    state: &Arc<AppState>,
+    session_id: &str,
+    device: &ProvenDevice,
+) -> anyhow::Result<()> {
+    use pond_core::shared::services::goose_thread::{member_of_thread, GooseThread};
+    match state.session_storage.get_session(session_id).await {
+        Ok(_) => return Ok(()),
+        Err(SessionStorageError::SessionNotFound(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+    if let Some(member) = member_of_thread(session_id) {
+        GooseThread::new(state.session_storage.clone())
+            .open(Some(member))
+            .await?;
+        return Ok(());
+    }
+    state
+        .session_storage
+        .create_session(session_id.to_string())
+        .await?;
+    mark_session_surface(state, session_id, device).await;
+    Ok(())
+}
+
 /// Records where a conversation just made was started: the paired device's kind, else the pond.
 async fn mark_session_surface(state: &AppState, session_id: &str, device: &ProvenDevice) {
     let surface = match device.id() {
@@ -4975,8 +5088,9 @@ async fn mark_session_surface(state: &AppState, session_id: &str, device: &Prove
             }
             Ok(None) => SessionSurface::Pond,
             Err(error) => {
-                tracing::warn!(%error, session_id, "could not read the device a conversation began on");
-                return;
+                // The device still counts: without it a guest could not read their own.
+                tracing::warn!(%error, session_id, "could not read the kind of device a conversation began on");
+                SessionSurface::Pond
             }
         },
     };
@@ -5015,20 +5129,14 @@ impl SessionListQuery {
 /// left out.
 async fn list_sessions(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Query(query): Query<SessionListQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    use pond_core::user_data::domain::session::SessionIdentity;
-
-    let caller =
-        read_only_caller_scope(&state, principal.as_ref().map(|axum::Extension(p)| p), None).await;
-    let caller_device = principal
-        .as_ref()
-        .and_then(|axum::Extension(p)| p.device_id.clone());
+    let reader = crate::member_access::session_reader(&state, &caller).await?;
     let began_here = |s: &pond_core::user_data::domain::session::Session| {
-        caller_device.is_some() && s.surface_device_id == caller_device
+        reader.device_id.is_some() && s.surface_device_id == reader.device_id
     };
-    // Another member's conversation is left out by the rule its messages are read by.
+    // What the caller may not read is left out by the rule its messages are read by.
     let sessions: Vec<_> = state
         .session_storage
         .list_sessions()
@@ -5040,13 +5148,7 @@ async fn list_sessions(
             )
         })?
         .into_iter()
-        .filter(|s| {
-            SessionIdentity {
-                profile_id: s.profile_id.clone(),
-                ..SessionIdentity::unknown()
-            }
-            .readable_by(&caller)
-        })
+        .filter(|s| reader.reads(s))
         .collect();
 
     let mut session_list: Vec<Value> = Vec::with_capacity(sessions.len());
@@ -5382,13 +5484,15 @@ async fn rename_session(
 /// Deletes a session and its messages; idempotent (a missing session also gets 204).
 async fn delete_session(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<Value>)> {
     use pond_core::user_data::ports::session_storage::SessionStorageError;
 
     // Another member's conversation reads as a missing one, as it does for its messages.
-    if !caller_may_read_session(&state, principal.as_ref(), &session_id).await {
+    if !crate::member_access::is_unknown_session(&state, &session_id).await?
+        && !crate::member_access::caller_may_read_session(&state, &caller, &session_id).await?
+    {
         let missing = SessionStorageError::SessionNotFound(session_id);
         return Err((
             StatusCode::NOT_FOUND,
@@ -5494,56 +5598,10 @@ async fn set_message_feedback_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Refuses a turn on another member's conversation, which the turn would replay to the model. The
-/// session counts towards who calls, so a kiosk a face identified keeps its own conversation.
-async fn refuse_another_members_session(
-    state: &Arc<AppState>,
-    principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
-    session_id: &str,
-) -> Result<(), (StatusCode, Json<Value>)> {
-    let caller = read_only_caller_scope(
-        state,
-        principal.map(|axum::Extension(p)| p),
-        Some(session_id),
-    )
-    .await;
-    let readable = state
-        .session_storage
-        .get_session_identity(session_id)
-        .await
-        .is_ok_and(|identity| identity.readable_by(&caller));
-    if readable {
-        return Ok(());
-    }
-    Err((
-        StatusCode::NOT_FOUND,
-        Json(json!({"error": format!("Session not found: {session_id}")})),
-    ))
-}
-
-/// Whether the caller may read this conversation: their own member's, or nobody's.
-/// The caller is resolved from their device alone; resolving from the session asked for would
-/// make every unattributed caller that session's member.
-pub(crate) async fn caller_may_read_session(
-    state: &Arc<AppState>,
-    principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
-    session_id: &str,
-) -> bool {
-    let principal = principal.map(|axum::Extension(p)| p);
-    let caller = read_only_caller_scope(state, principal, None).await;
-    match state.session_storage.get_session_identity(session_id).await {
-        Ok(identity) => identity.readable_by(&caller),
-        Err(e) => {
-            tracing::warn!(error = %e, session_id, "could not read whose conversation this is");
-            false
-        }
-    }
-}
-
 /// Session messages: the newest `limit` (≤500) by default, or oldest-first from `offset`.
 async fn get_session_messages(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(session_id): Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -5551,7 +5609,7 @@ async fn get_session_messages(
     use pond_core::user_data::ports::session_storage::SessionStorageError;
 
     // Another member's conversation reads as a missing one, so an id can't be probed either.
-    if !caller_may_read_session(&state, principal.as_ref(), &session_id).await {
+    if !crate::member_access::caller_may_read_session(&state, &caller, &session_id).await? {
         let missing = SessionStorageError::SessionNotFound(session_id);
         return Err((
             StatusCode::NOT_FOUND,
@@ -5912,12 +5970,13 @@ fn urlencoding_lite(s: &str) -> String {
 /// Bearer-protected, so not usable as a bare `<img src>`; the desktop fetches it with its token.
 async fn get_session_attachment(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path((session_id, attachment_id)): Path<(String, String)>,
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
     use axum::response::IntoResponse;
 
-    let owns_it = caller_may_read_session(&state, principal.as_ref(), &session_id).await
+    let owns_it = crate::member_access::caller_may_read_session(&state, &caller, &session_id)
+        .await?
         && state
             .session_storage
             .list_session_attachments(&session_id)
@@ -14773,7 +14832,7 @@ async fn mcp_call_tool(
 /// `POST /api/v1/agent/chat/stream` — the Goose agentic loop, with MCP tools, streamed as SSE.
 async fn agent_chat_stream(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -14781,7 +14840,7 @@ async fn agent_chat_stream(
     use pond_core::shared::domain::agent::AgentRequest;
 
     // Device identity comes from the principal, never the hand-parsed body.
-    let device = proven_device(principal.as_ref());
+    let device = proven_device(caller.principal());
 
     // Resets the inactivity clock and interrupts any background consolidation.
     state.note_user_activity().await;
@@ -14850,10 +14909,12 @@ async fn agent_chat_stream(
             }
         },
     };
-    if let Err(resp) = refuse_another_members_session(&state, principal.as_ref(), &session_id).await
-    {
-        return resp.into_response();
-    }
+    let device_locked = body["device_locked"].as_bool().unwrap_or(false);
+    let (session_id, speaker) =
+        match turn_session(&state, &caller, &device, session_id, device_locked).await {
+            Ok(settled) => settled,
+            Err(resp) => return resp.into_response(),
+        };
     if let Err(resp) = refuse_without_a_model(&state).await {
         return resp.into_response();
     }
@@ -14899,17 +14960,21 @@ async fn agent_chat_stream(
             .unwrap_or(false);
 
         // Session row first: scope resolution and the user message both depend on it.
-        if storage.get_session(&session_id).await.is_err() {
-            if let Err(e) = storage.create_session(session_id.clone()).await {
-                yield Ok(Event::default().data(json!({"error": e.to_string()}).to_string()));
-                return;
-            }
-            mark_session_surface(&state, &session_id, &device).await;
+        if let Err(e) = begin_session(&state, &session_id, &device).await {
+            yield Ok(Event::default().data(json!({"error": format!("{e:#}")}).to_string()));
+            return;
         }
 
         // After the session row exists, and before `ChatService`: its default scope is Household,
         // so building it first would attribute extracted memory to the whole household.
-        let turn_scope = resolve_turn_scope(&state, &session_id, &device).await;
+        let turn_scope =
+            match resolve_turn_scope(&state, &session_id, &device, &speaker, device_locked).await {
+                Ok(scope) => scope,
+                Err((_, Json(refusal))) => {
+                    yield Ok(Event::default().data(refusal.to_string()));
+                    return;
+                }
+            };
 
         let mut chat_service = pond_core::shared::services::chat::ChatService::new(
             agent.clone(),
@@ -14927,10 +14992,13 @@ async fn agent_chat_stream(
             &audio,
             &documents,
         );
-        if let Err(e) = chat_service.persist_user_message_with_images(&saved_text, images.clone()).await {
-            yield Ok(Event::default().data(json!({"error": format!("Failed to persist user message: {}", e)}).to_string()));
-            return;
-        }
+        let user_message_id = match chat_service.persist_user_message_with_images(&saved_text, images.clone()).await {
+            Ok(id) => id,
+            Err(e) => {
+                yield Ok(Event::default().data(json!({"error": format!("Failed to persist user message: {}", e)}).to_string()));
+                return;
+            }
+        };
 
         // As every turn path does before the model: wait out a quiet compaction in the way.
         if let Some(wait) = state.runs.quiet_passes().turn_arrives(&session_id) {
@@ -14938,6 +15006,14 @@ async fn agent_chat_stream(
                 yield Ok(Event::default().data(json!({"type": "status", "content": "Compacting context..."}).to_string()));
             }
             wait.until_the_pass_ends().await;
+        }
+        // Again after the wait, as `/chat/stream` does.
+        if let Err((_, Json(refusal))) =
+            still_the_speakers(&state, &session_id, &turn_scope, &speaker).await
+        {
+            take_back_question(&state, &session_id, &user_message_id).await;
+            yield Ok(Event::default().data(refusal.to_string()));
+            return;
         }
 
         // Shared with `/chat/stream` so both routes fold engine events into a turn identically.
@@ -14962,7 +15038,7 @@ async fn agent_chat_stream(
             deep_research_clarify: None,
             interview: None,
             device_place: None,
-            device_locked: false,
+            device_locked,
         };
 
         let mut agent_stream = match agent.chat_stream(request).await {
@@ -17584,7 +17660,7 @@ async fn memory_caller_scope(
     state: &Arc<AppState>,
     principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
 ) -> ProfileScope {
-    read_only_caller_scope(state, principal.map(|axum::Extension(p)| p), None).await
+    scope_from_principal(state, principal).await
 }
 
 /// A memory the caller may change, or the response that refuses it; another member's reads as
@@ -18004,54 +18080,6 @@ const SUGGESTION_MEMORY_CEILING: usize = 500;
 /// The inbox suggestor's window: a week, since today's mail sync may not have run yet.
 const SUGGESTION_MAIL_WINDOW_DAYS: i64 = 7;
 
-/// The caller's read scope, resolved without writing anything back.
-async fn read_only_caller_scope(
-    state: &Arc<AppState>,
-    principal: Option<&pond_core::security::ports::policy::Principal>,
-    session_id: Option<&str>,
-) -> pond_core::user_data::domain::profile::ProfileScope {
-    use pond_core::user_data::domain::session::SessionIdentity;
-    use pond_core::user_data::services::identity_resolution;
-
-    // A failed read counts as several members, i.e. Guest: every unknown here narrows.
-    let members = match state.profile_repo.list().await {
-        Ok(p) => p.len(),
-        Err(e) => {
-            tracing::debug!(error = %e, "suggestions: could not count members; showing the shared tier");
-            2
-        }
-    };
-
-    // Built as `resolve_turn_scope` builds it, but not written back. Via `ProvenDevice::rung`:
-    // `device_rung_wiring.rs` fails any site that fills this rung another way.
-    let device = principal
-        .map(ProvenDevice::from_principal)
-        .unwrap_or_else(ProvenDevice::none);
-    let device_rung = match device.id() {
-        None => DeviceRung::NoDevice,
-        Some(device_id) => device.rung(device_attribution(state).device_profile(device_id).await),
-    };
-
-    // No session is normal for a cold Dashboard, not an error.
-    let session_identity = match session_id {
-        Some(sid) => state
-            .session_storage
-            .get_session_identity(sid)
-            .await
-            .unwrap_or_else(|_| SessionIdentity::unknown()),
-        None => SessionIdentity::unknown(),
-    };
-
-    let resolved = identity_resolution::resolve(&identity_resolution::ResolutionInputs {
-        paired_device_profile: device_rung.profile_id(),
-        session: &session_identity,
-        household_has_multiple_members: members > 1,
-    });
-
-    // Return the scope, not an audience: the scope decides whose rows may be read.
-    resolved.scope
-}
-
 /// Connected, enabled tool groups; a failed extension must not offer a card it can't serve.
 /// An empty list is `Unknown`: the manager reports nothing until the model provider is up.
 async fn suggestion_groups(state: &Arc<AppState>) -> GroupsKnown {
@@ -18105,7 +18133,7 @@ struct ListSuggestionsQuery {
 /// `GET /api/v1/suggestions` -- what this household might want to ask.
 async fn list_suggestions(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Query(query): Query<ListSuggestionsQuery>,
 ) -> impl axum::response::IntoResponse {
     use pond_core::context::domain::SourceKind;
@@ -18114,9 +18142,9 @@ async fn list_suggestions(
     use pond_core::user_data::domain::profile::ProfileScope;
     use pond_core::user_data::services::{location, suggestion};
 
-    let principal_ref = principal.as_ref().map(|axum::Extension(p)| p);
-    let read_scope =
-        read_only_caller_scope(&state, principal_ref, query.session_id.as_deref()).await;
+    let read_scope = identity_in_session(&state, &caller, query.session_id.as_deref())
+        .await
+        .scope;
     let audience = match read_scope {
         ProfileScope::Guest => suggestion::Audience::Shared,
         _ => suggestion::Audience::Personal,
@@ -18429,14 +18457,15 @@ const REMINDERS_PAGE_DEFAULT: usize = 100;
 /// `GET /api/v1/reminders` -- pending reminders only, most recently said first.
 async fn list_reminders(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Query(query): Query<ListRemindersQuery>,
 ) -> impl axum::response::IntoResponse {
     use pond_core::user_data::ports::reminder_repository::ReminderRepository;
 
     // Scoped: rows carry their member's `profile_id`, so an unscoped read would leak them.
-    let principal_ref = principal.as_ref().map(|axum::Extension(p)| p);
-    let scope = read_only_caller_scope(&state, principal_ref, query.session_id.as_deref()).await;
+    let scope = identity_in_session(&state, &caller, query.session_id.as_deref())
+        .await
+        .scope;
 
     let limit = query
         .limit
@@ -18465,7 +18494,7 @@ async fn list_reminders(
 /// 404 when nothing moved; the store decides that atomically, never check-then-write.
 async fn dismiss_reminder(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
     Query(query): Query<DismissReminderQuery>,
 ) -> impl axum::response::IntoResponse {
@@ -18473,8 +18502,9 @@ async fn dismiss_reminder(
     use pond_core::user_data::ports::reminder_repository::ReminderRepository;
 
     // Scoped like the read: out of scope is a 404, indistinguishable from a missing id.
-    let principal_ref = principal.as_ref().map(|axum::Extension(p)| p);
-    let scope = read_only_caller_scope(&state, principal_ref, query.session_id.as_deref()).await;
+    let scope = identity_in_session(&state, &caller, query.session_id.as_deref())
+        .await
+        .scope;
 
     match reminder_repo(&state)
         .set_disposition(
@@ -20547,12 +20577,12 @@ fn substitute_recipe_params(
 async fn run_recipe(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     body: Option<Json<RunRecipeRequest>>,
 ) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)>
 {
     // The speaker is the device this caller's token was issued to, never the request body.
-    let device = proven_device(principal.as_ref());
+    let device = proven_device(caller.principal());
 
     let repo = state.recipe_repo.as_ref().ok_or_else(|| {
         (
@@ -20582,6 +20612,13 @@ async fn run_recipe(
     }
 
     let body = body.map(|Json(b)| b).unwrap_or_default();
+    let (session_id, speaker) = match body.session_id.clone() {
+        Some(asked) => {
+            let (id, speaker) = turn_session(&state, &caller, &device, asked, false).await?;
+            (Some(id), speaker)
+        }
+        None => (None, TurnSpeaker::default()),
+    };
     let supplied_params = body.parameters.clone().unwrap_or_default();
 
     let parsed = match RecipeYaml::parse(&recipe.yaml) {
@@ -20662,7 +20699,8 @@ async fn run_recipe(
     let chat_req = ChatRequest {
         // Schedule-driven: no client will come back to resume it.
         resumable: false,
-        session_id: body.session_id,
+        session_id,
+        speaker,
         message: prompt,
         images: Vec::new(),
         audio: Vec::new(),
@@ -22088,9 +22126,9 @@ fn proposal_caller_refusal(session_id: &str, reason: &str) -> (StatusCode, Json<
 async fn proposal_caller(
     state: &Arc<AppState>,
     session_id: &str,
-    device: &ProvenDevice,
+    caller: &crate::member_access::Caller,
 ) -> Result<(ProfileScope, ProposalAudience), (StatusCode, Json<Value>)> {
-    proposal_caller_with_source(state, session_id, device)
+    proposal_caller_with_source(state, session_id, caller)
         .await
         .map(|(scope, audience, _)| (scope, audience))
 }
@@ -22099,9 +22137,9 @@ async fn proposal_caller(
 async fn proposal_caller_with_source(
     state: &Arc<AppState>,
     session_id: &str,
-    device: &ProvenDevice,
+    caller: &crate::member_access::Caller,
 ) -> Result<(ProfileScope, ProposalAudience, IdentificationSource), (StatusCode, Json<Value>)> {
-    let resolved = resolve_turn_identity(state, session_id, device).await;
+    let resolved = identity_in_session(state, caller, Some(session_id)).await;
     let (scope, source) = (resolved.scope, resolved.source);
     match ProposalAudience::from_scope(&scope) {
         Ok(audience) => Ok((scope, audience, source)),
@@ -22195,12 +22233,11 @@ struct ProposalCallerQuery {
 /// No list-all route by design (its only caller is a broadcast); expiry is filtered in SQL.
 async fn list_proposals(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Query(query): Query<ProposalCallerQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    // Device from the principal only, so a query string can't widen who the caller is.
-    let device = proven_device(principal.as_ref());
-    let (_scope, audience) = proposal_caller(&state, &query.session_id, &device).await?;
+    // A query string can't widen who the caller is: a conversation counts only on its own screen.
+    let (_scope, audience) = proposal_caller(&state, &query.session_id, &caller).await?;
 
     let proposals = proposal_repo(&state)
         .list_live_for(audience.profile_id(), chrono::Utc::now())
@@ -22245,12 +22282,12 @@ struct OfferAnswer {
 /// Taking returns the words to send as their own turn; nothing is done here.
 async fn answer_offer(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path((session_id, message_id)): Path<(String, String)>,
     Json(answer): Json<OfferAnswer>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     use pond_core::user_data::domain::message_note::OfferState;
-    refuse_another_members_session(&state, principal.as_ref(), &session_id).await?;
+    crate::member_access::require_session(&state, &caller, &session_id).await?;
     let no_offer = || {
         (
             StatusCode::NOT_FOUND,
@@ -22304,7 +22341,7 @@ async fn answer_offer(
         let _ = decide_proposal(
             State(state.clone()),
             Path(id),
-            principal,
+            caller,
             Ok(Json(DecideProposalRequest {
                 session_id: session_id.clone(),
                 decision,
@@ -22328,14 +22365,13 @@ async fn answer_offer(
 async fn decide_proposal(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     body: Result<Json<DecideProposalRequest>, JsonRejection>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    // Device from the principal; a body `device_id` is a 400 (`deny_unknown_fields`).
-    let device = proven_device(principal.as_ref());
+    // The device is the caller's; a body `device_id` is a 400 (`deny_unknown_fields`).
     let Json(request) = body.map_err(|_| bad_body())?;
     let (scope, _audience, source) =
-        proposal_caller_with_source(&state, &request.session_id, &device).await?;
+        proposal_caller_with_source(&state, &request.session_id, &caller).await?;
 
     // Expired, decided, user-staged draft and absent all get the same 404 on purpose.
     let proposal = proposal_repo(&state)
@@ -22399,16 +22435,6 @@ async fn decide_proposal(
     })))
 }
 
-/// Resolves whose turn this is, once, at the edge; every failure narrows rather than widens.
-/// `device` is a [`ProvenDevice`] because a paired device outranks every other identity proof.
-async fn resolve_turn_scope(
-    state: &Arc<AppState>,
-    session_id: &str,
-    device: &ProvenDevice,
-) -> ProfileScope {
-    resolve_turn_identity(state, session_id, device).await.scope
-}
-
 /// A turn from a locked phone is an unidentified speaker's, whoever the phone belongs to: the
 /// voice that woke it over the lock screen does not prove who is holding it. Taken in place of
 /// [`resolve_turn_scope`], so the conversation is not claimed for the phone's member either; the
@@ -22422,15 +22448,47 @@ fn locked_turn_scope(session_id: &str) -> ProfileScope {
     ProfileScope::Guest
 }
 
+/// The conversation a turn runs in, and whom it names on this screen: the one asked for, if the
+/// caller may use or begin it, or the one a locked phone's turn is moved to.
+async fn turn_session(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+    device: &ProvenDevice,
+    asked: String,
+    device_locked: bool,
+) -> Result<(String, TurnSpeaker), (StatusCode, Json<Value>)> {
+    if device_locked {
+        let session_id = locked_turn_session(state, asked, device).await;
+        return Ok((session_id, TurnSpeaker::DeviceOnly));
+    }
+    crate::member_access::require_session_for_turn(state, caller, &asked).await?;
+    let speaker = match crate::member_access::identified_here(state, caller, &asked).await? {
+        Some(named) => TurnSpeaker::NamedHere(named),
+        None => TurnSpeaker::DeviceOnly,
+    };
+    Ok((asked, speaker))
+}
+
 /// The conversation a locked phone's turn runs in. A member's own conversation would replay
-/// their earlier answers to whoever holds the phone, so such a turn starts a new one instead.
-async fn locked_turn_session(state: &AppState, session_id: String) -> String {
-    match state
-        .session_storage
-        .get_session_identity(&session_id)
-        .await
-    {
-        Ok(identity) if identity.readable_by(&ProfileScope::Guest) => session_id,
+/// their earlier answers to whoever holds the phone, and so would the household's, so such a turn
+/// goes on only in nobody's conversation begun on this phone, and starts a new one otherwise.
+async fn locked_turn_session(
+    state: &AppState,
+    session_id: String,
+    device: &ProvenDevice,
+) -> String {
+    let phone = SessionReader {
+        scope: ProfileScope::Guest,
+        is_member: false,
+        device_id: device.id().map(str::to_owned),
+    };
+    match state.session_storage.get_session(&session_id).await {
+        Err(SessionStorageError::SessionNotFound(_))
+            if SessionOrigin::of(&session_id).is_human() =>
+        {
+            session_id
+        }
+        Ok(session) if phone.reads(&session) => session_id,
         read => {
             if let Err(e) = read {
                 tracing::warn!(
@@ -22444,31 +22502,118 @@ async fn locked_turn_session(state: &AppState, session_id: String) -> String {
                 kind = "turn_device_locked_new_session",
                 asked = %session_id,
                 session_id = %fresh,
-                "a locked phone asked in a member's conversation; the turn starts a new one"
+                "a locked phone asked in a conversation that is not only its own; the turn starts a new one"
             );
             fresh
         }
     }
 }
 
-/// [`resolve_turn_scope`] with the evidence it rested on, for decisions a voice match may not make.
-async fn resolve_turn_identity(
+/// Resolves whose turn this is, once, at the edge; every failure narrows rather than widens.
+/// `device` is a [`ProvenDevice`] because a paired device outranks every other identity proof.
+///
+/// Refuses, as for a missing conversation, a turn whose conversation became somebody else's since
+/// the check that let it in: hearing a recording or reading a document takes long enough for that,
+/// and going on would replay the new owner's messages to this speaker. Runs before anything is saved.
+async fn resolve_turn_scope(
     state: &Arc<AppState>,
     session_id: &str,
     device: &ProvenDevice,
-) -> identity_resolution::ResolvedIdentity {
+    speaker: &TurnSpeaker,
+    device_locked: bool,
+) -> Result<ProfileScope, (StatusCode, Json<Value>)> {
+    let (scope, certain) = match device_locked {
+        true => (locked_turn_scope(session_id), true),
+        false => speaker_scope(state, session_id, device, speaker).await,
+    };
+    match still_the_speakers(state, session_id, &scope, speaker).await {
+        Ok(()) => Ok(scope),
+        // Taken for a guest because the pond couldn't read who they are.
+        Err(_) if !certain => Err(crate::member_access::cannot_tell()),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+/// Refuses, as for a missing conversation, once it is another member's than this turn's speaker.
+async fn still_the_speakers(
+    state: &Arc<AppState>,
+    session_id: &str,
+    scope: &ProfileScope,
+    speaker: &TurnSpeaker,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if matches!(speaker, TurnSpeaker::Stored) {
+        return Ok(());
+    }
+    let owner = match state.session_storage.get_session_identity(session_id).await {
+        Ok(identity) => identity.profile_id,
+        Err(SessionStorageError::SessionNotFound(_)) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, session_id, "could not read whose conversation a turn is in");
+            return Err(crate::member_access::cannot_tell());
+        }
+    };
+    let theirs = match (&owner, scope) {
+        (None, _) | (_, ProfileScope::Household) => true,
+        (Some(owner), ProfileScope::Owner(asking)) => owner == asking,
+        (Some(_), ProfileScope::Guest) => false,
+    };
+    if theirs {
+        return Ok(());
+    }
+    tracing::warn!(
+        kind = "turn_conversation_taken",
+        session_id,
+        "a conversation is another member's than this turn's speaker; the turn is refused"
+    );
+    Err((
+        StatusCode::NOT_FOUND,
+        Json(json!({"error": format!("Session not found: {session_id}")})),
+    ))
+}
+
+/// Removes a refused turn's question from the conversation. Left as its last message it would look
+/// like a turn a stop cut short, and be answered as the conversation's new member.
+async fn take_back_question(state: &Arc<AppState>, session_id: &str, message_id: &str) {
+    let storage = &state.session_storage;
+    let taken_back = match storage.get_messages(session_id).await {
+        // Something said since makes it no cut turn, and is not this turn's to remove.
+        Ok(messages) if messages.last().is_none_or(|last| last.id != message_id) => return,
+        Ok(_) => storage.delete_messages_from(session_id, message_id).await,
+        Err(e) => Err(e),
+    };
+    match taken_back {
+        Ok(()) => tracing::info!(session_id, "took a refused turn's question back"),
+        Err(e) => tracing::warn!(
+            error = %e,
+            session_id,
+            "could not take a refused turn's question back; it may be answered after a restart"
+        ),
+    }
+}
+
+/// The scope an unlocked turn runs at, and whether who is asking could be read.
+async fn speaker_scope(
+    state: &Arc<AppState>,
+    session_id: &str,
+    device: &ProvenDevice,
+    speaker: &TurnSpeaker,
+) -> (ProfileScope, bool) {
+    let mut certain = true;
     // `rung` takes the `Result` so a failed read can't be flattened into "unattributed".
     let device_rung = match device.id() {
         None => DeviceRung::NoDevice,
         Some(device_id) => device.rung(device_attribution(state).device_profile(device_id).await),
     };
     match &device_rung {
-        DeviceRung::Unavailable(why) => tracing::warn!(
-            error = %why,
-            session_id,
-            "could not read this device's household member; treating the speaker as \
-             unidentified rather than assuming one"
-        ),
+        DeviceRung::Unavailable(why) => {
+            tracing::warn!(
+                error = %why,
+                session_id,
+                "could not read this device's household member; treating the speaker as \
+                 unidentified rather than assuming one"
+            );
+            certain = false;
+        }
         DeviceRung::Member(profile_id) => {
             tracing::debug!(
                 target: "giap::trace",
@@ -22478,7 +22623,7 @@ async fn resolve_turn_identity(
                 "the paired device this turn arrived on belongs to a household member"
             );
             // Persist it: batch extraction has no request to read it from. As a claim, not by
-            // strength: read routes resolve here too, so a viewer must never take the session.
+            // strength: a conversation that is another member's by now stays theirs.
             let proposed = SessionIdentity {
                 profile_id: Some(profile_id.clone()),
                 source: IdentificationSource::PairedDevice,
@@ -22507,18 +22652,11 @@ async fn resolve_turn_identity(
         DeviceRung::NoDevice | DeviceRung::Unattributed => {}
     }
 
-    let identity = state
-        .session_storage
-        .get_session_identity(session_id)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(
-                error = %e,
-                session_id,
-                "could not read session identity; treating the speaker as unidentified"
-            );
-            SessionIdentity::unknown()
-        });
+    let identity = match speaker {
+        TurnSpeaker::DeviceOnly => SessionIdentity::unknown(),
+        TurnSpeaker::NamedHere(named) => named.clone(),
+        TurnSpeaker::Stored => stored_speaker(state, session_id).await,
+    };
 
     let household_has_multiple_members = match state.profile_repo.list().await {
         Ok(profiles) => profiles.len() > 1,
@@ -22527,15 +22665,44 @@ async fn resolve_turn_identity(
                 error = %e,
                 "could not count household members; assuming more than one"
             );
+            certain = false;
             true
         }
     };
 
-    identity_resolution::resolve(&identity_resolution::ResolutionInputs {
+    let resolved = identity_resolution::resolve(&identity_resolution::ResolutionInputs {
         // Only `Member` is `Some`; the other rungs, a failed read included, fall through.
         paired_device_profile: device_rung.profile_id(),
         session: &identity,
         household_has_multiple_members,
+    });
+    (resolved.scope, certain)
+}
+
+/// Whom a conversation the pond answers in by itself belongs to. A device's own word for who was
+/// using it is no more proof here than in a turn it sends: that conversation is answered as nobody's.
+async fn stored_speaker(state: &Arc<AppState>, session_id: &str) -> SessionIdentity {
+    let storage = &state.session_storage;
+    let read = async {
+        let identity = storage.get_session_identity(session_id).await?;
+        let only_its_word = identity.source == IdentificationSource::Explicit
+            && storage
+                .get_session(session_id)
+                .await?
+                .surface_device_id
+                .is_some();
+        Ok::<_, SessionStorageError>(match only_its_word {
+            true => SessionIdentity::unknown(),
+            false => identity,
+        })
+    };
+    read.await.unwrap_or_else(|e| {
+        tracing::warn!(
+            error = %e,
+            session_id,
+            "could not read session identity; treating the speaker as unidentified"
+        );
+        SessionIdentity::unknown()
     })
 }
 
@@ -22574,25 +22741,81 @@ pub(crate) async fn resolve_role_from_principal(
 }
 
 /// The caller's scope from its paired device alone, for a handler with no chat session.
-async fn scope_from_principal(
+pub(crate) async fn scope_from_principal(
     state: &Arc<AppState>,
     principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
 ) -> ProfileScope {
+    identity_from_principal(state, principal, &SessionIdentity::unknown())
+        .await
+        .scope
+}
+
+/// Who is asking on a route that names a conversation without being a turn in it: their device's
+/// member, else whom a face named there on a shared screen. Unlike [`resolve_turn_scope`] it claims nothing, so looking can't take a conversation.
+async fn identity_in_session(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+    session_id: Option<&str>,
+) -> identity_resolution::ResolvedIdentity {
+    let named = match session_id {
+        // An unreadable one, already logged, names nobody: this narrows.
+        Some(id) => crate::member_access::identified_here(state, caller, id)
+            .await
+            .unwrap_or(None),
+        None => None,
+    };
+    let session = named.unwrap_or_else(SessionIdentity::unknown);
+    identity_from_principal(state, caller.principal(), &session).await
+}
+
+/// The caller from their paired device, else from `session`. Every unknown here narrows.
+async fn identity_from_principal(
+    state: &Arc<AppState>,
+    principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
+    session: &SessionIdentity,
+) -> identity_resolution::ResolvedIdentity {
+    identity_and_certainty(state, principal, session).await.0
+}
+
+/// [`scope_from_principal`], and whether everything it rests on could be read.
+pub(crate) async fn scope_and_certainty(
+    state: &Arc<AppState>,
+    principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
+) -> (ProfileScope, bool) {
+    let (resolved, certain) =
+        identity_and_certainty(state, principal, &SessionIdentity::unknown()).await;
+    (resolved.scope, certain)
+}
+
+async fn identity_and_certainty(
+    state: &Arc<AppState>,
+    principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
+    session: &SessionIdentity,
+) -> (identity_resolution::ResolvedIdentity, bool) {
+    let mut certain = true;
     let device = proven_device(principal);
     let device_rung = match device.id() {
         None => DeviceRung::NoDevice,
         Some(device_id) => device.rung(device_attribution(state).device_profile(device_id).await),
     };
+    if let DeviceRung::Unavailable(why) = &device_rung {
+        tracing::warn!(error = %why, "could not read this device's household member");
+        certain = false;
+    }
     let household_has_multiple_members = match state.profile_repo.list().await {
         Ok(profiles) => profiles.len() > 1,
-        Err(_) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not count household members; assuming several");
+            certain = false;
+            true
+        }
     };
-    identity_resolution::resolve(&identity_resolution::ResolutionInputs {
+    let resolved = identity_resolution::resolve(&identity_resolution::ResolutionInputs {
         paired_device_profile: device_rung.profile_id(),
-        session: &SessionIdentity::unknown(),
+        session,
         household_has_multiple_members,
-    })
-    .scope
+    });
+    (resolved, certain)
 }
 
 /// Real owner names, for refusals that should say who to ask, not just which role.
@@ -22672,9 +22895,11 @@ pub(crate) struct ConnectCredentials {
 async fn context_source_owner(
     state: &Arc<AppState>,
     session_id: &str,
-    device: &ProvenDevice,
+    caller: &crate::member_access::Caller,
 ) -> Result<String, (StatusCode, Json<Value>)> {
-    let scope = resolve_turn_scope(state, session_id, device).await;
+    let scope = identity_in_session(state, caller, Some(session_id))
+        .await
+        .scope;
     if let Some(id) = scope.owner_id() {
         return Ok(id.to_string());
     }
@@ -22709,13 +22934,12 @@ async fn context_source_owner(
 /// `POST /api/v1/context/sources` -- connect a sensor or camera as personal context.
 pub(crate) async fn connect_context_source(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Json(body): Json<ConnectSourceRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     use pond_core::context::domain::{ContextSource, SourceKind, SourceParts, SourceStatus};
 
-    let device = proven_device(principal.as_ref());
-    let owner = context_source_owner(&state, &body.session_id, &device).await?;
+    let owner = context_source_owner(&state, &body.session_id, &caller).await?;
 
     let Some(kind) = SourceKind::parse(&body.kind) else {
         return Err((
@@ -22858,12 +23082,13 @@ pub(crate) async fn connect_context_source(
 /// Keyword search, not semantic: a cosine ranking buries an exact match.
 async fn list_context_items(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let session_id = params.get("session_id").cloned().unwrap_or_default();
-    let device = proven_device(principal.as_ref());
-    let scope = resolve_turn_scope(&state, &session_id, &device).await;
+    let scope = identity_in_session(&state, &caller, Some(&session_id))
+        .await
+        .scope;
 
     let limit = params
         .get("limit")
@@ -22937,12 +23162,13 @@ async fn sync_context_sources(
 /// `GET /api/v1/context/sources?session_id=X` -- the sources this caller may see.
 async fn list_context_sources(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Query(query): Query<ProposalCallerQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let device = proven_device(principal.as_ref());
     // Scoped in the query (`Guest` sees nothing), not filtered afterwards.
-    let scope = resolve_turn_scope(&state, &query.session_id, &device).await;
+    let scope = identity_in_session(&state, &caller, Some(&query.session_id))
+        .await
+        .scope;
     let sources = context_repo(&state)
         .list_sources(&scope)
         .await
@@ -22986,12 +23212,13 @@ async fn list_context_sources(
 /// `DELETE /api/v1/context/sources/{id}?session_id=X` -- disconnect, and say how many items went.
 async fn disconnect_context_source(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
     Query(query): Query<ProposalCallerQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let device = proven_device(principal.as_ref());
-    let scope = resolve_turn_scope(&state, &query.session_id, &device).await;
+    let scope = identity_in_session(&state, &caller, Some(&query.session_id))
+        .await
+        .scope;
     let removed = context_repo(&state)
         .disconnect_source(&id, &scope)
         .await
@@ -23545,7 +23772,7 @@ async fn get_session_user_handler(
 }
 
 /// DELETE /api/v1/sessions/:session_id/user — release the binding. The conversation becomes
-/// nobody's, which anyone may read, so only its own member may.
+/// nobody's, which any member may read, so only its own member may.
 async fn clear_session_user_handler(
     State(state): State<Arc<AppState>>,
     caller: crate::member_access::Caller,
