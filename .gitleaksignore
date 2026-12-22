@@ -56,3 +56,15 @@ a43817eb504b4956487130d613451a08a6c23c8d:fixtures/personal-context/household.jso
 # never shown again. No real web search key exists anywhere in this repo.
 b0260aef5c1ed3a61710925cbec98118cdb8e2bb:pond-desktop/src/api/PondApiClient.test.ts:generic-api-key:1445
 0989195af73528e8689ac8bdd92f6b9c1ce6f29a:pond-desktop/src/connections/WebSearchPanel.test.tsx:generic-api-key:17
+
+# Invented picture keys in the news tests: sixteen hex digits in order, up or
+# down, standing in for the hash the pond names a stored picture by. They open
+# nothing.
+634a2ad8f50761a9b1e0a343e5daf8cb83365eb9:crates/pond-core/src/shared/services/news/writer_tests.rs:generic-api-key:455
+634a2ad8f50761a9b1e0a343e5daf8cb83365eb9:crates/pond-core/src/shared/services/news/writer_tests.rs:generic-api-key:463
+66d12ebee80821e536d6548ce74a4591ea024fea:crates/pond-infra/src/sqlite_news_tests.rs:generic-api-key:316
+7e9e029029611910cebd71fe12eee2422f18e2e5:crates/pond-api/tests/news_routes.rs:generic-api-key:514
+
+# The example push settings in the notifications guide. Between the BEGIN and END
+# lines it says "...the .p8 file's lines...", so there is no key in it.
+9afd873c2b12b7794383530f019c8922b96fba15:docs/architecture/notifications.md:private-key:197
