@@ -4076,9 +4076,22 @@ async fn run_server(
     // Rehydration opened these before phones could be told; ask now, in the background.
     if let Some(scheduler) = scheduler.clone() {
         let sender = notification_sender.clone();
+        let members = targeted_notification_sender.clone();
+        let profiles = profile_repo.clone();
+        let sessions = session_storage.clone();
         tokio::spawn(async move {
-            pond_server::system_notices::announce_missed_runs(scheduler.as_ref(), sender.as_ref())
-                .await;
+            pond_server::schedule_executors::settle_private_reminders(
+                scheduler.as_ref(),
+                profiles.as_ref(),
+                sessions.as_ref(),
+            )
+            .await;
+            pond_server::system_notices::announce_missed_runs(
+                scheduler.as_ref(),
+                sender.as_ref(),
+                members.as_ref(),
+            )
+            .await;
         });
     }
     {

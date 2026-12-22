@@ -282,3 +282,46 @@ async fn deleting_a_member_takes_their_private_reminders_and_leaves_the_rest() {
         .await;
     assert_eq!(status, StatusCode::OK, "{answer}");
 }
+
+/// Ada made these while she was a member, or asked for them in chat.
+#[tokio::test]
+async fn a_guest_changes_no_household_schedule_not_even_one_they_made() {
+    let (home, scheduler, _dir) = home().await;
+    let made = |id: &str, kind| CreateScheduleRequest {
+        id: id.into(),
+        label: "Ada's".into(),
+        cron: "0 0 7 * * *".into(),
+        timezone: "UTC".into(),
+        kind,
+        fire_at: None,
+        once: false,
+        ask_if_missed: false,
+        made_by: Some(home.ada.clone()),
+    };
+    let household = TaskKind::AgentPrompt {
+        prompt: "Read the news".into(),
+    };
+    let private = TaskKind::MemberReminder {
+        profile_id: home.ada.clone(),
+        prompt: "Call home".into(),
+    };
+    scheduler.create_task(made("s", household)).await.unwrap();
+    scheduler.create_task(made("p", private)).await.unwrap();
+
+    for (method, uri, edit) in changes("schedules", "s") {
+        let (status, answer) = home.send(method.clone(), &uri, ADA, edit).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {answer}");
+    }
+    // Her own private one stays hers to change, but not to hand to the household to run.
+    let own = "/api/v1/schedules/p";
+    let hook = json!({"kind": {"type": "webhook", "webhook_url": "https://example.com"}});
+    let (status, answer) = home.send(Method::PUT, own, ADA, Some(hook)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    let edit = json!({"prompt": "Call home tonight"});
+    let (status, answer) = home.send(Method::PUT, own, ADA, Some(edit)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        home.send(Method::DELETE, own, ADA, None).await.0,
+        StatusCode::OK
+    );
+}

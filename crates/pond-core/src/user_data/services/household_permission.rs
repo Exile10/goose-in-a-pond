@@ -106,13 +106,14 @@ pub fn may_change_household(role: Option<Role>) -> PermissionDecision {
 }
 
 /// Changing, pausing or deleting a schedule or rule: its maker's or the owner's. One nobody made is
-/// the household's, so any member's but a guest's.
+/// the household's, so any member's. Never a guest's, who may have made it before becoming one.
 pub fn may_change_schedule(
     made_by: Option<&str>,
     caller: Option<&str>,
     role: Option<Role>,
 ) -> PermissionDecision {
     match made_by {
+        _ if role == Some(Role::Guest) => may_change_household(role),
         Some(_) if made_by == caller => PermissionDecision::Allowed,
         Some(_) => owner_only(role, REASON_NOT_THEIR_SCHEDULE),
         None => may_change_household(role),
@@ -168,6 +169,13 @@ mod tests {
                 grantable_by: Role::Owner,
             }
         );
+    }
+
+    #[test]
+    fn a_guest_changes_no_schedule_not_even_their_own() {
+        for made_by in [Some("ada"), Some("jerry"), None] {
+            assert!(!may_change_schedule(made_by, Some("ada"), Some(Role::Guest)).is_allowed());
+        }
     }
 
     #[test]

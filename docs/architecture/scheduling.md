@@ -181,7 +181,8 @@ passed. One-shots, which already fire late, and event rules ignore the setting.
 Once notifications are ready, `serve` asks every paired phone about each waiting question
 (`announce_missed_runs` in `pond-server/src/system_notices.rs`): an `action_required` broadcast,
 "Morning routine didn't run at 06:30. Run it now?", in the schedule's time zone, whose tap opens
-that schedule (`OpenScreen::ScheduleDetail`). The question is answered through
+that schedule (`OpenScreen::ScheduleDetail`). It names the schedule, so a private reminder's goes
+only to its member's phones, through `MemberNotifier`. The question is answered through
 `SchedulerPort::answer_missed_run` (`POST /schedules/{id}/missed/run` or `.../skip`). The answer
 is taken under the scheduler's lock, so the first one settles it and a later one is refused with
 `NoMissedRun`. Run starts it now with `caught_up_from` set; skip records it `Skipped`, "Skipped by
@@ -229,9 +230,13 @@ to. It is `None`, the household's, when nobody is identified, for every schedule
 field, and for a timer, so whoever hears one can stop it.
 
 - **Change** (edit, pause, resume, delete): its maker or the owner (`may_change_schedule`). With no
-  maker, any member over REST, and anyone in chat, as before.
-- **Run**, or answer a missed run: any member over REST, anyone in chat.
-- **A guest**, or a device linked to nobody in a home of several, does none of this over REST.
+  maker, any member.
+- **Run**, or answer a missed run: any member.
+- **A guest** does none of this, over REST or in chat, not even to one they made before they were a
+  guest. Nor, over REST, does a device linked to nobody in a home of several.
+- **In chat**, someone Goose cannot tell apart (a voice nobody recognised, a phone linked to nobody)
+  may still make a schedule and change one with no maker: it may well be a member. Anyone at all
+  stops a timer.
 
 `made_by` does not lend a run its maker's memories. An `AgentPrompt`'s reply is spoken aloud and kept
 where everyone reads it, so it runs with nobody's personal memories in a home of several. To use a
@@ -239,7 +244,8 @@ member's own, make it a member's reminder.
 
 Refusals are logged as `schedule_refused` and `private_reminder_refused`. Deleting a member deletes
 their private reminders, which nobody else could; what they made for the household stays, for the
-owner to change.
+owner to change. `settle_private_reminders` does the same as the pond starts for a member deleted
+before that, or while the scheduler was down.
 
 ### A member's reminder
 

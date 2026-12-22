@@ -964,6 +964,16 @@ face:<profile_id>). Never for an image attached to the message.")]
             )]));
         };
 
+        if let Some(why) = crate::schedule::why_not_a_guest(
+            crate::speaker_authority(),
+            crate::memory::installed_members(),
+            &ctx.meta,
+        )
+        .await
+        {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(why)]));
+        }
+
         let p = params.0;
         let camera_id = match p.camera_id.as_deref().map(str::trim) {
             None | Some("") => Some(self.default_camera(None).await),

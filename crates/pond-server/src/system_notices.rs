@@ -243,7 +243,8 @@ fn truncate_goal(goal: &str) -> String {
 
 // Missed runs
 
-/// The household's question about a missed run, opening the schedule where it is answered.
+/// The question about a missed run, opening the schedule where it is answered. It names the
+/// schedule, so [`announce_missed_runs`] sends a private one's to its member alone.
 /// `action_required`, not `alert`: it waits for a decision and is not read aloud. The id is the
 /// schedule and the missed time, so asking again after a restart repeats the same notice.
 pub fn missed_run_notification(schedule: &Schedule) -> Option<Notification> {
@@ -269,8 +270,13 @@ pub fn missed_run_notification(schedule: &Schedule) -> Option<Notification> {
     })
 }
 
-/// Ask every paired phone about each missed run waiting for an answer, as the pond starts.
-pub async fn announce_missed_runs(scheduler: &dyn SchedulerPort, sender: &dyn NotificationSender) {
+/// Ask about each missed run waiting for an answer, as the pond starts: every paired phone, or
+/// only its member's for a private one, whose name nobody else may read.
+pub async fn announce_missed_runs(
+    scheduler: &dyn SchedulerPort,
+    sender: &dyn NotificationSender,
+    members: &dyn MemberNotifier,
+) {
     let tasks = match scheduler.list_tasks().await {
         Ok(tasks) => tasks,
         Err(e) => {
@@ -278,7 +284,20 @@ pub async fn announce_missed_runs(scheduler: &dyn SchedulerPort, sender: &dyn No
             return;
         }
     };
-    for notification in tasks.iter().filter_map(missed_run_notification) {
+    for task in &tasks {
+        let Some(notification) = missed_run_notification(task) else {
+            continue;
+        };
+        if let Some(member) = task.kind.member() {
+            let delivery = members.notify_member(member, notification).await;
+            tracing::info!(
+                kind = "private_missed_run_asked",
+                schedule_id = %task.id,
+                ?delivery,
+                "asked only its member about a private reminder's missed run"
+            );
+            continue;
+        }
         if let Err(e) = sender.broadcast(notification).await {
             tracing::warn!(kind = "missed_run_notice_failed", error = %e, "could not ask about a missed run");
         }
@@ -850,6 +869,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_private_reminders_missed_run_is_asked_about_only_on_its_members_phones() {
+        let mut missed = task(
+            "tablets",
+            TaskKind::MemberReminder {
+                profile_id: "liz".into(),
+                prompt: "Take the tablets".into(),
+            },
+        );
+        missed.0.label = "Take the tablets".into();
+        missed.0.missed_run = Some(pond_core::user_data::domain::schedule::MissedRun {
+            due_at: "2026-10-29T03:30:00Z".parse().unwrap(),
+        });
+        let sender = MockNotificationSender::new();
+        let members = MockMemberNotifier::new().with_devices("liz", &["liz-phone"]);
+
+        announce_missed_runs(&missed, &sender, &members).await;
+
+        assert!(sender.sent().is_empty(), "nobody else may read its name");
+        let sent = members.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "liz");
+        assert_eq!(sent[0].1.title, "Take the tablets");
+    }
+
+    #[tokio::test]
     async fn a_missed_run_is_asked_about_on_every_phone_at_its_local_time() {
         let mut missed = task(
             "morning",
@@ -864,7 +908,8 @@ mod tests {
         });
         let sender = MockNotificationSender::new();
 
-        announce_missed_runs(&missed, &sender).await;
+        let members = MockMemberNotifier::new();
+        announce_missed_runs(&missed, &sender, &members).await;
 
         let sent = sender.sent();
         assert_eq!(sent.len(), 1);
@@ -881,7 +926,12 @@ mod tests {
     #[tokio::test]
     async fn a_schedule_with_nothing_missed_asks_nothing() {
         let sender = MockNotificationSender::new();
-        announce_missed_runs(&task("morning", rule(vec![])), &sender).await;
+        announce_missed_runs(
+            &task("morning", rule(vec![])),
+            &sender,
+            &MockMemberNotifier::new(),
+        )
+        .await;
         assert!(sender.sent().is_empty());
     }
 

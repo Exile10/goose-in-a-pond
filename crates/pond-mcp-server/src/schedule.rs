@@ -8,6 +8,7 @@ use pond_core::shared::domain::when_repeats::{
     cron_in_words, looks_like_cron, repeat_from_words, six_field_cron, RepeatUnclear,
 };
 use pond_core::user_data::domain::message_note::Receipt;
+use pond_core::user_data::domain::profile::{Profile, Role};
 use pond_core::user_data::domain::schedule::{
     routine_summary, Schedule, SensorTriggerSpec, TaskKind, TriggerSourceKind, CRON_ONCE,
 };
@@ -283,9 +284,45 @@ pub(crate) async fn maker(
     }
 }
 
+const NOT_FOR_GUESTS: &str =
+    "Nothing was changed: guests can't make or change this home's schedules. A member can.";
+
+/// The reply when the speaker is known to be a guest, who makes and changes nothing the household
+/// runs, or `None`. A voice or phone nobody recognises is not one: it may be any member.
+pub(crate) async fn why_not_a_guest(
+    authority: Option<Arc<dyn DraftAuthority>>,
+    members: Option<Arc<dyn ProfileRepository + Send + Sync>>,
+    meta: &RequestMetaObject,
+) -> Option<String> {
+    let speaker = crate::session_meta::speaking_member(authority, meta)
+        .await
+        .ok()?;
+    let role = member_in(&members, Some(&speaker)).await?.role;
+    (role == Role::Guest).then(|| {
+        tracing::info!(
+            kind = "schedule_refused",
+            "refused a guest who asked to make or change a schedule in chat"
+        );
+        NOT_FOR_GUESTS.to_string()
+    })
+}
+
+async fn member_in(
+    members: &Option<Arc<dyn ProfileRepository + Send + Sync>>,
+    id: Option<&str>,
+) -> Option<Profile> {
+    match members.as_ref()?.get(id?).await {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::warn!(%error, "could not read a member; not treating them as the owner");
+            None
+        }
+    }
+}
+
 /// Why the speaker may not change `schedule`, or `None` when they may. A private reminder is its
-/// member's alone; one somebody made is theirs and the owner's; one nobody made is anyone's, so a
-/// timer can be cancelled by whoever hears it.
+/// member's alone; one somebody made is theirs and the owner's; one nobody made is any member's.
+/// Anyone at all stops a one-off nobody made, so a timer is cancelled by whoever hears it.
 pub(crate) async fn why_not_theirs(
     authority: Option<Arc<dyn DraftAuthority>>,
     members: Option<Arc<dyn ProfileRepository + Send + Sync>>,
@@ -293,14 +330,19 @@ pub(crate) async fn why_not_theirs(
     schedule: &Schedule,
 ) -> Option<String> {
     let private = schedule.kind.member();
-    let maker = private.or(schedule.made_by.as_deref())?;
+    let Some(maker) = private.or(schedule.made_by.as_deref()) else {
+        if schedule.fire_at.is_some() {
+            return None;
+        }
+        return why_not_a_guest(authority, members, meta).await;
+    };
     let speaker = crate::session_meta::speaking_member(authority, meta)
         .await
         .ok();
-    if speaker.as_deref() == Some(maker) {
-        return None;
-    }
     if private.is_some() {
+        if speaker.as_deref() == private {
+            return None;
+        }
         tracing::info!(
             kind = "private_reminder_refused",
             schedule_id = %schedule.id,
@@ -311,20 +353,10 @@ pub(crate) async fn why_not_theirs(
                 .to_string(),
         );
     }
-    let profile = |id: Option<String>| {
-        let members = members.clone();
-        async move {
-            match members?.get(&id?).await {
-                Ok(found) => found,
-                Err(error) => {
-                    tracing::warn!(%error, "could not read a member; not treating them as the owner");
-                    None
-                }
-            }
-        }
-    };
-    let role = profile(speaker).await.map(|member| member.role);
-    if may_change_schedule(Some(maker), None, role).is_allowed() {
+    let role = member_in(&members, speaker.as_deref())
+        .await
+        .map(|member| member.role);
+    if may_change_schedule(Some(maker), speaker.as_deref(), role).is_allowed() {
         return None;
     }
     tracing::info!(
@@ -332,7 +364,10 @@ pub(crate) async fn why_not_theirs(
         schedule_id = %schedule.id,
         "refused a speaker's change to a schedule someone else made"
     );
-    let made_by = profile(Some(maker.to_string()))
+    if role == Some(Role::Guest) {
+        return Some(NOT_FOR_GUESTS.to_string());
+    }
+    let made_by = member_in(&members, Some(maker))
         .await
         .map_or_else(|| "someone else".to_string(), |member| member.display_name);
     Some(format!(
@@ -400,9 +435,18 @@ impl ScheduleMcpServer {
             .unwrap_or_else(|_| "UTC".to_string())
     }
 
+    /// The refusal when the speaker is known to be a guest; see [`why_not_a_guest`].
+    async fn not_a_guest(&self, meta: &RequestMetaObject) -> Result<(), CallToolResult> {
+        match why_not_a_guest(self.authority.get(), self.members.get(), meta).await {
+            None => Ok(()),
+            Some(why) => Err(CallToolResult::success(vec![ContentBlock::text(why)])),
+        }
+    }
+
     /// The schedule a caller means: its id, its name, or words that describe only it ("the
-    /// weekday morning weather one"), read against its name, what it does and when it runs.
-    async fn find(&self, said_as: &str) -> Result<Schedule, String> {
+    /// weekday morning weather one"), read against its name, what it does and when it runs. A
+    /// private one answers to its own name only for its member, and no reply says that name.
+    async fn find(&self, meta: &RequestMetaObject, said_as: &str) -> Result<Schedule, String> {
         let wanted = said_as.trim();
         let tasks = self
             .scheduler
@@ -413,9 +457,16 @@ impl ScheduleMcpServer {
             return Ok(task.clone());
         }
         let lower = wanted.to_lowercase();
+        let speaker = crate::session_meta::speaking_member(self.authority.get(), meta)
+            .await
+            .ok();
         let named: Vec<&Schedule> = tasks
             .iter()
-            .filter(|t| t.label.to_lowercase() == lower)
+            .filter(|t| {
+                let theirs = t.kind.member().is_some() && t.kind.member() == speaker.as_deref();
+                let name = if theirs { &t.label } else { shown_label(t) };
+                name.to_lowercase() == lower
+            })
             .collect();
         let matches = if named.is_empty() {
             described_by(&tasks, wanted)
@@ -424,7 +475,7 @@ impl ScheduleMcpServer {
         };
         let names = |from: &[&Schedule]| {
             from.iter()
-                .map(|t| format!("\"{}\"", t.label))
+                .map(|t| format!("\"{}\"", shown_label(t)))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -789,6 +840,9 @@ schedule, pass its name as `id` with only the fields that change.")]
         };
 
         if p.id.trim().is_empty() {
+            if let Err(refusal) = self.not_a_guest(meta).await {
+                return Ok(refusal);
+            }
             let timezone = match zone {
                 Some(zone) => zone,
                 None => self.home_zone().await,
@@ -867,7 +921,7 @@ schedule, pass its name as `id` with only the fields that change.")]
             };
         }
 
-        let existing = match self.find(&p.id).await {
+        let existing = match self.find(meta, &p.id).await {
             Ok(schedule) => schedule,
             Err(why) => {
                 return Ok(with_receipt(
@@ -968,15 +1022,18 @@ schedule, pass its name as `id` with only the fields that change.")]
                 ))
             }
         };
-        let schedule = match self.find(&params.0.id).await {
+        let schedule = match self.find(&ctx.meta, &params.0.id).await {
             Ok(schedule) => schedule,
             Err(why) => return said(format!("Nothing was {past}. {why}")),
         };
         // Running a household schedule changes nothing about it; a private one stays its member's.
-        if past != "started now" || schedule.kind.member().is_some() {
-            if let Err(refusal) = self.may_change(&ctx.meta, &schedule).await {
-                return Ok(refusal);
-            }
+        let allowed = if past != "started now" || schedule.kind.member().is_some() {
+            self.may_change(&ctx.meta, &schedule).await
+        } else {
+            self.not_a_guest(&ctx.meta).await
+        };
+        if let Err(refusal) = allowed {
+            return Ok(refusal);
         }
         let id = schedule.id.as_str();
         let result = match past {
@@ -1485,14 +1542,20 @@ mod private_reminder_tests {
     }
 
     fn server(speaker: Option<ProfileScope>) -> (ScheduleMcpServer, Arc<Stored>) {
-        let stored = Arc::new(Stored::default());
+        server_on(&Arc::new(Stored::default()), speaker)
+    }
+
+    fn server_on(
+        stored: &Arc<Stored>,
+        speaker: Option<ProfileScope>,
+    ) -> (ScheduleMcpServer, Arc<Stored>) {
         let server =
             ScheduleMcpServer::new(stored.clone(), Arc::new(MockSettingsRepository::new()))
                 .with_speaker_authority(Some(Arc::new(FixedSpeaker {
                     scope: speaker,
                     sole: None,
                 })));
-        (server, stored)
+        (server, stored.clone())
     }
 
     fn timer(private: bool) -> SetTimerParams {
@@ -1625,7 +1688,7 @@ mod private_reminder_tests {
         String,
         String,
     ) {
-        use pond_core::user_data::domain::profile::{CreateProfileRequest, Role};
+        use pond_core::user_data::domain::profile::CreateProfileRequest;
         let members =
             Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new());
         let mut ids = Vec::new();
@@ -1712,6 +1775,67 @@ mod private_reminder_tests {
                 assert!(text(&reply).contains("Jerry made"), "{}", text(&reply));
             }
         }
+    }
+
+    /// A known guest: Ada, whose phone is linked to her.
+    async fn as_ada(stored: &Arc<Stored>) -> (ScheduleMcpServer, String) {
+        let (members, _, _) = members().await;
+        let ada = pond_core::user_data::domain::profile::CreateProfileRequest {
+            display_name: "Ada".into(),
+            avatar_emoji: "duck".into(),
+        };
+        let ada = members.create(ada).await.unwrap().id;
+        members.set_role(&ada, Role::Guest, None).await.unwrap();
+        let server =
+            ScheduleMcpServer::new(stored.clone(), Arc::new(MockSettingsRepository::new()))
+                .with_speaker_authority(Some(Arc::new(FixedSpeaker {
+                    scope: Some(ProfileScope::Owner(ada.clone())),
+                    sole: None,
+                })))
+                .with_members(members);
+        (server, ada)
+    }
+
+    #[tokio::test]
+    async fn a_known_guest_makes_and_changes_no_schedule_but_stops_a_timer() {
+        let stored = Arc::new(Stored::default());
+        let (server, ada) = as_ada(&stored).await;
+        let reply = server.upsert_result(&meta(), brief()).await.unwrap();
+        assert!(text(&reply).contains("guests can't"), "{}", text(&reply));
+        assert!(stored.0.lock().unwrap().is_empty());
+        assert!(server.not_a_guest(&meta()).await.is_err(), "nor runs one");
+
+        // One nobody made, and one she made before she was a guest.
+        let (unknown, _) = server_on(&stored, Some(ProfileScope::Guest));
+        unknown.upsert_result(&meta(), brief()).await.unwrap();
+        let mut hers = stored.0.lock().unwrap()[0].clone();
+        assert!(server.may_change(&meta(), &hers).await.is_err());
+        hers.made_by = Some(ada);
+        assert!(server.may_change(&meta(), &hers).await.is_err());
+
+        server.timer_result(&meta(), timer(false)).await.unwrap();
+        let timer = stored.0.lock().unwrap()[1].clone();
+        assert!(server.may_change(&meta(), &timer).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn no_reply_says_the_name_of_someones_private_reminder() {
+        let stored = Arc::new(Stored::default());
+        let (grace, _) = server_on(&stored, Some(ProfileScope::Owner("grace".into())));
+        let private = ScheduleUpsertParams {
+            name: Some("Blood pressure tablets".into()),
+            private: true,
+            ..brief()
+        };
+        grace.upsert_result(&meta(), private).await.unwrap();
+
+        let (liz, _) = server_on(&stored, Some(ProfileScope::Owner("liz".into())));
+        for asked in ["the gym one", "Blood pressure tablets"] {
+            let why = liz.find(&meta(), asked).await.unwrap_err();
+            assert!(!why.replace(asked, "").contains("tablets"), "{why}");
+        }
+        let found = grace.find(&meta(), "blood pressure tablets").await;
+        assert_eq!(found.unwrap().label, "Blood pressure tablets");
     }
 
     #[tokio::test]

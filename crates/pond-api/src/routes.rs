@@ -10727,6 +10727,10 @@ async fn delete_profile(
 /// household stay, for the owner to change.
 async fn forget_private_reminders(state: &AppState, member: &str) -> anyhow::Result<u64> {
     let Some(scheduler) = &state.scheduler else {
+        tracing::warn!(
+            profile_id = member,
+            "no scheduler, so a deleted member's private reminders go when the pond next starts"
+        );
         return Ok(0);
     };
     let mut removed = 0;
@@ -13324,6 +13328,31 @@ async fn update_schedule(
         },
         None => None,
     };
+    // Giving the household something to run, as making a private reminder everyone's does, is a
+    // member's to do even where changing the reminder itself is its guest's.
+    if asked_kind
+        .as_ref()
+        .is_some_and(|kind| kind.member().is_none())
+    {
+        use pond_core::user_data::services::household_permission::{
+            may_change_household, PermissionDecision,
+        };
+        let role = crate::member_access::caller_role(&state, &caller).await;
+        if let PermissionDecision::Denied {
+            reason,
+            grantable_by,
+        } = may_change_household(role)
+        {
+            tracing::warn!(
+                kind = "schedule_refused",
+                schedule_id = %id,
+                device = caller.device().unwrap_or("none"),
+                reason,
+                "a guest tried to give the household something to run"
+            );
+            return permission_denied(&state, reason, grantable_by).await;
+        }
+    }
     // A new prompt keeps a member's reminder theirs.
     let kind = match (asked_kind, api_req.prompt) {
         (Some(kind), _) => Some(kind),

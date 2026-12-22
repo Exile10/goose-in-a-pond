@@ -12,15 +12,88 @@ use pond_core::user_data::domain::profile::ProfileScope;
 use pond_core::user_data::domain::schedule::{
     routine_rejection, ActionsFailed, TaskKind, TriggerAction,
 };
+use pond_core::user_data::domain::session::{IdentificationSource, SessionIdentity};
 use pond_core::user_data::ports::device_control::DeviceControlPort;
 use pond_core::user_data::ports::device_registry::DeviceRegistry;
 use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::ports::schedule_execution::ScheduleExecutor;
+use pond_core::user_data::ports::scheduler::SchedulerPort;
 use pond_core::user_data::ports::session_storage::SessionStorage;
 use pond_core::user_data::ports::settings::SettingsRepository;
 use pond_core::user_data::services::identity_resolution;
 use std::sync::Arc;
 use tokio::sync::{OnceCell, Semaphore};
+
+/// Makes a private reminder's conversation its member's, so nobody else reads it and its tools act
+/// for them. A failure is logged and the reminder still runs: it may be for someone's medicine.
+async fn keep_to_member(sessions: &dyn SessionStorage, session_id: &str, profile_id: &str) {
+    let theirs = SessionIdentity {
+        profile_id: Some(profile_id.to_string()),
+        source: IdentificationSource::Explicit,
+        confidence: None,
+    };
+    if let Err(error) = sessions.set_session_identity(session_id, &theirs).await {
+        tracing::warn!(%error, session_id, "could not record whose private reminder ran");
+    }
+}
+
+/// Puts older private reminders right as the pond starts. One whose member was deleted runs for
+/// nobody and nobody may remove it, so it goes; the runs of the others become their member's. If
+/// the members or schedules can't be read, nothing is touched.
+pub async fn settle_private_reminders(
+    scheduler: &dyn SchedulerPort,
+    profiles: &dyn ProfileRepository,
+    sessions: &dyn SessionStorage,
+) {
+    let (members, tasks) = match (profiles.list().await, scheduler.list_tasks().await) {
+        (Ok(members), Ok(tasks)) => (members, tasks),
+        (members, tasks) => {
+            tracing::warn!(
+                members = ?members.err(),
+                schedules = ?tasks.err(),
+                "could not check the private reminders"
+            );
+            return;
+        }
+    };
+    let mut kept: Vec<(String, &str)> = Vec::new();
+    for task in &tasks {
+        let Some(member) = task.kind.member() else {
+            continue;
+        };
+        if members.iter().any(|m| m.id == member) {
+            kept.push((format!("sched-{}-", task.id), member));
+            continue;
+        }
+        match scheduler.delete_task(&task.id).await {
+            Ok(()) => tracing::info!(
+                kind = "orphaned_reminder_removed",
+                schedule_id = %task.id,
+                "removed a private reminder whose member was deleted"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                schedule_id = %task.id,
+                "could not remove a private reminder whose member was deleted"
+            ),
+        }
+    }
+    if kept.is_empty() {
+        return;
+    }
+    let runs = match sessions.list_sessions().await {
+        Ok(runs) => runs,
+        Err(error) => {
+            tracing::warn!(%error, "could not read the conversations of private reminders");
+            return;
+        }
+    };
+    for run in runs.iter().filter(|run| run.profile_id.is_none()) {
+        if let Some((_, member)) = kept.iter().find(|(prefix, _)| run.id.starts_with(prefix)) {
+            keep_to_member(sessions, &run.id, member).await;
+        }
+    }
+}
 
 // ── AgentScheduleExecutor ────────────────────────────────────────────────────
 
@@ -287,6 +360,7 @@ impl AgentScheduleExecutor {
         prompt: &str,
     ) -> Result<String> {
         let session_id = self.run_session(task_id, 1).await;
+        keep_to_member(self.session_storage.as_ref(), &session_id, profile_id).await;
         let reply = self
             .agent
             .chat(AgentRequest {
@@ -986,6 +1060,98 @@ mod tests {
 
     static WITH_PHONE: std::sync::OnceLock<Arc<MockMemberNotifier>> = std::sync::OnceLock::new();
     static WITHOUT_PHONE: std::sync::OnceLock<Arc<MockMemberNotifier>> = std::sync::OnceLock::new();
+
+    #[tokio::test]
+    async fn a_private_reminders_conversation_is_its_members() {
+        let engine = Arc::new(RecordingEngine::default());
+        let (executor, grace) = reminder_executor(engine.clone(), || {
+            Some(Arc::new(MockMemberNotifier::new()) as Arc<dyn MemberNotifier>)
+        })
+        .await;
+        // It reaches no phone here; the run and its conversation are what this is about.
+        let _ = executor.execute("task-1", &reminder_for(&grace)).await;
+
+        let session = engine.0.lock().unwrap()[0].session_id.clone();
+        let whose = executor
+            .session_storage
+            .get_session_identity(&session)
+            .await
+            .unwrap();
+        assert_eq!(whose.profile_id, Some(grace));
+        assert_eq!(whose.source, IdentificationSource::Explicit);
+    }
+
+    #[tokio::test]
+    async fn starting_up_settles_older_private_reminders() {
+        use pond_core::user_data::domain::profile::CreateProfileRequest;
+        use pond_core::user_data::mocks::mock_profile::MockProfileRepository;
+        use pond_core::user_data::ports::scheduler::CreateScheduleRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(InMemorySessionStorage::new());
+        let profiles = MockProfileRepository::new();
+        let grace = CreateProfileRequest {
+            display_name: "Grace".into(),
+            avatar_emoji: String::new(),
+        };
+        let grace = profiles.create(grace).await.unwrap().id;
+        let scheduler = pond_infra_scheduler::CronSchedulerAdapter::new(
+            dir.path().join("schedules.json"),
+            dir.path().join("runs.json"),
+            Arc::new(AgentScheduleExecutor::new(
+                Arc::new(RecordingEngine::default()),
+                sessions.clone(),
+                None,
+                1,
+                None,
+                None,
+            )),
+        )
+        .await
+        .unwrap();
+        let household = TaskKind::AgentPrompt {
+            prompt: "Read the news".into(),
+        };
+        for (id, kind) in [
+            ("hers", reminder_for(&grace)),
+            ("orphan", reminder_for("deleted-member")),
+            ("news", household),
+        ] {
+            let request = CreateScheduleRequest {
+                id: id.into(),
+                label: id.into(),
+                cron: "0 0 7 * * *".into(),
+                timezone: "UTC".into(),
+                kind,
+                fire_at: None,
+                once: false,
+                ask_if_missed: false,
+                made_by: None,
+            };
+            scheduler.create_task(request).await.unwrap();
+        }
+        for run in ["sched-hers-1", "sched-news-1"] {
+            sessions.create_session(run.into()).await.unwrap();
+        }
+
+        settle_private_reminders(&scheduler, &profiles, sessions.as_ref()).await;
+
+        let mut left: Vec<String> = scheduler
+            .list_tasks()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["hers", "news"]);
+        let whose = |run: &'static str| {
+            let sessions = sessions.clone();
+            async move { sessions.get_session_identity(run).await.unwrap().profile_id }
+        };
+        assert_eq!(whose("sched-hers-1").await, Some(grace));
+        assert_eq!(whose("sched-news-1").await, None);
+    }
 
     /// An executor delivering through `notifier`, and the id of its member Grace.
     async fn reminder_executor(

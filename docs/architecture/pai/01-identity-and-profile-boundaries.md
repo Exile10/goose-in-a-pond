@@ -1063,20 +1063,27 @@ hardware.
 - `Schedule.made_by` is the member who made it, over HTTP, in chat, or from an idea. It is never read
   from a request's body. Older schedules and timers have none and stay the household's.
 - `may_change_schedule`: the maker or the owner edits, pauses, resumes and deletes; with no maker,
-  any member. Any member runs one. A guest, or a device linked to nobody in a home of several, does
-  none of it over HTTP. In chat, anyone still changes one with no maker, so a timer can be stopped by
-  whoever hears it.
+  any member. Any member runs one. A guest does none of it, over HTTP or in chat, not even to one they
+  made before they were a guest. A device linked to nobody in a home of several does none of it over
+  HTTP. In chat, a speaker nobody recognises may be a member, so they still make one and change one
+  with no maker; anyone stops a timer.
 - **A household schedule does not run as its maker.** Its reply is spoken aloud and kept where
   everyone reads it, so running it with one member's memories would tell them to the room. A member
   who wants their own memories used makes it private: it runs as them and reaches only their phones.
 - A member's device can set a private reminder, for that member alone, and reads its own in full.
   Nobody else reads or changes one, the owner included.
-- Deleting a member deletes their private reminders, counted in the answer.
+- Deleting a member deletes their private reminders, counted in the answer. Reminders left by a
+  member deleted earlier go as the pond starts.
+- A private reminder's missed run is asked about only on its member's phones: the question names it.
+  Chat never says a private one's name while looking for another.
+- A private run's conversation is its member's. It was nobody's, so any device with its id could read
+  it, and the tools it called took the member for a guest.
 
 ### Tests
 
 `pond-api` `schedule_owners.rs`, through the router and the real scheduler; `pond-mcp-server`
-`private_reminder_tests`; `pond-infra-scheduler`
+`private_reminder_tests`; `pond-server` `system_notices` and `schedule_executors`;
+`pond-infra-scheduler`
 `who_made_a_schedule_survives_a_restart_and_older_ones_have_nobody`. Not yet run on hardware.
 
 ### Still open
