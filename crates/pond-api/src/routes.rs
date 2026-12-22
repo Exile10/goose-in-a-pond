@@ -5337,9 +5337,11 @@ struct RenameSessionRequest {
 /// Rename a session (set or update its title).
 async fn rename_session(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(session_id): Path<String>,
     body: Result<Json<RenameSessionRequest>, JsonRejection>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_session(&state, &caller, &session_id).await?;
     let Json(req) = body.map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -5419,8 +5421,10 @@ async fn delete_session(
 /// Deletes a message and every later one: the edit/refresh primitive (client then resubmits).
 async fn delete_messages_from_handler(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path((session_id, message_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    crate::member_access::require_session(&state, &caller, &session_id).await?;
     use pond_core::user_data::ports::session_storage::SessionStorageError;
     state
         .session_storage
@@ -5452,9 +5456,11 @@ struct MessageFeedbackRequest {
 /// Set or clear the like/dislike training-feedback flag on one message.
 async fn set_message_feedback_handler(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path((session_id, message_id)): Path<(String, String)>,
     body: Result<Json<MessageFeedbackRequest>, JsonRejection>,
 ) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    crate::member_access::require_session(&state, &caller, &session_id).await?;
     use pond_core::user_data::ports::session_storage::SessionStorageError;
     let Json(req) = body.map_err(|e| {
         (
@@ -5478,9 +5484,6 @@ async fn set_message_feedback_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Whether the caller may read this conversation: their own member's, or nobody's.
-/// The caller is resolved from their device alone; resolving from the session asked for would
-/// make every unattributed caller that session's member.
 /// Refuses a turn on another member's conversation, which the turn would replay to the model. The
 /// session counts towards who calls, so a kiosk a face identified keeps its own conversation.
 async fn refuse_another_members_session(
@@ -5508,7 +5511,10 @@ async fn refuse_another_members_session(
     ))
 }
 
-async fn caller_may_read_session(
+/// Whether the caller may read this conversation: their own member's, or nobody's.
+/// The caller is resolved from their device alone; resolving from the session asked for would
+/// make every unattributed caller that session's member.
+pub(crate) async fn caller_may_read_session(
     state: &Arc<AppState>,
     principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
     session_id: &str,
@@ -5687,8 +5693,10 @@ fn compaction_report(
 /// Non-fault outcomes are 200 + `status`/`reason`; 404 only for an unknown session id.
 async fn compact_session(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(session_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_session(&state, &caller, &session_id).await?;
     state
         .session_storage
         .get_session(&session_id)
@@ -5805,8 +5813,10 @@ async fn retitle_sessions(
 /// Overrides even a hand-typed name (a click is consent); refuses only too-short chats.
 async fn retitle_session(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(session_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_session(&state, &caller, &session_id).await?;
     use pond_core::shared::services::session_title::{RetitleOutcome, SessionTitleService};
 
     state
@@ -10425,8 +10435,28 @@ fn profile_json(p: &pond_core::user_data::domain::profile::Profile) -> Value {
     })
 }
 
+/// [`profile_json`], without the preferences unless the caller manages this member: they hold a
+/// birthday and accessibility needs.
+async fn profile_seen_by(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+    profile: &pond_core::user_data::domain::profile::Profile,
+) -> Value {
+    let mut seen = profile_json(profile);
+    if !crate::member_access::manages(state, caller, &profile.id)
+        .await
+        .is_allowed()
+    {
+        if let Some(fields) = seen.as_object_mut() {
+            fields.remove("preferences");
+        }
+    }
+    seen
+}
+
 async fn list_profiles(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let profiles = state.profile_repo.list().await.map_err(|e| {
         (
@@ -10434,7 +10464,10 @@ async fn list_profiles(
             Json(json!({"error": e.to_string()})),
         )
     })?;
-    let list: Vec<Value> = profiles.iter().map(profile_json).collect();
+    let mut list = Vec::with_capacity(profiles.len());
+    for profile in &profiles {
+        list.push(profile_seen_by(&state, &caller, profile).await);
+    }
     Ok(Json(json!({ "profiles": list })))
 }
 
@@ -10459,6 +10492,7 @@ async fn create_profile(
 
 async fn get_profile(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let profile = state.profile_repo.get(&id).await.map_err(|e| {
@@ -10468,7 +10502,7 @@ async fn get_profile(
         )
     })?;
     match profile {
-        Some(p) => Ok(Json(profile_json(&p))),
+        Some(p) => Ok(Json(profile_seen_by(&state, &caller, &p).await)),
         None => Err((
             StatusCode::NOT_FOUND,
             Json(json!({"error": "profile not found"})),
@@ -10483,9 +10517,11 @@ struct UpdatePrefsRequest {
 
 async fn update_profile_prefs(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
     body: Result<Json<UpdatePrefsRequest>, JsonRejection>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_manages(&state, &caller, &id).await?;
     let Json(req) = body.map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -20570,10 +20606,9 @@ async fn read_face_multipart(
 /// POST /api/v1/faces/register — enroll a face (multipart); 3+ samples per profile advised.
 async fn register_face_handler(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     multipart: Multipart,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let face = face_service(&state)?;
-
     let (profile_id, image, bbox) = read_face_multipart(multipart).await?;
     let profile_id = profile_id.ok_or_else(|| {
         (
@@ -20581,6 +20616,9 @@ async fn register_face_handler(
             Json(json!({"error": "missing 'profile_id' field"})),
         )
     })?;
+
+    crate::member_access::require_manages(&state, &caller, &profile_id).await?;
+    let face = face_service(&state)?;
 
     // Validate that the profile exists before touching biometric storage.
     match state.profile_repo.get(&profile_id).await {
@@ -21670,9 +21708,11 @@ async fn get_profile_threshold_handler(
 /// PUT /api/v1/faces/profile/:profile_id/threshold — set the override.
 async fn put_profile_threshold_handler(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(profile_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_manages(&state, &caller, &profile_id).await?;
     let face = face_service(&state)?;
     let threshold = body
         .get("threshold")
@@ -21709,8 +21749,10 @@ async fn put_profile_threshold_handler(
 /// DELETE /api/v1/faces/profile/:profile_id/threshold — clear the override.
 async fn delete_profile_threshold_handler(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(profile_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_manages(&state, &caller, &profile_id).await?;
     let face = face_service(&state)?;
     face.set_profile_threshold(&profile_id, None, None)
         .await
@@ -21726,8 +21768,10 @@ async fn delete_profile_threshold_handler(
 /// DELETE /api/v1/users/:profile_id/biometrics — forget a member's biometric data.
 async fn delete_user_biometrics(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(profile_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_manages(&state, &caller, &profile_id).await?;
     let internal = |e: anyhow::Error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -21765,8 +21809,10 @@ async fn delete_faces(state: &Arc<AppState>, profile_id: &str) -> anyhow::Result
 /// `DELETE /api/v1/faces/profile/{profile_id}`: their face only; a Voice Match stays.
 async fn delete_face_enrollments(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(profile_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_manages(&state, &caller, &profile_id).await?;
     let faces_deleted = delete_faces(&state, &profile_id).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -22270,7 +22316,7 @@ fn proven_device(
 /// Maps an already-resolved scope to a role. `Guest` (an unidentified voice) has no profile,
 /// hence no role; `Household` (a sole-member pond) is trusted as the owner, the same "no one
 /// else to defer to" trust `ProfileScope::Household` already carries elsewhere.
-async fn resolve_role(state: &Arc<AppState>, scope: &ProfileScope) -> Option<Role> {
+pub(crate) async fn resolve_role(state: &Arc<AppState>, scope: &ProfileScope) -> Option<Role> {
     match scope {
         ProfileScope::Owner(id) => {
             let stored = state.profile_repo.get(id).await.ok().flatten()?.role;
@@ -22332,7 +22378,7 @@ async fn owner_display_names(state: &Arc<AppState>) -> Vec<String> {
 /// A `PermissionDecision::Denied` as a 403: the role that can grant it, and — when the household
 /// has one — the actual owner(s) by name, so a client can say who to ask rather than only what
 /// role is needed.
-async fn permission_denied(
+pub(crate) async fn permission_denied(
     state: &Arc<AppState>,
     reason: &'static str,
     grantable_by: Role,
@@ -23066,9 +23112,11 @@ fn identity_write_error(e: SessionStorageError) -> (StatusCode, Json<Value>) {
 /// POST /api/v1/sessions/:session_id/identify-user — wake-on-face; a match binds the session.
 async fn identify_session_user_handler(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(session_id): Path<String>,
     multipart: Multipart,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_session(&state, &caller, &session_id).await?;
     let face = face_service(&state)?;
     let (_profile_id, image, bbox) = read_face_multipart(multipart).await?;
 
@@ -23164,6 +23212,7 @@ async fn evaluate_identity_assertion(
 
 async fn set_session_user_handler(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(session_id): Path<String>,
     principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
     Json(req): Json<SetSessionUserRequest>,
@@ -23174,6 +23223,7 @@ async fn set_session_user_handler(
             Json(json!({"error": "profile_id is required"})),
         ));
     }
+    crate::member_access::require_session_owner(&state, &caller, &session_id).await?;
 
     // ── Identity assertion goes through the policy ──────────────────────────
     // Binds a body-supplied `profile_id` at Explicit strength, so it goes through the policy.
@@ -23236,8 +23286,10 @@ async fn set_session_user_handler(
 /// GET /api/v1/sessions/:session_id/user — the bound profile plus the evidence behind it.
 async fn get_session_user_handler(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(session_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_session(&state, &caller, &session_id).await?;
     let identity = state
         .session_storage
         .get_session_identity(&session_id)
@@ -23256,11 +23308,14 @@ async fn get_session_user_handler(
     })))
 }
 
-/// DELETE /api/v1/sessions/:session_id/user — release the binding; narrowing needs no check.
+/// DELETE /api/v1/sessions/:session_id/user — release the binding. The conversation becomes
+/// nobody's, which anyone may read, so only its own member may.
 async fn clear_session_user_handler(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(session_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_session_owner(&state, &caller, &session_id).await?;
     // Defaulting is safe: this only shapes the response; the release runs regardless.
     let had_binding = state
         .session_storage

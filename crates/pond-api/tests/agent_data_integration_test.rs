@@ -1826,16 +1826,18 @@ async fn saying_who_you_are_cannot_displace_a_paired_device() {
         .await
         .unwrap();
 
-    let body = body_json(
-        app.oneshot(put(
+    let resp = app
+        .oneshot(put(
             "/api/v1/sessions/sess-1/user",
             serde_json::json!({ "profile_id": liz }),
         ))
         .await
-        .unwrap(),
-    )
-    .await;
-    assert_eq!(body["bound"], false);
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "Jerry's conversation reads as missing to anyone else"
+    );
 
     let identity = storage.get_session_identity("sess-1").await.unwrap();
     assert_eq!(
@@ -2057,6 +2059,14 @@ async fn profile_context_follows_the_identified_member_not_the_primary() {
 
     let jerry = seed_profile(&app, "Jerry").await;
     let liz = seed_profile(&app, "Liz").await;
+    // Jerry is primary, so the pond's own screen acts as him and sets up both members.
+    app.clone()
+        .oneshot(put(
+            "/api/v1/settings",
+            serde_json::json!({ "primary_profile_id": jerry }),
+        ))
+        .await
+        .unwrap();
     for (id, name) in [(&jerry, "Jay"), (&liz, "Lizzie")] {
         let resp = app
             .clone()
@@ -2066,6 +2076,10 @@ async fn profile_context_follows_the_identified_member_not_the_primary() {
                     .uri(format!("/api/v1/profiles/{id}"))
                     .header("Authorization", "Bearer test-token")
                     .header("Content-Type", "application/json")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [127, 0, 0, 1],
+                        40000,
+                    ))))
                     .body(Body::from(
                         serde_json::to_vec(
                             &serde_json::json!({ "preferences": { "preferred_name": name } }),
@@ -2079,14 +2093,7 @@ async fn profile_context_follows_the_identified_member_not_the_primary() {
         assert_eq!(resp.status(), StatusCode::OK, "preference write failed");
     }
 
-    // Jerry is primary, but Liz is the one talking.
-    app.clone()
-        .oneshot(put(
-            "/api/v1/settings",
-            serde_json::json!({ "primary_profile_id": jerry }),
-        ))
-        .await
-        .unwrap();
+    // Liz is the one talking.
     app.clone()
         .oneshot(put(
             "/api/v1/sessions/sess-1/user",
@@ -2096,17 +2103,12 @@ async fn profile_context_follows_the_identified_member_not_the_primary() {
         .unwrap();
 
     // The session resolves to Liz, which is what the prompt will be built from.
-    let body = body_json(
-        app.oneshot(get("/api/v1/sessions/sess-1/user"))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let identity = storage.get_session_identity("sess-1").await.unwrap();
     assert_eq!(
-        body["profile_id"], liz,
+        identity.profile_id.as_deref(),
+        Some(liz.as_str()),
         "the session must resolve to the member who identified, not the primary one"
     );
-    assert_ne!(body["profile_id"], jerry);
 }
 
 // ── The identity-assertion policy ───────────────────────────────────────────

@@ -9,8 +9,9 @@ Verified against code 2026-08-03.
 > Status (2026-11-02): P1-P10 are landed and the phase stamps below hold against the code. The
 > `giap-memory` tools and the two session read routes now follow the speaker (section 4d). Open
 > outside the phase list: `language` is collected at onboarding but never written to
-> `profiles.preferences` (section 4b); `GET /sessions` lists every conversation to any paired
-> client, and `POST /chat/stream` checks no ownership of the session it is given (section 4d).
+> `profiles.preferences` (section 4b), and what sections 4f and 4g still list. The conversation list
+> and the chat routes were closed 2026-11-05 (section 4f); what one member may change of another's,
+> 2026-12-22 (section 4g).
 > Programme summary: [checklist section 0](./00-checklist.md).
 
 ---
@@ -959,6 +960,51 @@ from 13 to 4.
   memories.
 - A member's `forget`, and a long task's step, which holds the whole `giap-memory` group, can delete
   a household memory. Whether any member may is a decision, not a bug.
+
+## 4g. What belongs to a member is changed by them or the owner (2026-12-22)
+
+4d and 4f settled who may read a member's conversations and memories. Writing was left behind: the
+routes below checked only that the caller was paired.
+
+### What the pond did
+
+- `DELETE /sessions/{id}/user` released any conversation. Released, it is nobody's, which every
+  device may read, so one call opened a member's conversation to the household.
+- Rename, compact, retitle, message feedback and message deletion took any session id.
+- Any paired phone could replace or delete another member's face samples and voice prints, change
+  their face threshold, and read and change their preferences, a birthday and accessibility needs
+  among them.
+
+### What changed
+
+- `member_access.rs` holds the rule in one place. A member manages their own face, voice and
+  preferences, and the owner anyone's (`may_manage_member`). The pond's own screen acts as the main
+  member. In a household of one, a caller linked to nobody can only be that member. A refusal is a
+  `403` naming the owner.
+- A conversation is changed by its own member, or on the device it was started on, so a shared
+  screen goes on with the conversation a face identified. Assigning and releasing it are for its
+  member alone. The owner gets no exception: a member's conversation is not the owner's to read or
+  change. A refusal is the `404` of a missing conversation, so an id cannot be probed.
+- `GET /profiles` and `GET /profiles/{id}` leave `preferences` out for a caller who does not manage
+  that member. Names, roles and avatars are still everyone's.
+- Every refusal is logged, as `member_data_refused` or `session_change_refused`.
+
+On a pond of several members, a dashboard on another computer that is linked to nobody no longer
+changes anyone's face, voice or preferences. Linking it to a member restores that.
+
+### Tests
+
+`pond-api` `member_owned_writes.rs`, through the router with an owner, a member, a guest and an
+unlinked tablet. All five fail on the code before this change. Not yet run on hardware.
+
+### Still open
+
+- `refuse_another_members_session` counts the session's own identity as evidence, so an unlinked
+  phone that knows another member's session id can continue it on the chat routes.
+- Any member may delete a household memory. Decided 2026-12-22: only the owner may. Not built.
+- Section 4f's conversations with no owner, and schedules with none.
+
+---
 
 ## 5. Invariants
 

@@ -133,6 +133,7 @@ async fn read_take(mut multipart: Multipart) -> Result<Take, Refusal> {
 /// `POST /api/v1/voice/takes`
 pub(crate) async fn post_take(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     multipart: Multipart,
 ) -> Result<Json<Value>, Refusal> {
     // Every sentence starts with the wake phrase: the room must not take the next one for a wake,
@@ -156,6 +157,7 @@ pub(crate) async fn post_take(
                 json!({"error": "profile_not_found"}),
             ));
         }
+        crate::member_access::require_manages(&state, &caller, id).await?;
     }
     // A retake must replace a take of this member's current run, or the run would come apart.
     if let Some(replaces) = &take.replaces {
@@ -389,8 +391,10 @@ pub(crate) async fn get_prints(State(state): State<Arc<AppState>>) -> Result<Jso
 /// `DELETE /api/v1/voice/prints/{profile_id}`: their voice only; their face and wake takes stay.
 pub(crate) async fn delete_prints(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(profile_id): Path<String>,
 ) -> Result<StatusCode, Refusal> {
+    crate::member_access::require_manages(&state, &caller, &profile_id).await?;
     let deleted = voice_prints(&state)
         .delete_prints(&profile_id)
         .await

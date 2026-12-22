@@ -740,6 +740,7 @@ pub(crate) struct RegisterFromCameraRequest {
 /// people at the angle and in the light recognition will.
 pub(crate) async fn register_face_from_camera(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     body: Result<Json<RegisterFromCameraRequest>, JsonRejection>,
 ) -> Result<Json<Value>, Refusal> {
     let Json(req) = body.map_err(|e| {
@@ -749,6 +750,7 @@ pub(crate) async fn register_face_from_camera(
         )
     })?;
     let settings = require_camera_consent(&state).await?;
+    crate::member_access::require_manages(&state, &caller, &req.profile_id).await?;
     let face = crate::routes::face_service(&state)?;
 
     match state.profile_repo.get(&req.profile_id).await {

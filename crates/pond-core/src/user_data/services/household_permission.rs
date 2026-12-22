@@ -29,6 +29,7 @@ pub const REASON_OWNER_ONLY_REMOTE_ACCESS: &str =
 pub const REASON_OWNER_ONLY_RESET: &str = "only the owner may reset this Pond";
 pub const REASON_OWNER_ONLY_ROLES: &str =
     "only the owner may change a household member's role or device access";
+pub const REASON_NOT_THEIR_OWN: &str = "only this member or the owner may see or change their data";
 pub const REASON_GUEST_DEVICE_NOT_ALLOWED: &str =
     "this guest has not been given access to this device";
 pub const REASON_GUEST_ACCESS_EXPIRED: &str = "this guest's access to this device has expired";
@@ -64,6 +65,15 @@ pub fn may_reset_pond(role: Option<Role>) -> PermissionDecision {
 /// make it, same as the other owner-only actions above.
 pub fn may_manage_household_roles(role: Option<Role>) -> PermissionDecision {
     owner_only(role, REASON_OWNER_ONLY_ROLES)
+}
+
+/// A member's preferences, face and voice are their own to manage, and the owner's.
+pub fn may_manage_member(is_self: bool, role: Option<Role>) -> PermissionDecision {
+    if is_self {
+        PermissionDecision::Allowed
+    } else {
+        owner_only(role, REASON_NOT_THEIR_OWN)
+    }
 }
 
 /// Owner, Member and Developer are fully trusted for device control. A Guest is restricted to
@@ -128,6 +138,15 @@ mod tests {
         ] {
             denied_with(may_remove_device(role), REASON_OWNER_ONLY_REMOVE);
         }
+    }
+
+    #[test]
+    fn a_member_manages_themselves_and_the_owner_manages_anyone() {
+        for role in [Some(Role::Member), Some(Role::Guest), None] {
+            allowed(may_manage_member(true, role));
+            denied_with(may_manage_member(false, role), REASON_NOT_THEIR_OWN);
+        }
+        allowed(may_manage_member(false, Some(Role::Owner)));
     }
 
     #[test]

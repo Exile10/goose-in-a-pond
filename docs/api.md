@@ -147,6 +147,8 @@ The route summary's "Also" column names these.
 | main member | The host credential, the pairing lock's main member's device, or a member's device with My Pond unlocked (`factory_reset_authority`); a household role alone never counts | `403 factory_reset_main_member_only` |
 | run owner | Only the device that started the run; unknown and not-yours are the same `404` | `404 unknown run` |
 | internal | The internal extension token as the bearer | `401` |
+| self or owner | The caller is the member named, or the owner; the pond's own screen acts as the main member, and in a household of one an unlinked caller is that member (`member_access::require_manages`) | `403` naming the owner |
+| own chat | The conversation is the caller's own member's or nobody's. The device it was started on may change it too, but not say whose it is (`member_access::require_session`) | `404`, as for a missing conversation |
 | scoped | Results are scoped to the member the caller resolves to (`session_id` query plus the caller's device) | narrower results, or `403` for a write |
 | consent | The stored `cameras_enabled` setting is on, read on every request (`camera::require_camera_consent`) | `403 {"reason": "cameras_disabled"}` |
 | `?token=` | The session token may also come as a percent-encoded `token` query parameter (`GET` only) | `401` when it does not validate |
@@ -284,16 +286,16 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
 | GET | /sessions | token +onb | | All sessions, most recently updated first; `?surface=` keeps those begun on the named surfaces |
-| PATCH | /sessions/{session_id} | token +onb | | Rename |
+| PATCH | /sessions/{session_id} | token +onb | own chat | Rename |
 | DELETE | /sessions/{session_id} | token +onb | | Delete with its messages |
 | GET | /sessions/{session_id}/messages | token +onb | | Messages, paged |
-| DELETE | /sessions/{session_id}/messages/{message_id} | token +onb | | Delete a message and every later one |
-| PUT | /sessions/{session_id}/messages/{message_id}/feedback | token +onb | | Like, dislike or clear |
+| DELETE | /sessions/{session_id}/messages/{message_id} | token +onb | own chat | Delete a message and every later one |
+| PUT | /sessions/{session_id}/messages/{message_id}/feedback | token +onb | own chat | Like, dislike or clear |
 | POST | /sessions/{session_id}/messages/{message_id}/offer | token +onb | | Take or pass over the suggestion a message offers |
 | GET | /sessions/{session_id}/attachments/{attachment_id} | token +onb | | Raw bytes of one chat image |
-| POST | /sessions/{session_id}/compact | token +onb | | Compact this session now |
+| POST | /sessions/{session_id}/compact | token +onb | own chat | Compact this session now |
 | POST | /sessions/retitle | token +onb | | Run the titling job's next pass now |
-| POST | /sessions/{session_id}/retitle | token +onb | | Retitle one session |
+| POST | /sessions/{session_id}/retitle | token +onb | own chat | Retitle one session |
 
 ### Voice and audio
 
@@ -307,6 +309,11 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | POST | /voice/tts/unload | token +onb | | Unload the speech engine |
 | POST | /voice/calibrate | wizard | | Add a wake-phrase calibration sample |
 | DELETE | /voice/calibrate | wizard | | Clear wake-phrase calibration, or with `?variant=` forget one variant |
+| POST | /voice/takes | token +onb | self or owner | Teach Voice Match from one recorded take |
+| GET | /voice/prints | token +onb | | Every member's Voice Match state |
+| DELETE | /voice/prints/{profile_id} | token +onb | self or owner | Forget a member's voice; their face stays |
+| POST | /voice/prints/model | token +onb | | Fetch the speaker model again |
+| GET | /voice/prints/model/file | token +onb | | The speaker model, for a phone that checks its own wake phrase |
 | POST | /voice/wake/check | token | | Whether a phone's speech segment opens with the household's wake phrase |
 | POST | /transcribe | token +onb | | Transcribe multipart audio |
 | GET | /voice/room | token +onb | | Room voice: switched on, able to listen or why not, its state, wake detector and last speaker |
@@ -349,7 +356,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
 | POST | /profiles | wizard | | Create a household member |
-| PATCH | /profiles/{id} | wizard | | Merge preference keys |
+| PATCH | /profiles/{id} | wizard | self or owner | Merge preference keys |
 | GET | /profiles | token +onb | | All members |
 | GET | /profiles/{id} | token +onb | | One member |
 | DELETE | /profiles/{id} | token +onb | owner | Remove a member, report what went with them |
@@ -360,10 +367,10 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | GET | /profiles/{id}/interview | token +onb | member | Where the member's setup interview stands |
 | POST | /profiles/{id}/interview | token +onb | member | Start the setup interview, or take it up again |
 | POST | /profiles/{id}/interview/approve | token +onb | member | Save the interview's drafted notes |
-| GET | /sessions/{session_id}/user | token +onb | | Who a session belongs to, and on what evidence |
-| PUT | /sessions/{session_id}/user | token +onb | policy | Identify the session as a member |
-| DELETE | /sessions/{session_id}/user | token +onb | | Release the binding |
-| POST | /sessions/{session_id}/identify-user | token +onb | | Wake-on-face: identify and bind |
+| GET | /sessions/{session_id}/user | token +onb | own chat | Who a session belongs to, and on what evidence |
+| PUT | /sessions/{session_id}/user | token +onb | policy, own chat | Identify the session as a member |
+| DELETE | /sessions/{session_id}/user | token +onb | own chat | Release the binding |
+| POST | /sessions/{session_id}/identify-user | token +onb | own chat | Wake-on-face: identify and bind |
 
 ### Devices, Matter and notifications
 
@@ -600,19 +607,20 @@ Contract and refusals: [pond administrator](architecture/pond-administrator.md#w
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
 | GET | /faces | token +onb | | Every household member and their face enrolment |
-| POST | /faces/register | token +onb | | Enroll a face sample |
-| POST | /faces/register-from-camera | token +onb | consent | Enroll from the pond's own camera |
+| POST | /faces/register | token +onb | self or owner | Enroll a face sample |
+| POST | /faces/register-from-camera | token +onb | consent, self or owner | Enroll from the pond's own camera |
 | POST | /faces/identify | token +onb | | Best-matching member above threshold |
 | POST | /faces/identify-burst | token +onb | | Multi-frame consensus with liveness |
 | POST | /faces/enroll-quality | token +onb | | Would this frame enroll? Persists nothing |
 | GET | /faces/profile/{profile_id} | token +onb | | Enrollment metadata |
+| DELETE | /faces/profile/{profile_id} | token +onb | self or owner | Forget a member's face samples |
 | GET | /faces/profile/{profile_id}/threshold | token +onb | | Per-member threshold override |
-| PUT | /faces/profile/{profile_id}/threshold | token +onb | | Set the override |
-| DELETE | /faces/profile/{profile_id}/threshold | token +onb | | Clear the override |
+| PUT | /faces/profile/{profile_id}/threshold | token +onb | self or owner | Set the override |
+| DELETE | /faces/profile/{profile_id}/threshold | token +onb | self or owner | Clear the override |
 | GET | /faces/models | token +onb | | Face model files on disk |
 | GET | /faces/debug/pairwise | token +onb | | Pairwise similarities |
 | GET | /faces/debug/eval | token +onb | | FAR/FRR threshold sweep |
-| DELETE | /users/{profile_id}/biometrics | token +onb | | Forget a member's biometric data |
+| DELETE | /users/{profile_id}/biometrics | token +onb | self or owner | Forget a member's biometric data |
 
 ### Mesh
 
@@ -1219,6 +1227,8 @@ A download or activation for a model whose engine this pond lacks is refused
 ## Profiles and session identity
 
 A profile is a household member: `Profile {id, display_name, avatar_emoji, preferences, role, guest_until, created_at, updated_at}`.
+`preferences` is left out of `GET /profiles` and `GET /profiles/{id}` unless the caller is that member
+or the owner.
 `role` is `owner`, `member`, `guest` or `developer`. The owner is the pairing lock's main member,
 and there is one: handing the seat on with `PUT /pairing/owner`, or naming another member `owner`
 with `PUT /profiles/{id}/role`, makes the old owner a `member`, and the server sets the roles to

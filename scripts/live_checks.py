@@ -340,7 +340,7 @@ def section_identity():
         ("carries no confidence", body and body.get("confidence") is None),
     )
 
-    # P4: the strength ordering, enforced inside the write
+    # P4: a conversation bound to a member's own device stays theirs
     con = db()
     con.execute(
         "UPDATE sessions SET identification_source = 'paired_device' WHERE id = 'sess-identity'"
@@ -350,12 +350,10 @@ def section_identity():
 
     code, body = call("PUT", "/api/v1/sessions/sess-identity/user", {"profile_id": liz})
     expect(
-        "a weaker source is refused",
+        "nobody else can say a member's conversation is theirs",
         code,
-        200,
+        404,
         body,
-        ("bound is false", body and body.get("bound") is False),
-        ("gives a reason", body and "reason" in body),
     )
     code, body = call("GET", "/api/v1/sessions/sess-identity/user")
     expect(

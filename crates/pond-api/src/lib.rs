@@ -34,6 +34,7 @@ pub mod insecure_dev;
 mod intentions;
 mod interests;
 mod me;
+mod member_access;
 mod member_interview;
 pub(crate) mod member_notes;
 pub mod middleware;
