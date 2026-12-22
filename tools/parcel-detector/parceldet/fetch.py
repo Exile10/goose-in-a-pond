@@ -8,6 +8,8 @@ import json
 import shutil
 import urllib.request
 import zipfile
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,6 +55,30 @@ def _md5(path: Path) -> str:
     return digest.hexdigest()
 
 
+def download(url: str, path: Path) -> Path:
+    """The file at `url`, saved to `path` unless it is already there; a broken download leaves nothing."""
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(path.name + ".part")
+        with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as out:
+            shutil.copyfileobj(response, out, 1 << 20)
+        partial.rename(path)
+    return path
+
+
+def each(items: list, get: Callable, name: Callable[..., str]) -> tuple[list, list[str]]:
+    """`get` for every item, eight at a time and in order, and why any item was left out."""
+    def attempt(item):
+        try:
+            return get(item), None
+        except (FetchError, OSError) as error:
+            return None, f"{name(item)}: {error}"
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(attempt, items))
+    return [got for got, why in outcomes if why is None], [why for _, why in outcomes if why is not None]
+
+
 def fetch(source: Source, data_dir: Path) -> Path:
     """The source's unpacked folder, downloaded first when it is not there yet."""
     licenses.check(source.licence, source.name)
@@ -66,10 +92,7 @@ def fetch(source: Source, data_dir: Path) -> Path:
             raise FetchError(f"{source.name}: download it in COCO format from {source.url} and save it as {archive}")
         if not source.url.startswith("https://"):
             raise FetchError(f"{source.name}: refusing a download that is not HTTPS")
-        partial = archive.with_suffix(".part")
-        with urllib.request.urlopen(source.url, timeout=60) as response, partial.open("wb") as out:
-            shutil.copyfileobj(response, out, 1 << 20)
-        partial.rename(archive)
+        download(source.url, archive)
     if source.md5 and (found := _md5(archive)) != source.md5:
         raise FetchError(f"{source.name}: {archive} has checksum {found}, not {source.md5}; delete it and retry")
     unpack(archive, target)

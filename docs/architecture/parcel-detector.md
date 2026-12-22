@@ -43,18 +43,24 @@ Sources checked on 2026-12-17 and 2026-12-22, and listed in `sources.json` unles
 | Roboflow "Packages" | CC0-1.0 | 26 real photos of parcels at apartment and house doors; downloaded by hand |
 | "package at front door" (Roboflow Universe) | MIT | 1,293 photos of parcels at front doors, night frames and couriers included; needs a free Roboflow key |
 | SmartDoorBell "Parcels" (Roboflow Universe) | CC-BY-4.0 | About 1,480 doorbell photos of parcels and people; needs a free Roboflow key |
-| Open Images, validation and test parts (`parceldet/openimages.py`) | CC-BY-2.0 per photo, labels CC-BY-4.0 | Real photos of boxes in many scenes, and photos of backpacks, handbags, doors, porches and stairs that a person checked and found no box in |
+| Open Images, validation and test parts (`parceldet/openimages.py`) | CC-BY-2.0 per photo, labels CC-BY-4.0 | 251 photos of boxes in many scenes, and 437 of backpacks, handbags, suitcases and plastic bags with no box marked |
+| Entrata 1200 (Fotoshi, Hugging Face; `parceldet/entrata.py`) | CC-BY-4.0 | 1,200 street and entrance photos from 63 countries, as negatives and backgrounds |
 | Parcel2D Real (FZI / KIT, Zenodo 8031971) | CC-BY-4.0 | About 400 real photos of cuboid parcels |
 | "warehouse parcel detection 4" (Roboflow Universe) | CC-BY-4.0 | 3,500 photos of parcels; needs a free Roboflow key |
 | Warehouse synthetic (Hugging Face `Mact0/warehouse-object-detection`) | CC-BY-4.0 | 6,200 rendered warehouse images with a box class; 9.8 GB, not listed yet |
 
 Left out: SCD (CC BY-NC-SA), PackDet (CC BY-NC), the QuailModel sample (CC BY-NC-SA).
 
-**Open Images** answers for negatives: the old proxy's false alarms were mostly bags, and a photo
-counts as a negative only when a person checked it for boxes, since an unlabelled photo may hold one
-nobody marked. Google does not vouch for a photo's licence, so one is taken only when its own row
-says CC BY 2.0, and its author is credited. Its "Box" also covers boxes that are not deliveries, such
-as a shoebox on a shelf; whether that costs precision is for the gate to show.
+**Negatives are looked at before they are used.** The old proxy's false alarms were mostly bags, so
+photos of bags are the negatives worth most, but a person checked only 4 of the 437 for boxes, and
+Entrata says whether a photo shows an entrance, not whether it holds a parcel. A photo nobody checked
+is used only when `reviewed.txt` lists it. That list came from looking at thumbnails, not full photos,
+so a small parcel far from the camera could have been missed; anything unclear was left out.
+
+Google does not vouch for an Open Images photo's licence, so one is taken only when its own row says
+CC BY 2.0, and its author is credited. Its "Box" also covers boxes that are not deliveries, such as a
+shoebox on a shelf; whether that costs precision is for the gate to show. Its training part holds more
+boxes, behind a 2.3 GB list, and is not read.
 
 **What to expect.** open-nvr trained YOLOv8n on the front-door set and the CC0 one at this same 416
 input: precision 0.97 and recall 0.80 on 26 held-out photos. YOLOv8's code is AGPL and that
@@ -102,7 +108,7 @@ The result is exported to ONNX at 416 x 416 and checked against the gate before 
 | Source manifest, licence allowlist, checked download, per-image records, attribution | Built (`tools/parcel-detector`) |
 | Location-grouped split | Built |
 | Synthetic parcels and hard negatives | Built (procedural, 2D); a Blender renderer is a later option |
-| Parcel-free backgrounds and real negatives | Chosen and built: Open Images photos of doors, porches, stairs and bags checked to hold no box; not downloaded yet |
+| Parcel-free backgrounds and real negatives | Built: Open Images bags and Entrata 1200, used once reviewed |
 | Teacher labels from YOLOX-Nano | Built |
 | Evaluation by location group and the release gate | Built |
 | Training and ONNX export | Not built; no dataset has been downloaded and no model trained |

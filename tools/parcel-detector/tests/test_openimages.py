@@ -3,7 +3,7 @@ from PIL import Image
 from parceldet import PARCEL_CLASS, openimages
 from parceldet.records import Box
 
-BAG = next(iter(openimages.WANTED_NEGATIVES))
+BAG = next(iter(openimages.BAGS))
 
 
 def box(image: str, label: str = openimages.BOX, **changes) -> dict:
@@ -20,8 +20,8 @@ def photo(image: str, **changes) -> dict:
             "OriginalLandingURL": f"https://photos.test/{image}"} | changes
 
 
-def chosen(boxes, labels, photos, negatives=10) -> dict[str, openimages.Photo]:
-    return {p.id: p for p in openimages.choose("test", boxes, labels, photos, negatives, seed=1)}
+def chosen(boxes, labels, photos) -> dict[str, openimages.Photo]:
+    return {p.id: p for p in openimages.choose("test", boxes, labels, photos)}
 
 
 def test_a_photo_with_boxes_keeps_them_and_credits_its_author():
@@ -39,20 +39,13 @@ def test_a_photo_under_another_licence_or_turned_is_left_out():
     assert chosen([box("nc"), box("turned"), box("unlisted")], [], photos) == {}
 
 
-def test_only_a_scene_checked_to_hold_no_box_is_a_negative():
+def test_a_bag_photo_is_checked_only_when_a_person_said_it_holds_no_box():
     boxes = [box("checked", BAG), box("unsure", BAG), box("both", BAG), box("both")]
     labels = [label("checked", "0"), label("both", "0"), label("plain", "0"), label("unsure", "0", "/m/other")]
     found = chosen(boxes, labels, [photo(i) for i in ("checked", "unsure", "both", "plain")])
-    assert found["checked"].boxes == ()
+    assert found["checked"].checked and not found["unsure"].checked
     assert found["both"].boxes, "a drawn box outweighs a checked no"
-    assert found.keys() == {"checked", "both"}
-
-
-def test_negatives_are_capped_and_the_same_every_time():
-    ids = [f"n{i}" for i in range(20)]
-    rows = [box(i, BAG) for i in ids], [label(i, "0") for i in ids], [photo(i) for i in ids]
-    first = chosen(*rows, negatives=5)
-    assert len(first) == 5 and first.keys() == chosen(*rows, negatives=5).keys()
+    assert found.keys() == {"checked", "unsure", "both"}
 
 
 def test_fractions_become_pixels_and_a_missing_photo_is_reported(tmp_path, monkeypatch):
@@ -63,7 +56,7 @@ def test_fractions_become_pixels_and_a_missing_photo_is_reported(tmp_path, monke
         Image.new("RGB", (200, 100)).save(path)
         return path
 
-    monkeypatch.setattr(openimages, "_download", download)
+    monkeypatch.setattr(openimages, "download", download)
     photos = [openimages.Photo("test", "a", "Ann", ((0.25, 0.5, 0.5, 0.25),)), openimages.Photo("test", "gone", "Bo")]
     (kept,), missed = openimages.fetch(photos, tmp_path)
     assert kept.boxes == (Box(50, 50, 100, 25, PARCEL_CLASS),) and kept.location == "open-images/a"

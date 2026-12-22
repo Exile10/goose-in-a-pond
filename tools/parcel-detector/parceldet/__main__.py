@@ -15,6 +15,7 @@ from . import (
     NUM_CLASSES,
     PARCEL_CLASS,
     coco,
+    entrata,
     evaluate,
     fetch,
     openimages,
@@ -27,6 +28,8 @@ from .teacher import COCO_CLASSES, Detector
 HERE = Path(__file__).resolve().parent.parent
 #: The credit for composites, whose backgrounds carry their own records.
 SYNTHETIC = "synthetic parcels"
+#: Photos whose labels say where their boxes are, and photos nobody has checked for one.
+CHECKED, UNCHECKED = "photos.jsonl", "photos-unchecked.jsonl"
 
 
 def fetch_sources(args: argparse.Namespace) -> int:
@@ -40,18 +43,30 @@ def fetch_sources(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
-def fetch_open_images(args: argparse.Namespace) -> int:
-    chosen = openimages.photos(args.data, args.negatives, args.seed)
+def fetch_photos(args: argparse.Namespace) -> int:
+    chosen = openimages.photos(args.data)
     boxed = sum(bool(photo.boxes) for photo in chosen)
-    print(f"{openimages.SOURCE}: {boxed} photos with boxes, {len(chosen) - boxed} without")
+    unchecked = {f"{openimages.SOURCE}/{photo.id}" for photo in chosen if not photo.checked}
+    print(f"{openimages.SOURCE}: {boxed} photos with boxes, {len(chosen) - boxed} of bags, {len(unchecked)} unchecked")
     if args.count_only:
         return 0
     found, missed = openimages.fetch(chosen, args.data)
-    records.write(found, args.data / f"{openimages.SOURCE}.jsonl")
-    for reason in missed:
+    scenes, lost = entrata.fetch(args.data)
+    for reason in missed + lost:
         print(f"not fetched: {reason}", file=sys.stderr)
-    print(f"{openimages.SOURCE}: {len(found)} photos fetched, {len(missed)} left out")
-    return 0 if found else 1
+    records.write([r for r in found if r.location not in unchecked], args.data / CHECKED)
+    records.write([r for r in found if r.location in unchecked] + scenes, args.data / UNCHECKED)
+    print(f"{len(found)} photos from {openimages.SOURCE} and {len(scenes)} from {entrata.SOURCE}; "
+          f"{len(missed) + len(lost)} not fetched")
+    return 1 if missed or lost else 0
+
+
+def _reviewed(unchecked: list[records.ImageRecord], listing: Path) -> list[records.ImageRecord]:
+    """The photos the listing names: looked at, with no parcel found."""
+    clean = {line.strip() for line in listing.read_text(encoding="utf-8").splitlines() if not line.startswith("#")}
+    kept = [r for r in unchecked if r.location in clean]
+    print(f"{len(kept)} reviewed photos used, {len(unchecked) - len(kept)} left out")
+    return kept
 
 
 def _synthesise(real: list[records.ImageRecord], out: Path, each: int, seed: int) -> list[records.ImageRecord]:
@@ -78,11 +93,11 @@ def build(args: argparse.Namespace) -> int:
             everything += coco.read(source, folder)
         else:
             print(f"{source.name}: not fetched, left out", file=sys.stderr)
-    listed = args.data / f"{openimages.SOURCE}.jsonl"
-    if listed.is_file():
-        everything += records.read(listed)
+    if (args.data / CHECKED).is_file():
+        everything += records.read(args.data / CHECKED)
+        everything += _reviewed(records.read(args.data / UNCHECKED), args.reviewed)
     else:
-        print(f"{openimages.SOURCE}: not fetched, left out", file=sys.stderr)
+        print(f"{openimages.SOURCE} and {entrata.SOURCE}: not fetched, left out", file=sys.stderr)
     if args.backgrounds:
         everything += records.read(args.backgrounds)
     if not everything:
@@ -126,14 +141,14 @@ def main(argv: list[str] | None = None) -> int:
     step = commands.add_parser("fetch", help="download the licensed sources")
     step.add_argument("--sources", type=Path, default=HERE / "sources.json")
     step.set_defaults(run=fetch_sources)
-    step = commands.add_parser("fetch-open-images", help="download photos of boxes, and of bags and doors without any")
-    step.add_argument("--negatives", type=int, default=1500, help="photos without a box from each part")
-    step.add_argument("--seed", type=int, default=1)
-    step.add_argument("--count-only", action="store_true", help="download the lists, say how many photos match, and stop")
-    step.set_defaults(run=fetch_open_images)
+    step = commands.add_parser("fetch-photos", help="download photos of boxes, bags and entrances")
+    step.add_argument("--count-only", action="store_true", help="stop after the Open Images lists and say what matches")
+    step.set_defaults(run=fetch_photos)
     step = commands.add_parser("build", help="make the train, val and test splits")
     step.add_argument("--sources", type=Path, default=HERE / "sources.json")
     step.add_argument("--teacher", type=Path, required=True, help="the current YOLOX-Nano, as ONNX")
+    step.add_argument("--reviewed", type=Path, default=HERE / "reviewed.txt",
+                      help="the unchecked photos that were looked at and show no parcel")
     step.add_argument("--backgrounds", type=Path, help="records of more parcel-free scenes to draw on")
     step.add_argument("--each", type=int, default=4, help="composites on each background")
     step.add_argument("--seed", type=int, default=1)
