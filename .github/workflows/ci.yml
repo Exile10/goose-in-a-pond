@@ -456,6 +456,25 @@ jobs:
       - name: Bash tests
         run: bash scripts/lib/model-pairings.test.sh
 
+  # The parcel detector's data pipeline and release gate (tools/parcel-detector). Offline: no dataset
+  # and no model is downloaded.
+  parcel-detector:
+    name: Parcel detector pipeline - unit tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/parcel-detector
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install "numpy>=2.0" "pillow>=11.0" "pytest>=8.0"
+
+      - name: Tests
+        run: .venv/bin/python -m pytest -q
+
   # The printed setup card's tooling (scripts/lib/setup-code.sh): the doctor line, the card made at
   # install, and provision fetching it over ssh, against a fake pond-server and a fake ssh.
   setup-code:

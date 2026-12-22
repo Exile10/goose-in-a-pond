@@ -1,0 +1,43 @@
+[
+  {
+    "name": "roboflow-packages",
+    "title": "Roboflow Packages (doorstep parcels)",
+    "licence": "CC0-1.0",
+    "attribution": "Roboflow Community, Packages dataset, https://public.roboflow.com/object-detection/packages-dataset",
+    "url": "https://public.roboflow.com/object-detection/packages-dataset",
+    "checked": "2026-12-17",
+    "parcel_labels": [
+      "package",
+      "packages"
+    ],
+    "by_hand": true
+  },
+  {
+    "name": "parcel2d-real",
+    "title": "Parcel2D Real (FZI / KIT)",
+    "licence": "CC-BY-4.0",
+    "attribution": "Naumann et al., Parcel2D Real, Zenodo 8031971, https://doi.org/10.5281/zenodo.8031971",
+    "url": "https://zenodo.org/records/8031971/files/parcel2d_real.zip?download=1",
+    "md5": "c08fad5d0f388f6b26da4e12bf416603",
+    "checked": "2026-12-17",
+    "parcel_labels": [
+      "parcel",
+      "box",
+      "package"
+    ]
+  },
+  {
+    "name": "warehouse-parcel-detection-4",
+    "title": "warehouse parcel detection 4 (Antri, Roboflow Universe)",
+    "licence": "CC-BY-4.0",
+    "attribution": "Antri, warehouse parcel detection 4, https://universe.roboflow.com/antri/warehouse-parcel-detection-4-hcbis",
+    "url": "https://universe.roboflow.com/antri/warehouse-parcel-detection-4-hcbis",
+    "checked": "2026-12-17",
+    "parcel_labels": [
+      "parcel",
+      "package",
+      "box"
+    ],
+    "by_hand": true
+  }
+]

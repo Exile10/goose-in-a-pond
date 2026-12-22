@@ -72,6 +72,9 @@ __pycache__/
 # requirements, and the MLX/tokenizers native libraries alone are ~420 MB
 **/.venv/
 
+# The parcel detector's downloaded and generated images (tools/parcel-detector).
+tools/parcel-detector/data/
+
 # Fine-tuning corpora emitted by experiments/dual-gemma/finetune/gen_data.py.
 # Derived output, rebuilt by the generator, never reviewed by hand.
 experiments/**/finetune/data/train.jsonl
