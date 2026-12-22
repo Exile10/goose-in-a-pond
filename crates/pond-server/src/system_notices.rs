@@ -845,6 +845,7 @@ mod tests {
             last_run: None,
             next_run: None,
             created_at: chrono::Utc::now(),
+            made_by: None,
         })
     }
 

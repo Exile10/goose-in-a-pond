@@ -124,6 +124,7 @@ impl SchedulerPort for InMemoryScheduler {
             paused: false,
             currently_running: false,
             created_at: chrono::Utc::now(),
+            made_by: req.made_by,
         };
         guard.insert(req.id, schedule.clone());
         Ok(schedule)
@@ -902,6 +903,7 @@ async fn the_first_answer_to_a_missed_run_settles_it_and_a_second_is_a_conflict(
                 prompt: "good morning".into(),
             },
             ask_if_missed: true,
+            made_by: None,
         })
         .await
         .unwrap();
@@ -1023,7 +1025,7 @@ async fn a_routine_with_no_actions_or_an_assistant_prompt_is_a_bad_request() {
 }
 
 #[tokio::test]
-async fn a_private_reminder_cannot_be_created_through_the_api() {
+async fn a_private_reminder_needs_a_caller_who_is_someone() {
     let (app, _tmp) = make_app().await;
     let body = serde_json::json!({
         "name": "Evening",
@@ -1055,6 +1057,7 @@ async fn household_with_lizs_reminder() -> (household::Household, Arc<InMemorySc
                 profile_id: h.liz.clone(),
                 prompt: "Take the tablets".into(),
             },
+            made_by: None,
         })
         .await
         .unwrap();
@@ -1075,7 +1078,7 @@ async fn editing_a_private_reminders_prompt_keeps_it_the_members() {
         .await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(!body.to_string().contains("tablets"), "{body}");
+    assert_eq!(body["kind"]["prompt"], "Take the blue tablets", "their own");
     assert_eq!(
         scheduler.list_tasks().await.unwrap()[0].kind,
         TaskKind::MemberReminder {
@@ -1160,7 +1163,7 @@ async fn its_member_pauses_and_deletes_their_own_reminder() {
 }
 
 #[tokio::test]
-async fn a_schedule_cannot_be_turned_into_a_private_reminder_through_the_api() {
+async fn a_schedule_becomes_a_private_reminder_only_for_its_own_member() {
     let (app, _tmp) = make_app().await;
     app.clone()
         .oneshot(auth_post(

@@ -955,7 +955,7 @@ person, pet, vehicle, package, face_detected, face_recognized, face_unknown, or 
 face:<profile_id>). Never for an image attached to the message.")]
     async fn create_vision_automation(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<CreateVisionAutomationParams>,
     ) -> Result<CallToolResult, rmcp::model::ErrorData> {
         let Some((scheduler, settings_repo)) = crate::schedule::scheduler_and_settings() else {
@@ -1082,6 +1082,7 @@ face:<profile_id>). Never for an image attached to the message.")]
             once: false,
             timezone,
             kind: TaskKind::SensorTrigger(spec),
+            made_by: crate::schedule::maker(crate::speaker_authority(), &ctx.meta).await,
         };
 
         match scheduler.create_task(req).await {
@@ -1159,7 +1160,7 @@ Delete a camera or face detection automation rule from the vision bus by rule_id
 image attached to the message.")]
     async fn delete_vision_automation(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<DeleteVisionAutomationParams>,
     ) -> Result<CallToolResult, rmcp::model::ErrorData> {
         let Some((scheduler, _)) = crate::schedule::scheduler_and_settings() else {
@@ -1172,6 +1173,26 @@ image attached to the message.")]
                 "Please provide `rule_id` (see list_vision_automations).",
             )]));
         };
+        let rule = match scheduler.list_tasks().await {
+            Ok(tasks) => tasks.into_iter().find(|t| t.id == rule_id),
+            Err(e) => {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                    "Could not read the automations, so '{rule_id}' was not deleted: {e}"
+                ))]))
+            }
+        };
+        if let Some(rule) = rule {
+            let refusal = crate::schedule::why_not_theirs(
+                crate::speaker_authority(),
+                crate::memory::installed_members(),
+                &ctx.meta,
+                &rule,
+            )
+            .await;
+            if let Some(why) = refusal {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(why)]));
+            }
+        }
         match scheduler.delete_task(&rule_id).await {
             Ok(()) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Vision automation '{rule_id}' deleted."

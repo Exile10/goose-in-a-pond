@@ -26,6 +26,9 @@ pub struct CreateScheduleRequest {
     /// Ask before running a fire time missed while the pond was down.
     #[serde(default)]
     pub ask_if_missed: bool,
+    /// The member making it, or `None` for the household's.
+    #[serde(default)]
+    pub made_by: Option<String>,
 }
 
 /// Partial update of a scheduled task: only provided fields change.

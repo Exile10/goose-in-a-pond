@@ -70,6 +70,8 @@ const HOUSEHOLD: &[&str] = &[
     "POST /rooms",
     "DELETE /rooms/{id}",
     "PUT /rooms/{id}",
+    "POST /rules",
+    "POST /schedules",
     "GET /secrets",
     "DELETE /secrets/{key}",
     "PUT /secrets/{key}",

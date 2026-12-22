@@ -963,6 +963,7 @@ export class PondApiClient {
             last_run: t.last_run as string | undefined,
             next_run: t.next_run as string | undefined,
             created_at: t.created_at as string | undefined,
+            made_by: t.made_by as string | null | undefined,
           };
         }),
     );

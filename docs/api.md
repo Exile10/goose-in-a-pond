@@ -426,25 +426,25 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | PUT | /vision/config | token +onb | not a guest | Change and save vision settings |
 | GET | /vision/events/stream | token +onb | consent | Camera events as they happen (SSE) |
 | GET | /rules | token +onb | | Every sensor rule |
-| POST | /rules | token +onb | | Create a sensor rule |
+| POST | /rules | token +onb | not a guest | Create a sensor rule |
 | GET | /rules/{id} | token +onb | | One rule |
-| PUT | /rules/{id} | token +onb | | Replace a rule's name and spec |
-| DELETE | /rules/{id} | token +onb | | Remove a rule |
-| POST | /rules/{id}/pause | token +onb | | Stop it firing |
-| POST | /rules/{id}/resume | token +onb | | Let it fire again |
+| PUT | /rules/{id} | token +onb | its maker or the owner | Replace a rule's name and spec |
+| DELETE | /rules/{id} | token +onb | its maker or the owner | Remove a rule |
+| POST | /rules/{id}/pause | token +onb | its maker or the owner | Stop it firing |
+| POST | /rules/{id}/resume | token +onb | its maker or the owner | Let it fire again |
 
 ### Schedules
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
 | GET | /schedules | token +onb | | All scheduled tasks |
-| POST | /schedules | token +onb | | Create a task |
+| POST | /schedules | token +onb | not a guest | Create a task |
 | GET | /schedules/upcoming | token +onb | | Active tasks by next fire |
-| PUT | /schedules/{id} | token +onb | its member, for a reminder | Update a task |
-| DELETE | /schedules/{id} | token +onb | its member, for a reminder | Delete a task |
-| POST | /schedules/{id}/pause | token +onb | its member, for a reminder | Pause |
-| POST | /schedules/{id}/resume | token +onb | its member, for a reminder | Resume |
-| POST | /schedules/{id}/run-now | token +onb | its member, for a reminder | Fire now |
+| PUT | /schedules/{id} | token +onb | its maker or the owner | Update a task |
+| DELETE | /schedules/{id} | token +onb | its maker or the owner | Delete a task |
+| POST | /schedules/{id}/pause | token +onb | its maker or the owner | Pause |
+| POST | /schedules/{id}/resume | token +onb | its maker or the owner | Resume |
+| POST | /schedules/{id}/run-now | token +onb | not a guest; its member, for a reminder | Fire now |
 | GET | /schedules/{id}/runs | token +onb | its member, for a reminder | Run history |
 | GET | /schedules/events | token +onb | | Completion events (SSE) |
 
@@ -755,8 +755,9 @@ only and is refused here. `init` answers `PakeChallenge {challenge_id, challenge
 
 `verify` takes `PakeVerifyRequest {challenge_id, share, confirm, device_name?}` and answers
 `HandshakeResponse`: `accepted`, `session_token`, `refresh_token`, `expires_at`, `hostname`,
-`server_version`, `capabilities` (`chat`, `devices`, `settings`, and `routines` for device-action
-routines and asking before a missed run), `rejection_reason`, and `server_proof` (T_server in hex),
+`server_version`, `capabilities` (`chat`, `devices`, `settings`, `routines` for device-action
+routines and asking before a missed run, and `private_schedules` for keeping who made a schedule and
+taking a `member_reminder` over REST), `rejection_reason`, and `server_proof` (T_server in hex),
 which the phone must verify before keeping the tokens. A refusal is a `200` with `accepted: false` and the
 same code in both `rejection_reason` and `error`. Two refusals carry more: see
 [the pairing lock](#the-pairing-lock).
@@ -1255,7 +1256,7 @@ nothing.
 | `PATCH /profiles/{id}` | `{preferences: {key: value}}`, merged | `{id, display_name, preferences, updated_at}` |
 | `GET /profiles` | | `{profiles: [...]}` |
 | `GET /profiles/{id}` | | the profile, or `404` |
-| `DELETE /profiles/{id}` | | `{profile_id, display_name, deleted: {memories, face_embeddings, uber_accounts}, released: {sessions}, cleared_primary_profile}`; `403` unless the caller is the owner; `409` for the owner, who hands the seat on first |
+| `DELETE /profiles/{id}` | | `{profile_id, display_name, deleted: {memories, face_embeddings, uber_accounts, private_reminders}, released: {sessions}, cleared_primary_profile}`; `403` unless the caller is the owner; `409` for the owner, who hands the seat on first |
 | `PUT /profiles/{id}/role` | `{role, guest_until?}` | the profile; `403` unless the caller is the owner; `409` to give the owner any other role |
 
 Deleting a member removes their memories, face embeddings, Uber sign-in, notes and setup
@@ -1487,17 +1488,28 @@ A rule is a schedule whose kind is `SensorTrigger`. Unlike `/schedules`, the rul
 the spec and refuse to reach a cron schedule by id. The body is `ApiRuleRequest {id?, name, ...SensorTriggerSpec}`
 with the spec flattened: `source` (`kind`: `sensor`, `camera` or `device`), `condition`, `actions`
 (`agent_prompt`, `device_power`, `notify`) and `cooldown_secs`. Create answers `201`; the reads and
-updates answer the rule; delete, pause and resume answer `{deleted}`, `{paused}`, `{resumed}`.
+updates answer the rule with `made_by`; delete, pause and resume answer `{deleted}`, `{paused}`,
+`{resumed}`. A rule is its maker's or the owner's to change, as a schedule is.
 See [architecture/scheduling.md](architecture/scheduling.md).
 
 ## Schedules
 
 Every schedule route answers `503 {"error":"scheduler not configured"}` when the scheduler did not
-start. A task is `Schedule {id, label, cron, fire_at, timezone, kind, paused, currently_running, last_run, next_run, created_at, ask_if_missed, missed_run}`, where `missed_run` is `{due_at}` while a missed run waits for an answer and `null` otherwise;
+start. A task is `Schedule {id, label, cron, fire_at, timezone, kind, paused, currently_running, last_run, next_run, created_at, ask_if_missed, missed_run, made_by}`, where `missed_run` is `{due_at}` while a missed run waits for an answer and `null` otherwise;
 `kind` is tagged by `type`: `agent_prompt {prompt}`, `webhook {webhook_url}`, `sensor_trigger`,
 `routine {actions}`, where each action is a rule action (`device_power`, `notify`), or
-`member_reminder {profile_id, prompt}`. Every listing, `GET /schedules`, `/schedules/upcoming` and
-the suggestions included, shows a `member_reminder` with an empty `prompt` and the label
+`member_reminder {profile_id, prompt}`.
+
+`made_by` is the profile id of the member who made it, taken from the caller and never from the
+body, or `null` when nobody is known to have: older schedules, timers, and what an unidentified
+voice asked for. Its maker or the owner changes, pauses, resumes or deletes it. One with no maker is
+the household's, so any member's. Any member runs it or answers its missed run. A guest, and a device
+linked to nobody in a home of several, does none of this. The `403` names the owner, as every role
+refusal does. `made_by` does not make a schedule run with that member's memories: its result is
+spoken and shown to everyone, so only a `member_reminder` runs as someone.
+
+A listing shows a `member_reminder` in full to its member. To anyone else `GET /schedules` and
+`/schedules/upcoming`, and to everyone the suggestions, show it with an empty `prompt` and the label
 `a private reminder`, since its own label is drawn from its words; `/schedules/events` sends its
 runs with that label and no `result` or `error`. Changing, pausing, resuming, running or answering
 a missed run of a `member_reminder`, or reading its runs, is its member's alone: anyone else, and a
@@ -1525,9 +1537,10 @@ The task kind comes from `kind`, else `payload.webhook_url`, else `prompt` (or `
 one-off is `fire_at` (an RFC 3339 instant, stored with cron `@once`), or `once: true` with a `cron`
 whose next occurrence is the instant; `fire_at` already past is `400 code: "fire_at_in_past"`. A
 `sensor_trigger` kind is validated as `/rules` validates it. A `routine` with no actions, or with an
-`agent_prompt` action, is `400`, on create and on update. A `member_reminder` kind is `400` on create
-and on update: a private reminder is set by its member, by voice. Changing a `member_reminder`'s
-`prompt` keeps it the member's.
+`agent_prompt` action, is `400`, on create and on update. A `member_reminder` kind is the caller's
+own: `profile_id` is theirs or empty. Naming someone else, an empty `prompt`, or a caller who is no
+one member (the pond's own screen in a home of several included) is `400 code: "private_reminder"`.
+Changing a `member_reminder`'s `prompt` keeps it the member's.
 
 ## Memory, reminders, suggestions and proposals
 

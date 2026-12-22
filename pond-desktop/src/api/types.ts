@@ -472,6 +472,8 @@ export interface Schedule {
   last_run?: string;
   next_run?: string;
   created_at?: string;
+  /** The profile id of the member who made it; null when it is the household's. */
+  made_by?: string | null;
   /** Ask before running a fire time missed while the Pond was down. */
   ask_if_missed?: boolean;
   /** The missed fire time waiting for an answer. */

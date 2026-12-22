@@ -431,6 +431,11 @@ pub struct Schedule {
     /// The missed fire time waiting for an answer, if any.
     #[serde(default)]
     pub missed_run: Option<MissedRun>,
+    /// The member who made it: they and the owner may change it. `None` is the household's, as
+    /// is every schedule from before this was kept. It does not decide whose memories a run
+    /// reads; only [`TaskKind::MemberReminder`] runs as someone.
+    #[serde(default)]
+    pub made_by: Option<String>,
 }
 
 /// Why a missed run did not happen, as its `Skipped` run's result says.

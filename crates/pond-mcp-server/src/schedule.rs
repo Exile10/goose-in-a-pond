@@ -11,10 +11,12 @@ use pond_core::user_data::domain::message_note::Receipt;
 use pond_core::user_data::domain::schedule::{
     routine_summary, Schedule, SensorTriggerSpec, TaskKind, TriggerSourceKind, CRON_ONCE,
 };
+use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::ports::scheduler::{
     CreateScheduleRequest, SchedulerPort, UpdateScheduleRequest,
 };
 use pond_core::user_data::ports::settings::SettingsRepository;
+use pond_core::user_data::services::household_permission::may_change_schedule;
 use pond_core::user_data::services::location::zone_from_place;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -261,10 +263,93 @@ pub struct ScheduleMcpServer {
     settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
     /// Who is speaking, for a reminder that is theirs alone.
     authority: Dep<dyn DraftAuthority>,
+    /// The members, to know the owner and to name who made a schedule.
+    members: Dep<dyn ProfileRepository + Send + Sync>,
     tool_router: ToolRouter<Self>,
 }
 
+/// The member speaking, who is recorded as having made what this call makes. `None` when nobody
+/// is identified: it is then the household's, as anyone in the room may have asked for it.
+pub(crate) async fn maker(
+    authority: Option<Arc<dyn DraftAuthority>>,
+    meta: &RequestMetaObject,
+) -> Option<String> {
+    match crate::session_meta::speaking_member(authority, meta).await {
+        Ok(member) => Some(member),
+        Err(why) => {
+            tracing::debug!(why, "a schedule made in chat is the household's");
+            None
+        }
+    }
+}
+
+/// Why the speaker may not change `schedule`, or `None` when they may. A private reminder is its
+/// member's alone; one somebody made is theirs and the owner's; one nobody made is anyone's, so a
+/// timer can be cancelled by whoever hears it.
+pub(crate) async fn why_not_theirs(
+    authority: Option<Arc<dyn DraftAuthority>>,
+    members: Option<Arc<dyn ProfileRepository + Send + Sync>>,
+    meta: &RequestMetaObject,
+    schedule: &Schedule,
+) -> Option<String> {
+    let private = schedule.kind.member();
+    let maker = private.or(schedule.made_by.as_deref())?;
+    let speaker = crate::session_meta::speaking_member(authority, meta)
+        .await
+        .ok();
+    if speaker.as_deref() == Some(maker) {
+        return None;
+    }
+    if private.is_some() {
+        tracing::info!(
+            kind = "private_reminder_refused",
+            schedule_id = %schedule.id,
+            "refused another speaker's change to a private reminder"
+        );
+        return Some(
+            "Nothing was changed: that is someone's private reminder, and only they can change it."
+                .to_string(),
+        );
+    }
+    let profile = |id: Option<String>| {
+        let members = members.clone();
+        async move {
+            match members?.get(&id?).await {
+                Ok(found) => found,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read a member; not treating them as the owner");
+                    None
+                }
+            }
+        }
+    };
+    let role = profile(speaker).await.map(|member| member.role);
+    if may_change_schedule(Some(maker), None, role).is_allowed() {
+        return None;
+    }
+    tracing::info!(
+        kind = "schedule_refused",
+        schedule_id = %schedule.id,
+        "refused a speaker's change to a schedule someone else made"
+    );
+    let made_by = profile(Some(maker.to_string()))
+        .await
+        .map_or_else(|| "someone else".to_string(), |member| member.display_name);
+    Some(format!(
+        "Nothing was changed: {made_by} made \"{}\", so only they or the owner of this home can \
+         change it.",
+        schedule.label
+    ))
+}
+
 impl ScheduleMcpServer {
+    /// Read the household from `members` instead of the store installed at startup.
+    #[cfg(test)]
+    fn with_members(mut self, members: Arc<dyn ProfileRepository + Send + Sync>) -> Self {
+        self.members = Dep::Fixed(Some(members));
+        self
+    }
+
     pub fn with_speaker_authority(mut self, authority: Option<Arc<dyn DraftAuthority>>) -> Self {
         self.authority = Dep::Fixed(authority);
         self
@@ -290,22 +375,21 @@ impl ScheduleMcpServer {
         }
     }
 
-    /// `Err` is the refusal when `schedule` is one member's reminder and the speaker is not them.
+    /// `Err` is the refusal when `schedule` is not the speaker's to change; see [`why_not_theirs`].
     async fn may_change(
         &self,
         meta: &RequestMetaObject,
         schedule: &Schedule,
     ) -> Result<(), CallToolResult> {
-        let Some(owner) = schedule.kind.member() else {
-            return Ok(());
-        };
-        match crate::session_meta::speaking_member(self.authority.get(), meta).await {
-            Ok(speaker) if speaker == owner => Ok(()),
-            _ => Err(CallToolResult::success(vec![ContentBlock::text(
-                "Nothing was changed: that is someone's private reminder, and only they can \
-                 change it.",
-            )])),
+        match why_not_theirs(self.authority.get(), self.members.get(), meta, schedule).await {
+            None => Ok(()),
+            Some(why) => Err(CallToolResult::success(vec![ContentBlock::text(why)])),
         }
+    }
+
+    /// Who a new schedule is made by: the speaker, or the household when nobody is identified.
+    async fn maker(&self, meta: &RequestMetaObject) -> Option<String> {
+        maker(self.authority.get(), meta).await
     }
 
     async fn home_zone(&self) -> String {
@@ -468,6 +552,7 @@ impl ScheduleMcpServer {
             scheduler,
             settings_repo,
             authority: Dep::Installed(crate::speaker_authority),
+            members: Dep::Installed(crate::memory::installed_members),
             // `todo_tools.rs` and `plan_tools.rs` hold the other routers.
             tool_router: Self::tool_router() + Self::todo_tool_router() + Self::plan_tool_router(),
         }
@@ -628,6 +713,8 @@ a time of day, a date, or to remind the person of a task, use add_reminder.")]
             once: false,
             timezone,
             kind,
+            // Anyone who hears a timer may stop it, so it is nobody's in particular.
+            made_by: None,
         };
 
         match self.scheduler.create_task(req).await {
@@ -757,6 +844,7 @@ schedule, pass its name as `id` with only the fields that change.")]
                 cron,
                 timezone,
                 kind,
+                made_by: self.maker(meta).await,
             };
             return match self.scheduler.create_task(req).await {
                 Ok(schedule) => Ok(with_receipt(
@@ -884,8 +972,11 @@ schedule, pass its name as `id` with only the fields that change.")]
             Ok(schedule) => schedule,
             Err(why) => return said(format!("Nothing was {past}. {why}")),
         };
-        if let Err(refusal) = self.may_change(&ctx.meta, &schedule).await {
-            return Ok(refusal);
+        // Running a household schedule changes nothing about it; a private one stays its member's.
+        if past != "started now" || schedule.kind.member().is_some() {
+            if let Err(refusal) = self.may_change(&ctx.meta, &schedule).await {
+                return Ok(refusal);
+            }
         }
         let id = schedule.id.as_str();
         let result = match past {
@@ -1207,6 +1298,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             ask_if_missed: false,
             missed_run: None,
+            made_by: None,
         }
     }
 
@@ -1346,6 +1438,7 @@ mod private_reminder_tests {
                 created_at: chrono::Utc::now(),
                 ask_if_missed: req.ask_if_missed,
                 missed_run: None,
+                made_by: req.made_by,
             };
             self.0.lock().unwrap().push(schedule.clone());
             Ok(schedule)
@@ -1525,5 +1618,107 @@ mod private_reminder_tests {
                 prompt: "Take the evening tablets".into()
             }
         );
+    }
+    /// The household's members: Jerry, its owner, and Liz. Returns their ids.
+    async fn members() -> (
+        Arc<pond_core::user_data::mocks::mock_profile::MockProfileRepository>,
+        String,
+        String,
+    ) {
+        use pond_core::user_data::domain::profile::{CreateProfileRequest, Role};
+        let members =
+            Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new());
+        let mut ids = Vec::new();
+        for (name, role) in [("Jerry", Role::Owner), ("Liz", Role::Member)] {
+            let member = CreateProfileRequest {
+                display_name: name.into(),
+                avatar_emoji: "duck".into(),
+            };
+            let id = members.create(member).await.unwrap().id;
+            members.set_role(&id, role, None).await.unwrap();
+            ids.push(id);
+        }
+        let liz = ids.pop().unwrap();
+        (members, ids.pop().unwrap(), liz)
+    }
+
+    fn brief() -> ScheduleUpsertParams {
+        ScheduleUpsertParams {
+            when: Some("every day at 7am".into()),
+            prompt: Some("Read the news".into()),
+            name: Some("Morning brief".into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_schedule_asked_for_in_chat_is_the_speakers_and_a_timer_is_nobodys() {
+        let (grace, stored) = server(Some(ProfileScope::Owner("grace".into())));
+        grace.upsert_result(&meta(), brief()).await.unwrap();
+        grace.timer_result(&meta(), timer(false)).await.unwrap();
+        let (nobody, theirs) = server(Some(ProfileScope::Guest));
+        nobody.upsert_result(&meta(), brief()).await.unwrap();
+
+        let made: Vec<Option<String>> = stored
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| t.made_by.clone())
+            .collect();
+        assert_eq!(made, [Some("grace".to_string()), None]);
+        assert_eq!(theirs.0.lock().unwrap()[0].made_by, None);
+    }
+
+    #[tokio::test]
+    async fn in_chat_only_its_maker_or_the_owner_changes_a_schedule() {
+        let (members, jerry, liz) = members().await;
+        let as_speaker = |stored: &Arc<Stored>, scope: ProfileScope| {
+            ScheduleMcpServer::new(stored.clone(), Arc::new(MockSettingsRepository::new()))
+                .with_speaker_authority(Some(Arc::new(FixedSpeaker {
+                    scope: Some(scope),
+                    sole: None,
+                })))
+                .with_members(members.clone())
+        };
+        let edit = |id: String| ScheduleUpsertParams {
+            id,
+            prompt: Some("Read the sport".into()),
+            ..Default::default()
+        };
+        for (maker, speaker, allowed) in [
+            (&jerry, ProfileScope::Owner(liz.clone()), false),
+            (&jerry, ProfileScope::Guest, false),
+            (&jerry, ProfileScope::Owner(jerry.clone()), true),
+            (&liz, ProfileScope::Owner(liz.clone()), true),
+            (&liz, ProfileScope::Owner(jerry.clone()), true),
+        ] {
+            let stored = Arc::new(Stored::default());
+            as_speaker(&stored, ProfileScope::Owner(maker.clone()))
+                .upsert_result(&meta(), brief())
+                .await
+                .unwrap();
+            let id = stored.0.lock().unwrap()[0].id.clone();
+            let reply = as_speaker(&stored, speaker.clone())
+                .upsert_result(&meta(), edit(id))
+                .await
+                .unwrap();
+            let changed = stored.0.lock().unwrap()[0].kind
+                == TaskKind::AgentPrompt {
+                    prompt: "Read the sport".into(),
+                };
+            assert_eq!(changed, allowed, "{speaker:?}: {}", text(&reply));
+            if !allowed {
+                assert!(text(&reply).contains("Jerry made"), "{}", text(&reply));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_nobody_made_is_changed_by_whoever_asks() {
+        let (server, stored) = server(Some(ProfileScope::Guest));
+        server.timer_result(&meta(), timer(false)).await.unwrap();
+        let schedule = stored.0.lock().unwrap()[0].clone();
+        assert!(server.may_change(&meta(), &schedule).await.is_ok());
     }
 }

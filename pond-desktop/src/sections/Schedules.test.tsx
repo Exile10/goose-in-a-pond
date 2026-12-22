@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
 import { Schedules } from "./Schedules";
 import { api } from "../api/PondApiClient";
-import type { Schedule } from "../api/types";
+import type { HouseholdProfile, Schedule } from "../api/types";
 
 // ── Mock PondApiClient ────────────────────────────────────────────────────────
 
@@ -16,6 +16,7 @@ vi.mock("../api/PondApiClient", () => ({
     resumeSchedule: vi.fn(),
     runScheduleNow: vi.fn(),
     getScheduleRuns: vi.fn(),
+    listProfiles: vi.fn(),
   },
 }));
 
@@ -63,6 +64,7 @@ function renderSchedules() {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(api.listProfiles).mockResolvedValue({ profiles: [] });
   app.state = { serverOnline: true, sessionToken: "test-token" };
   app.dispatch = vi.fn();
 });
@@ -74,6 +76,24 @@ afterEach(() => {
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 describe("Schedules section", () => {
+  it("says who made a schedule, and nothing for the household's own", async () => {
+    vi.mocked(api.listProfiles).mockResolvedValue({
+      profiles: [
+        { id: "jerry", display_name: "Jerry" },
+        { id: "liz", display_name: "Liz" },
+      ] as HouseholdProfile[],
+    });
+    vi.mocked(api.listSchedules).mockResolvedValue([
+      { ...activeSchedule, made_by: "liz" },
+      { ...pausedSchedule, made_by: null },
+    ]);
+
+    renderSchedules();
+
+    expect(await screen.findByText("Made by Liz")).toBeTruthy();
+    expect(screen.getAllByText(/^Made by/)).toHaveLength(1);
+  });
+
   it("renders list of schedules from API", async () => {
     vi.mocked(api.listSchedules).mockResolvedValue([activeSchedule, pausedSchedule]);
 

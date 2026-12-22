@@ -956,8 +956,8 @@ from 13 to 4.
 
 - A conversation with no owner is readable by any device, a guest's included (`readable_by`). Telling
   a guest's own conversation from one a deleted member left needs a session's device recorded.
-- Schedules have no owner. Until they do, a schedule on a pond of two members runs without personal
-  memories.
+- Schedules have no owner. They have since section 4i; one for the household still runs without
+  personal memories, on purpose.
 - A member's `forget`, and a long task's step, which holds the whole `giap-memory` group, could delete
   a household memory. Closed in section 4h: only the owner may.
 
@@ -1001,7 +1001,7 @@ unlinked tablet. All five fail on the code before this change. Not yet run on ha
 
 - `refuse_another_members_session` counts the session's own identity as evidence, so an unlinked
   phone that knows another member's session id can continue it on the chat routes.
-- Section 4f's conversations with no owner, and schedules with none.
+- Section 4f's conversations with no owner. (Schedules have had one since section 4i.)
 
 ## 4h. Every route says who it is for (2026-12-22)
 
@@ -1045,8 +1045,43 @@ hardware.
 ### Still open
 
 - Any member may still reword or re-tier a shared memory, which can empty it of its meaning.
-- Every paired device, a guest's included, reads the household's event log (`GET /activity`), and
-  creates and changes schedules and rules until those have owners.
+- Every paired device, a guest's included, reads the household's event log (`GET /activity`).
+
+## 4i. A schedule or rule is its maker's and the owner's to change (2026-12-22)
+
+### What the pond did
+
+- Nothing recorded who made a schedule or rule. Any paired device, a guest's included, could make,
+  rewrite, pause or delete any of them.
+- A private reminder could be set only by voice, and its own member's phone could not show what it
+  said.
+- Deleting a member left their private reminders running for nobody. Only that member may change
+  one, so they could never be removed.
+
+### What changed
+
+- `Schedule.made_by` is the member who made it, over HTTP, in chat, or from an idea. It is never read
+  from a request's body. Older schedules and timers have none and stay the household's.
+- `may_change_schedule`: the maker or the owner edits, pauses, resumes and deletes; with no maker,
+  any member. Any member runs one. A guest, or a device linked to nobody in a home of several, does
+  none of it over HTTP. In chat, anyone still changes one with no maker, so a timer can be stopped by
+  whoever hears it.
+- **A household schedule does not run as its maker.** Its reply is spoken aloud and kept where
+  everyone reads it, so running it with one member's memories would tell them to the room. A member
+  who wants their own memories used makes it private: it runs as them and reaches only their phones.
+- A member's device can set a private reminder, for that member alone, and reads its own in full.
+  Nobody else reads or changes one, the owner included.
+- Deleting a member deletes their private reminders, counted in the answer.
+
+### Tests
+
+`pond-api` `schedule_owners.rs`, through the router and the real scheduler; `pond-mcp-server`
+`private_reminder_tests`; `pond-infra-scheduler`
+`who_made_a_schedule_survives_a_restart_and_older_ones_have_nobody`. Not yet run on hardware.
+
+### Still open
+
+- A run's history and its live event are still everyone's to read for a household schedule.
 
 ---
 

@@ -34,6 +34,8 @@ pub const REASON_OWNER_ONLY_SHARED_MEMORY: &str =
     "only the owner may delete a memory the whole household shares";
 pub const REASON_NOT_FOR_GUESTS: &str = "a guest may not change how this household is set up";
 pub const REASON_NOT_THEIR_OWN: &str = "only this member or the owner may see or change their data";
+pub const REASON_NOT_THEIR_SCHEDULE: &str =
+    "only the member who made this schedule or the owner may change it";
 pub const REASON_GUEST_DEVICE_NOT_ALLOWED: &str =
     "this guest has not been given access to this device";
 pub const REASON_GUEST_ACCESS_EXPIRED: &str = "this guest's access to this device has expired";
@@ -103,6 +105,20 @@ pub fn may_change_household(role: Option<Role>) -> PermissionDecision {
     }
 }
 
+/// Changing, pausing or deleting a schedule or rule: its maker's or the owner's. One nobody made is
+/// the household's, so any member's but a guest's.
+pub fn may_change_schedule(
+    made_by: Option<&str>,
+    caller: Option<&str>,
+    role: Option<Role>,
+) -> PermissionDecision {
+    match made_by {
+        Some(_) if made_by == caller => PermissionDecision::Allowed,
+        Some(_) => owner_only(role, REASON_NOT_THEIR_SCHEDULE),
+        None => may_change_household(role),
+    }
+}
+
 /// Owner, Member and Developer are fully trusted for device control. A Guest is restricted to
 /// its own allow-list, and further to before `guest_until` when the guest's access is time-
 /// limited. `role: None` (no resolved profile — an anonymous, unidentified voice) is denied the
@@ -152,6 +168,19 @@ mod tests {
                 grantable_by: Role::Owner,
             }
         );
+    }
+
+    #[test]
+    fn a_schedule_is_its_makers_and_the_owners_to_change() {
+        let may = |made_by, caller, role| may_change_schedule(made_by, caller, role).is_allowed();
+        assert!(may(Some("liz"), Some("liz"), Some(Role::Member)));
+        assert!(may(Some("liz"), Some("jerry"), Some(Role::Owner)));
+        assert!(!may(Some("jerry"), Some("liz"), Some(Role::Member)));
+        assert!(!may(Some("jerry"), None, None));
+        // Nobody's is the household's.
+        assert!(may(None, Some("liz"), Some(Role::Member)));
+        assert!(!may(None, Some("ada"), Some(Role::Guest)));
+        assert!(!may(None, None, None));
     }
 
     #[test]

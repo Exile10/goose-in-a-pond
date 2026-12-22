@@ -221,6 +221,26 @@ An `AgentPrompt` result is spoken aloud when the pond has voice output,
 is outside `quiet_hours_start` to `quiet_hours_end` (`AgentScheduleExecutor::speakable_now`).
 There is no per-member presence check.
 
+### Who made it, and who may change it
+
+A schedule or rule keeps `made_by`, the profile id of the member who made it: the caller's over
+REST, the speaker's for `create_schedule` and `create_vision_automation`, the member an idea belongs
+to. It is `None`, the household's, when nobody is identified, for every schedule from before the
+field, and for a timer, so whoever hears one can stop it.
+
+- **Change** (edit, pause, resume, delete): its maker or the owner (`may_change_schedule`). With no
+  maker, any member over REST, and anyone in chat, as before.
+- **Run**, or answer a missed run: any member over REST, anyone in chat.
+- **A guest**, or a device linked to nobody in a home of several, does none of this over REST.
+
+`made_by` does not lend a run its maker's memories. An `AgentPrompt`'s reply is spoken aloud and kept
+where everyone reads it, so it runs with nobody's personal memories in a home of several. To use a
+member's own, make it a member's reminder.
+
+Refusals are logged as `schedule_refused` and `private_reminder_refused`. Deleting a member deletes
+their private reminders, which nobody else could; what they made for the household stays, for the
+owner to change.
+
 ### A member's reminder
 
 A reminder set with `private` (on `set_timer` or `create_schedule`) is a
@@ -235,11 +255,12 @@ carries what it says:
 - the run's result, which the run history, the SSE stream and the dashboard show, is "Sent to
   Grace's phone", and an undelivered reminder is a failed run that does not quote it;
 - the household's "task finished" notice is skipped (`ResultSilence::MembersOwn`);
-- `GET /schedules`, `GET /schedules/upcoming`, the `PUT` answer, `list_schedules` and the upcoming
-  block in the system prompt show its label and time but not its prompt.
+- `GET /schedules` and `GET /schedules/upcoming` show it in full only to a device linked to its
+  member. To anyone else, and always in `list_schedules` and the upcoming block in the system
+  prompt, it is "a private reminder" with its time.
 
-Editing its prompt keeps it the member's (`TaskKind::with_prompt`). `POST /schedules` refuses a
-`member_reminder` kind, because that route can't tell who is asking.
+Editing its prompt keeps it the member's (`TaskKind::with_prompt`). `POST /schedules` takes a
+`member_reminder` from a device linked to a member, for that member alone.
 
 ### A turn with no reply
 
@@ -307,8 +328,8 @@ There is no MCP tool for rules.
 |------|-------------|
 | `list_schedules` | Every schedule with when it runs in words, timezone, kind and status; rules are summarised, and a member's private reminder shows only as "a private reminder" |
 | `set_timer` | One-shot after a natural-language delay; deletes itself after firing. `private` makes it the speaker's own reminder |
-| `create_schedule` | Create a recurring `AgentPrompt` schedule from `when` in plain words, or with `private` the speaker's own reminder; with an existing schedule's name or id as `id`, change it instead (omitted fields keep their value; only its member may change a private reminder) |
-| `schedule_action` | `delete`, `pause`, `resume` or `run_now`, by name or id; only its member may act on a private reminder |
+| `create_schedule` | Create a recurring `AgentPrompt` schedule from `when` in plain words, or with `private` the speaker's own reminder; with an existing schedule's name or id as `id`, change it instead (omitted fields keep their value; only its maker or the owner may change it, and only its member a private reminder) |
+| `schedule_action` | `delete`, `pause`, `resume` or `run_now`, by name or id; only its maker or the owner may delete, pause or resume it, and only its member act on a private reminder |
 | `world_clock` | Current time in one or more places (cities, countries or zone names); defaults to the household's |
 
 The model never writes a cron. `create_schedule` takes `when` as a person says it ("every weekday

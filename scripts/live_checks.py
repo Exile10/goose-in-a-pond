@@ -35,7 +35,7 @@ PORT_FILE = os.path.join(DATA_DIR, ".runtime_api_port")
 
 results = []
 
-# The household's owner's token, from section_deletion on. Owner-only actions need it once the
+# The household's owner's token, from section_schedule_owners on. Owner-only actions need it once the
 # household has a second member; the suite removes every member it adds after Jerry.
 OWNER_TOKEN = None
 
@@ -45,6 +45,9 @@ OWNER_TOKEN = None
 # let this check pass on somebody's environment rather than on the store.
 RESTART_CANARY_KEY = "LIVE_TEST_SECRET_ACROSS_RESTART"
 RESTART_CANARY_VALUE = "live-test-restart-canary"
+
+# Made by the owner on the first pass; the restart pass checks the Pond still knows by whom.
+OWNED_SCHEDULE_NAME = "live test: made by the owner"
 
 # A web search key no Brave account has; it must never come back in a response body.
 WEB_SEARCH_CANARY = "live-test-web-search-key"
@@ -376,6 +379,74 @@ def section_identity():
 # ── P7: deletion reports, and the foreign-key trap ───────────────────────────
 
 
+def section_schedule_owners(jerry, liz):
+    """Two paired phones: whose schedule may be changed, and who can read a private one. Leaves the
+    owner's schedule for the restart pass and Liz's private one for section_deletion."""
+    print("\n=== a schedule is changed by its maker or the owner ===")
+    if not jerry or not liz:
+        return
+    # Jerry, the first member, is the owner.
+    global OWNER_TOKEN
+    OWNER_TOKEN = member_token(jerry, "live-owner-phone")
+    liz_token = member_token(liz, "live-liz-phone")
+    if not OWNER_TOKEN or not liz_token:
+        return
+
+    yearly = {"cron": "0 0 3 1 1 *", "timezone": "UTC"}
+    code, owned = call(
+        "POST",
+        "/api/v1/schedules",
+        dict(yearly, name=OWNED_SCHEDULE_NAME, prompt="Say happy new year"),
+        token=OWNER_TOKEN,
+    )
+    if not expect("the owner makes a schedule", code, 201, owned,
+                  ("made by him", lambda b: b.get("made_by") == jerry)):
+        return
+    path = "/api/v1/schedules/" + owned["id"]
+    code, body = call("DELETE", path, token=liz_token)
+    expect("another member may not delete it", code, 403, body,
+           ("says who can", lambda b: b.get("who_can_grant") == "owner"))
+
+    code, private = call(
+        "POST",
+        "/api/v1/schedules",
+        dict(
+            yearly,
+            name="live test: Liz's own",
+            kind={"type": "member_reminder", "profile_id": "", "prompt": "Take the tablets"},
+        ),
+        token=liz_token,
+    )
+    if not expect("a member sets a private one from her phone", code, 201, private,
+                  ("for her", lambda b: b.get("kind", {}).get("profile_id") == liz)):
+        return
+
+    def prompt_as(token):
+        status, tasks = call("GET", "/api/v1/schedules", token=token)
+        if status != 200:
+            return "HTTP %s" % status
+        return next((t["kind"]["prompt"] for t in tasks if t["id"] == private["id"]), "missing")
+
+    check("she reads her own words", prompt_as(liz_token) == "Take the tablets")
+    check("the owner does not", prompt_as(OWNER_TOKEN) == "", prompt_as(OWNER_TOKEN))
+    code, body = call("DELETE", "/api/v1/schedules/" + private["id"], token=OWNER_TOKEN)
+    expect("the owner may not delete it", code, 403, body,
+           ("as private", lambda b: b.get("code") == "private_reminder"))
+
+
+def section_schedule_owners_after_restart():
+    print("\n=== who made a schedule survived the restart ===")
+    code, body = call("GET", "/api/v1/schedules")
+    if not expect("schedules are listed after a restart", code, 200, body):
+        return
+    owned = [t for t in body if t["label"] == OWNED_SCHEDULE_NAME]
+    if not check("the owner's schedule is still there", len(owned) == 1, str(body)):
+        return
+    check("and still his", bool(owned[0].get("made_by")), str(owned[0]))
+    code, body = call("DELETE", "/api/v1/schedules/" + owned[0]["id"])
+    check("it is removed", code in (200, 204), "HTTP %s: %s" % (code, body))
+
+
 def section_deletion(jerry, liz):
     print("\n=== P7: deleting a member reports what went, and what stayed ===")
     if not liz:
@@ -406,8 +477,6 @@ def section_deletion(jerry, liz):
     check("set Liz as primary member", code == 200)
 
     # Jerry, the first member, is the owner; only the owner removes a member.
-    global OWNER_TOKEN
-    OWNER_TOKEN = member_token(jerry, "live-owner-phone")
     code, body = call("DELETE", "/api/v1/profiles/" + liz, token=OWNER_TOKEN)
     ok = expect(
         "DELETE /profiles/{id} succeeds with a live session bound",
@@ -418,6 +487,10 @@ def section_deletion(jerry, liz):
         ("reports a released session", body and body.get("released", {}).get("sessions") == 1),
         ("reports a memory count", body and "memories" in body.get("deleted", {})),
         ("cleared the primary setting", body and body.get("cleared_primary_profile") is True),
+        (
+            "removed her private reminder",
+            body and body.get("deleted", {}).get("private_reminders") == 1,
+        ),
     )
     if not ok:
         return
@@ -2475,11 +2548,13 @@ def main():
         section_picture_support_after_restart()
         section_memory_vectors_after_restart()
         section_vision_after_restart()
+        section_schedule_owners_after_restart()
         section_notification_history("the notice history after a restart", after_pairing=True)
         section_delivery_after_restart()
     else:
         section_schema()
         jerry, liz = section_identity()
+        section_schedule_owners(jerry, liz)
         section_deletion(jerry, liz)
         section_legacy_rows(jerry)
         section_secret_store()

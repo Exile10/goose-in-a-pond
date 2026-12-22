@@ -851,6 +851,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             ask_if_missed: false,
             missed_run: None,
+            made_by: None,
         }
     }
 

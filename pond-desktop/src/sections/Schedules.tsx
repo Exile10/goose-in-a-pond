@@ -5,7 +5,7 @@ import { Plus, Trash2, Play, Pencil, CalendarClock, ChevronDown, ChevronUp, Cloc
 import { api } from "../api/PondApiClient";
 import { useConfirm, SkeletonList } from "../components/shared";
 import { useAppState, useAppDispatch } from "../state/useAppContext";
-import type { Schedule, ScheduleRun, ChatEvent } from "../api/types";
+import type { HouseholdProfile, Schedule, ScheduleRun, ChatEvent } from "../api/types";
 import { ApiError } from "../api/types";
 import { ScheduleCalendar } from "./ScheduleCalendar";
 import { ScheduleOrRecipe } from "./ScheduleOrRecipe";
@@ -199,6 +199,8 @@ export function Schedules() {
     })();
   }
   const [schedules, setSchedules]         = useState<Schedule[]>([]);
+  /** The household, to name who made each schedule. */
+  const [members, setMembers]             = useState<HouseholdProfile[]>([]);
   const [visibleCount, setVisibleCount]   = useState(SCHED_PAGE);
   const [loading, setLoading]             = useState(true);
   const [error, setError]                 = useState<string | null>(null);
@@ -263,6 +265,11 @@ export function Schedules() {
 
   useEffect(() => {
     load();
+    // Without the names the cards simply do not say who made them.
+    api
+      .listProfiles()
+      .then((r) => setMembers(r.profiles))
+      .catch((e) => console.warn("[schedules] could not read the household members", e));
   }, []);
 
   // Track running schedules and refresh on completion via global SSE listener.
@@ -926,6 +933,9 @@ export function Schedules() {
         <div className="sched-grid">
           {schedules.slice(0, visibleCount).map((s) => {
             const isRunning = runningIds.has(s.id);
+            const maker = members.length > 1 && s.kind?.type !== "member_reminder"
+              ? members.find((m) => m.id === s.made_by)?.display_name
+              : undefined;
             const parsed = scheduleToConfig(s);
             const timePreview = humanPreview(parsed.repeat, parsed.config, s.timezone ?? "UTC");
             const statusClass = isRunning ? "sched-card__chip--running" : s.enabled ? "sched-card__chip--active" : "sched-card__chip--paused";
@@ -943,6 +953,9 @@ export function Schedules() {
                       {timePreview}
                       {s.timezone && s.timezone !== "UTC" && ` · ${s.timezone}`}
                     </div>
+                    {maker && (
+                      <div className="sched-card__time">{i18n.t("schedules.madeBy", { name: maker })}</div>
+                    )}
                   </div>
                   <Switch
                     checked={s.enabled}

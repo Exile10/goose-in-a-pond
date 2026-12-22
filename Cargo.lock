@@ -12009,6 +12009,7 @@ dependencies = [
  "pond-core",
  "pond-hf-cache",
  "pond-infra",
+ "pond-infra-scheduler",
  "pond-net",
  "pond-voice",
  "pulldown-cmark",

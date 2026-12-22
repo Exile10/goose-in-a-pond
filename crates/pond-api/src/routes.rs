@@ -10641,6 +10641,20 @@ async fn delete_profile(
             )
         })?;
 
+    // In the scheduler's own file, where nothing cascades. Only their member may change one, so
+    // any left behind would run for nobody and could never be removed.
+    let private_reminders = forget_private_reminders(&state, &id).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": format!(
+                    "could not remove the member's private reminders, so the member was not \
+                     deleted: {e}"
+                )
+            })),
+        )
+    })?;
+
     // Explicit, since `PRAGMA foreign_keys` is per connection: the member's notes and interview.
     if let Some(interviews) = crate::member_notes::interview_service(&state) {
         interviews.forget_member(&id).await.map_err(|e| {
@@ -10700,12 +10714,35 @@ async fn delete_profile(
             "memories":        memories,
             "face_embeddings": faces,
             "uber_accounts":   uber_accounts,
+            "private_reminders": private_reminders,
         },
         "released": {
             "sessions": sessions,
         },
         "cleared_primary_profile": cleared_primary,
     })))
+}
+
+/// Removes `member`'s private reminders and says how many. The schedules they made for the
+/// household stay, for the owner to change.
+async fn forget_private_reminders(state: &AppState, member: &str) -> anyhow::Result<u64> {
+    let Some(scheduler) = &state.scheduler else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for task in scheduler.list_tasks().await? {
+        if task.kind.member() == Some(member) {
+            scheduler.delete_task(&task.id).await?;
+            removed += 1;
+        }
+    }
+    tracing::info!(
+        kind = "private_reminders_removed",
+        profile_id = member,
+        removed,
+        "removed the private reminders of a member being deleted"
+    );
+    Ok(removed)
 }
 
 // ── Household role & guest device access handlers ─────────────────────────────
@@ -12909,7 +12946,10 @@ async fn probe(client: &reqwest::Client, url: &str, timeout_secs: u64) -> Value 
 // ───────────────────────── Scheduler Handlers ───────────────────────
 
 /// `GET /api/v1/schedules` — list all scheduled tasks.
-async fn list_schedules(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+async fn list_schedules(
+    State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
+) -> (StatusCode, Json<Value>) {
     let Some(scheduler) = &state.scheduler else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -12917,7 +12957,11 @@ async fn list_schedules(State(state): State<Arc<AppState>>) -> (StatusCode, Json
         );
     };
     match scheduler.list_tasks().await {
-        Ok(tasks) => (StatusCode::OK, Json(json!(household_view(tasks)))),
+        Ok(tasks) => {
+            let reader = reminder_reader(&state, &caller).await;
+            let shown = shown_to(reader.as_deref(), tasks);
+            (StatusCode::OK, Json(json!(shown)))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -12939,7 +12983,8 @@ struct ApiCreateScheduleRequest {
     prompt: Option<String>,
     /// IANA timezone.  Defaults to "UTC" if absent.
     timezone: Option<String>,
-    /// Explicit kind — if omitted, inferred from `prompt` or `payload`.
+    /// Explicit kind — if omitted, inferred from `prompt` or `payload`. A `member_reminder` is
+    /// the caller's own: its `profile_id` is theirs, or empty.
     kind: Option<TaskKind>,
     /// Legacy field: `{"webhook_url": "..."}` or `{"prompt": "..."}`.
     payload: Option<serde_json::Value>,
@@ -12961,6 +13006,7 @@ struct ApiCreateScheduleRequest {
 /// on the spot, which is not what scheduling it for then asked for.
 async fn create_schedule(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     result: Result<Json<ApiCreateScheduleRequest>, JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
     let Some(scheduler) = &state.scheduler else {
@@ -13005,13 +13051,11 @@ async fn create_schedule(
         );
     };
 
-    // This route can't tell who is asking, so it can't set a reminder that runs as a member.
-    if kind.member().is_some() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "a private reminder is set by its member, by voice"})),
-        );
-    }
+    let maker = crate::member_access::member_of(&state, &caller).await;
+    let kind = match as_the_callers(kind, reminder_reader(&state, &caller).await) {
+        Ok(kind) => kind,
+        Err(refusal) => return refusal,
+    };
 
     // An explicit kind can smuggle a rule in here; validate it as `/rules` does or it's a bypass.
     if let TaskKind::SensorTrigger(spec) = &kind {
@@ -13047,10 +13091,22 @@ async fn create_schedule(
         cron: api_req.cron,
         timezone: api_req.timezone.unwrap_or_else(|| "UTC".to_string()),
         kind,
+        made_by: maker,
     };
 
     match scheduler.create_task(req).await {
-        Ok(task) => (StatusCode::CREATED, Json(json!(task))),
+        Ok(task) => {
+            tracing::info!(
+                kind = "schedule_created",
+                schedule_id = %task.id,
+                made_by = task.made_by.as_deref().unwrap_or("household"),
+                private = task.kind.member().is_some(),
+                "a schedule was made"
+            );
+            let reader = reminder_reader(&state, &caller).await;
+            let shown = shown_to(reader.as_deref(), vec![task]).pop();
+            (StatusCode::CREATED, Json(json!(shown)))
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": e.to_string()})),
@@ -13061,7 +13117,7 @@ async fn create_schedule(
 /// `DELETE /api/v1/schedules/:id` — remove a scheduled task.
 async fn delete_schedule(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     let Some(scheduler) = &state.scheduler else {
@@ -13071,7 +13127,7 @@ async fn delete_schedule(
         );
     };
     if let Err(refusal) =
-        refuse_another_members_reminder(&state, scheduler, principal.as_ref(), &id).await
+        refuse_anothers_schedule(&state, scheduler, &caller, &id, ScheduleUse::Change).await
     {
         return refusal;
     }
@@ -13081,66 +13137,148 @@ async fn delete_schedule(
     }
 }
 
-/// Schedules as anyone in the household may see them: a member's reminder keeps its time but
-/// neither what it says nor its label, which is drawn from what it says.
-fn household_view(mut tasks: Vec<Schedule>) -> Vec<Schedule> {
+/// Schedules as `reader` may see them: anyone else's private reminder keeps its time but neither
+/// what it says nor its label, which is drawn from what it says.
+fn shown_to(reader: Option<&str>, mut tasks: Vec<Schedule>) -> Vec<Schedule> {
     for task in &mut tasks {
-        if let TaskKind::MemberReminder { prompt, .. } = &mut task.kind {
-            prompt.clear();
-            task.label = PRIVATE_REMINDER_LABEL.to_string();
+        if let TaskKind::MemberReminder { profile_id, prompt } = &mut task.kind {
+            if reader != Some(profile_id.as_str()) {
+                prompt.clear();
+                task.label = PRIVATE_REMINDER_LABEL.to_string();
+            }
         }
     }
     tasks
 }
 
-/// A member's private reminder runs as them, so only they may change, run or read it. `Err` is
-/// the refusal when `id` is one and the caller is anyone else, or cannot be told apart; a
-/// one-member household's unidentified caller can only be that member.
-async fn refuse_another_members_reminder(
+/// The member whose private reminders this caller may read: their linked device's, or the only
+/// member there is. The pond's own screen reads nobody's, since anyone in the room can see it.
+async fn reminder_reader(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+) -> Option<String> {
+    match scope_from_principal(state, caller.principal()).await {
+        ProfileScope::Owner(member) => Some(member),
+        ProfileScope::Household => crate::member_notes::sole_member(state).await,
+        ProfileScope::Guest => None,
+    }
+}
+
+/// `kind` with a private reminder made `reader`'s own, the member who may read theirs from this
+/// caller. `Err` when it names someone else, when nobody can say whose phones it should go to, or
+/// when it says nothing, as one echoed back from a listing that hid its words does.
+fn as_the_callers(
+    kind: TaskKind,
+    reader: Option<String>,
+) -> Result<TaskKind, (StatusCode, Json<Value>)> {
+    let TaskKind::MemberReminder { profile_id, prompt } = kind else {
+        return Ok(kind);
+    };
+    let refused = |error: &str| {
+        Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error, "code": "private_reminder"})),
+        ))
+    };
+    if prompt.trim().is_empty() {
+        return refused("say what the private reminder is about");
+    }
+    match reader {
+        Some(member) if profile_id.is_empty() || profile_id == member => {
+            Ok(TaskKind::MemberReminder {
+                profile_id: member,
+                prompt,
+            })
+        }
+        _ => refused("a private reminder is set by its own member, from a device linked to them"),
+    }
+}
+
+/// What a caller wants with a schedule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScheduleUse {
+    /// Edit, pause, resume or delete it.
+    Change,
+    /// Run it, or answer for a missed run.
+    Run,
+    /// Read what its runs said.
+    Read,
+}
+
+/// Refuses a use of schedule or rule `id` that is not the caller's to make. A private reminder is
+/// its member's alone, the owner included. Another schedule is changed by its maker or the owner,
+/// and run by any member but a guest. An unknown `id` passes, for the handler to answer.
+async fn refuse_anothers_schedule(
     state: &Arc<AppState>,
     scheduler: &Arc<dyn SchedulerPort>,
-    principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: &crate::member_access::Caller,
     id: &str,
+    wanted: ScheduleUse,
 ) -> Result<(), (StatusCode, Json<Value>)> {
+    use pond_core::user_data::services::household_permission::{
+        may_change_household, may_change_schedule, PermissionDecision,
+    };
+
     let tasks = scheduler.list_tasks().await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": format!("could not read the schedules: {e}")})),
         )
     })?;
-    let Some(owner) = tasks
-        .iter()
-        .find(|t| t.id == id)
-        .and_then(|t| t.kind.member())
+    let Some(task) = tasks.iter().find(|t| t.id == id) else {
+        return Ok(());
+    };
+    if let Some(member) = task.kind.member() {
+        if reminder_reader(state, caller).await.as_deref() == Some(member) {
+            return Ok(());
+        }
+        tracing::info!(
+            kind = "private_reminder_refused",
+            schedule_id = id,
+            "refused another member's private reminder"
+        );
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "that is someone's private reminder, and only they can change it",
+                "code": "private_reminder",
+            })),
+        ));
+    }
+    let decision = match wanted {
+        ScheduleUse::Read => return Ok(()),
+        ScheduleUse::Run => {
+            may_change_household(crate::member_access::caller_role(state, caller).await)
+        }
+        ScheduleUse::Change => may_change_schedule(
+            task.made_by.as_deref(),
+            crate::member_access::member_of(state, caller)
+                .await
+                .as_deref(),
+            crate::member_access::caller_role(state, caller).await,
+        ),
+    };
+    let PermissionDecision::Denied {
+        reason,
+        grantable_by,
+    } = decision
     else {
         return Ok(());
     };
-    let caller = match scope_from_principal(state, principal).await {
-        ProfileScope::Owner(member) => Some(member),
-        ProfileScope::Household => crate::member_notes::sole_member(state).await,
-        ProfileScope::Guest => None,
-    };
-    if caller.as_deref() == Some(owner) {
-        return Ok(());
-    }
-    tracing::info!(
-        kind = "private_reminder_refused",
+    tracing::warn!(
+        kind = "schedule_refused",
         schedule_id = id,
-        "refused another member's private reminder"
+        device = caller.device().unwrap_or("none"),
+        reason,
+        "a caller tried to use a schedule that is not theirs to change or run"
     );
-    Err((
-        StatusCode::FORBIDDEN,
-        Json(json!({
-            "error": "that is someone's private reminder, and only they can change it",
-            "code": "private_reminder",
-        })),
-    ))
+    Err(permission_denied(state, reason, grantable_by).await)
 }
 
 /// `PUT /api/v1/schedules/:id` — update an existing scheduled task.
 async fn update_schedule(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
     result: Result<Json<ApiUpdateScheduleRequest>, JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
@@ -13151,7 +13289,7 @@ async fn update_schedule(
         );
     };
     if let Err(refusal) =
-        refuse_another_members_reminder(&state, scheduler, principal.as_ref(), &id).await
+        refuse_anothers_schedule(&state, scheduler, &caller, &id, ScheduleUse::Change).await
     {
         return refusal;
     }
@@ -13177,17 +13315,17 @@ async fn update_schedule(
                 return (StatusCode::BAD_REQUEST, Json(json!({"error": why})));
             }
         }
-        // As on create: this route can't tell who is asking.
-        Some(kind) if kind.member().is_some() => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "a private reminder is set by its member, by voice"})),
-            );
-        }
         _ => {}
     }
+    let asked_kind = match api_req.kind {
+        Some(kind) => match as_the_callers(kind, reminder_reader(&state, &caller).await) {
+            Ok(kind) => Some(kind),
+            Err(refusal) => return refusal,
+        },
+        None => None,
+    };
     // A new prompt keeps a member's reminder theirs.
-    let kind = match (api_req.kind, api_req.prompt) {
+    let kind = match (asked_kind, api_req.prompt) {
         (Some(kind), _) => Some(kind),
         (None, Some(prompt)) => {
             let current = scheduler
@@ -13214,10 +13352,11 @@ async fn update_schedule(
     };
 
     match scheduler.update_task(&id, req).await {
-        Ok(task) => (
-            StatusCode::OK,
-            Json(json!(household_view(vec![task]).pop())),
-        ),
+        Ok(task) => {
+            let reader = reminder_reader(&state, &caller).await;
+            let shown = shown_to(reader.as_deref(), vec![task]).pop();
+            (StatusCode::OK, Json(json!(shown)))
+        }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
     }
 }
@@ -13243,7 +13382,7 @@ struct ApiUpdateScheduleRequest {
 /// `POST /api/v1/schedules/:id/pause` — pause a scheduled task.
 async fn pause_schedule(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     let Some(scheduler) = &state.scheduler else {
@@ -13253,7 +13392,7 @@ async fn pause_schedule(
         );
     };
     if let Err(refusal) =
-        refuse_another_members_reminder(&state, scheduler, principal.as_ref(), &id).await
+        refuse_anothers_schedule(&state, scheduler, &caller, &id, ScheduleUse::Change).await
     {
         return refusal;
     }
@@ -13269,7 +13408,7 @@ async fn pause_schedule(
 /// `POST /api/v1/schedules/:id/resume` — resume a paused task.
 async fn resume_schedule(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     let Some(scheduler) = &state.scheduler else {
@@ -13279,7 +13418,7 @@ async fn resume_schedule(
         );
     };
     if let Err(refusal) =
-        refuse_another_members_reminder(&state, scheduler, principal.as_ref(), &id).await
+        refuse_anothers_schedule(&state, scheduler, &caller, &id, ScheduleUse::Change).await
     {
         return refusal;
     }
@@ -13300,7 +13439,7 @@ async fn resume_schedule(
 /// `POST /api/v1/schedules/:id/run-now` — fire a task immediately.
 async fn run_schedule_now(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     let Some(scheduler) = &state.scheduler else {
@@ -13310,7 +13449,7 @@ async fn run_schedule_now(
         );
     };
     if let Err(refusal) =
-        refuse_another_members_reminder(&state, scheduler, principal.as_ref(), &id).await
+        refuse_anothers_schedule(&state, scheduler, &caller, &id, ScheduleUse::Run).await
     {
         return refusal;
     }
@@ -13323,25 +13462,25 @@ async fn run_schedule_now(
 /// `POST /api/v1/schedules/:id/missed/run` — run the missed run being asked about, now.
 async fn run_missed_schedule(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
-    answer_missed_schedule(&state, principal.as_ref(), &id, MissedRunAnswer::Run).await
+    answer_missed_schedule(&state, &caller, &id, MissedRunAnswer::Run).await
 }
 
 /// `POST /api/v1/schedules/:id/missed/skip` — record the missed run being asked about skipped.
 async fn skip_missed_schedule(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
-    answer_missed_schedule(&state, principal.as_ref(), &id, MissedRunAnswer::Skip).await
+    answer_missed_schedule(&state, &caller, &id, MissedRunAnswer::Skip).await
 }
 
 /// The first answer settles a missed run; a later one is `409`, as is answering none.
 async fn answer_missed_schedule(
     state: &Arc<AppState>,
-    principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: &crate::member_access::Caller,
     id: &str,
     answer: MissedRunAnswer,
 ) -> (StatusCode, Json<Value>) {
@@ -13351,7 +13490,9 @@ async fn answer_missed_schedule(
             Json(json!({"error": "scheduler not configured"})),
         );
     };
-    if let Err(refusal) = refuse_another_members_reminder(state, scheduler, principal, id).await {
+    if let Err(refusal) =
+        refuse_anothers_schedule(state, scheduler, caller, id, ScheduleUse::Run).await
+    {
         return refusal;
     }
     match scheduler.answer_missed_run(id, answer).await {
@@ -13370,7 +13511,7 @@ async fn answer_missed_schedule(
 /// `GET /api/v1/schedules/:id/runs` — execution history for a schedule.
 async fn list_schedule_runs(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> (StatusCode, Json<Value>) {
@@ -13381,7 +13522,7 @@ async fn list_schedule_runs(
         );
     };
     if let Err(refusal) =
-        refuse_another_members_reminder(&state, scheduler, principal.as_ref(), &id).await
+        refuse_anothers_schedule(&state, scheduler, &caller, &id, ScheduleUse::Read).await
     {
         return refusal;
     }
@@ -13401,6 +13542,7 @@ async fn list_schedule_runs(
 /// `GET /api/v1/schedules/upcoming` — active schedules sorted by next fire.
 async fn list_upcoming_schedules(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> (StatusCode, Json<Value>) {
     let Some(scheduler) = &state.scheduler else {
@@ -13414,7 +13556,11 @@ async fn list_upcoming_schedules(
         .and_then(|v: &String| v.parse().ok())
         .unwrap_or(10);
     match scheduler.list_upcoming(limit).await {
-        Ok(tasks) => (StatusCode::OK, Json(json!(household_view(tasks)))),
+        Ok(tasks) => {
+            let reader = reminder_reader(&state, &caller).await;
+            let shown = shown_to(reader.as_deref(), tasks);
+            (StatusCode::OK, Json(json!(shown)))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -13482,6 +13628,7 @@ fn rule_view(s: &Schedule) -> Option<Value> {
         "source": spec.source,
         "condition": spec.condition,
         "actions": spec.actions,
+        "made_by": s.made_by,
     }))
 }
 
@@ -13564,6 +13711,7 @@ struct ApiRuleRequest {
 /// `POST /api/v1/rules` — create a sensor rule.
 async fn create_rule(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     result: Result<Json<ApiRuleRequest>, JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
     let scheduler = match require_scheduler(&state) {
@@ -13593,6 +13741,7 @@ async fn create_rule(
         cron: RULE_CRON.to_string(),
         timezone: "UTC".to_string(),
         kind: TaskKind::SensorTrigger(req.spec),
+        made_by: crate::member_access::member_of(&state, &caller).await,
     };
     match scheduler.create_task(create).await {
         Ok(task) => match rule_view(&task) {
@@ -13633,6 +13782,7 @@ async fn get_rule(
 /// `PUT /api/v1/rules/{id}` — replace a rule's name and spec.
 async fn update_rule(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
     result: Result<Json<ApiRuleRequest>, JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
@@ -13652,6 +13802,11 @@ async fn update_rule(
     // Resolve before validating: a cron schedule's id must 404, never be overwritten.
     if let Err(r) = find_rule(&scheduler, &id).await {
         return r;
+    }
+    if let Err(refusal) =
+        refuse_anothers_schedule(&state, &scheduler, &caller, &id, ScheduleUse::Change).await
+    {
+        return refusal;
     }
     if let Some((status, body)) = rule_spec_rejection(&req.spec) {
         return (status, Json(body));
@@ -13681,6 +13836,7 @@ async fn update_rule(
 /// `DELETE /api/v1/rules/{id}` — remove a rule.
 async fn delete_rule(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     let scheduler = match require_scheduler(&state) {
@@ -13689,6 +13845,11 @@ async fn delete_rule(
     };
     if let Err(r) = find_rule(&scheduler, &id).await {
         return r;
+    }
+    if let Err(refusal) =
+        refuse_anothers_schedule(&state, &scheduler, &caller, &id, ScheduleUse::Change).await
+    {
+        return refusal;
     }
     match scheduler.delete_task(&id).await {
         Ok(()) => (StatusCode::OK, Json(json!({"deleted": id}))),
@@ -13699,6 +13860,7 @@ async fn delete_rule(
 /// `POST /api/v1/rules/{id}/pause` — stop the rule firing without deleting it.
 async fn pause_rule(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     let scheduler = match require_scheduler(&state) {
@@ -13707,6 +13869,11 @@ async fn pause_rule(
     };
     if let Err(r) = find_rule(&scheduler, &id).await {
         return r;
+    }
+    if let Err(refusal) =
+        refuse_anothers_schedule(&state, &scheduler, &caller, &id, ScheduleUse::Change).await
+    {
+        return refusal;
     }
     match scheduler.pause_task(&id).await {
         Ok(()) => {
@@ -13720,6 +13887,7 @@ async fn pause_rule(
 /// `POST /api/v1/rules/{id}/resume` — let it fire again.
 async fn resume_rule(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     let scheduler = match require_scheduler(&state) {
@@ -13728,6 +13896,11 @@ async fn resume_rule(
     };
     if let Err(r) = find_rule(&scheduler, &id).await {
         return r;
+    }
+    if let Err(refusal) =
+        refuse_anothers_schedule(&state, &scheduler, &caller, &id, ScheduleUse::Change).await
+    {
+        return refusal;
     }
     match scheduler.resume_task(&id).await {
         Ok(()) => {
@@ -17883,7 +18056,7 @@ async fn suggestion_schedules_before(
     let Ok(all) = scheduler.list_upcoming(50).await else {
         return (0, None);
     };
-    let mut due: Vec<_> = household_view(all)
+    let mut due: Vec<_> = shown_to(None, all)
         .into_iter()
         .filter(|s| !s.paused)
         .filter_map(|s| s.next_run.map(|at| (at, s.label)))
@@ -23691,6 +23864,7 @@ mod tests {
                 last_run: None,
                 next_run: None,
                 created_at: chrono::Utc::now(),
+                made_by: None,
             }
         }
 

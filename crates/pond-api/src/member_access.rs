@@ -69,6 +69,15 @@ pub(crate) async fn caller_role(state: &Arc<AppState>, caller: &Caller) -> Optio
     }
 }
 
+/// The member a caller makes things as: their device's, else the main member for the pond's own
+/// screen, else the only member there is.
+pub(crate) async fn member_of(state: &Arc<AppState>, caller: &Caller) -> Option<String> {
+    match acting_member(state, caller.principal.as_ref(), caller.on_host).await {
+        Some(member) => Some(member),
+        None => crate::member_notes::sole_member(state).await,
+    }
+}
+
 /// The pond's own screen while no primary member is set, as after that member is deleted. It keeps
 /// the owner's permissions, or nobody there could set the household up again; it still acts as no
 /// member, so [`manages`] gives it nobody's data. A failed read is not such a screen.

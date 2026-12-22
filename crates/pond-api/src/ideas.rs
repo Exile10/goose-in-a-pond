@@ -162,7 +162,7 @@ async fn goose(
             Some(start_research(&state, &member, &idea).await?),
         ),
         GooseKind::Schedule => {
-            start_schedule(&state, &idea).await?;
+            start_schedule(&state, &member, &idea).await?;
             (IdeaState::Done, None)
         }
         GooseKind::Todo => {
@@ -247,7 +247,7 @@ async fn start_research(state: &AppState, member: &str, idea: &Idea) -> Result<S
 }
 
 /// A weekly prompt Goose runs, from the idea's own question.
-async fn start_schedule(state: &AppState, idea: &Idea) -> Result<(), Failure> {
+async fn start_schedule(state: &AppState, member: &str, idea: &Idea) -> Result<(), Failure> {
     use pond_core::user_data::domain::schedule::TaskKind;
     use pond_core::user_data::ports::scheduler::CreateScheduleRequest;
 
@@ -273,6 +273,7 @@ async fn start_schedule(state: &AppState, idea: &Idea) -> Result<(), Failure> {
             timezone: settings.timezone,
             kind: TaskKind::AgentPrompt { prompt },
             ask_if_missed: false,
+            made_by: Some(member.to_string()),
         })
         .await
         .map_err(server_error)?;

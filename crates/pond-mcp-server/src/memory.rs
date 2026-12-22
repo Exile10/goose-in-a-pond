@@ -309,9 +309,7 @@ impl MemoryMcpServer {
 
     /// The members' store. Read per call, so it may be installed after this server starts.
     fn members(&self) -> Option<Arc<dyn ProfileRepository + Send + Sync>> {
-        self.profiles
-            .clone()
-            .or_else(|| MEMORY_PROFILES.get().cloned())
+        self.profiles.clone().or_else(installed_members)
     }
 
     /// The role behind a scope: a household of one is its owner, and an unreadable member has none.
@@ -843,6 +841,11 @@ static MEMORY_PROFILES: OnceLock<Arc<dyn ProfileRepository + Send + Sync>> = Onc
 /// Without it that check is skipped.
 pub fn init_memory_profiles(profiles: Arc<dyn ProfileRepository + Send + Sync>) {
     let _ = MEMORY_PROFILES.set(profiles);
+}
+
+/// The members' store installed with [`init_memory_profiles`].
+pub(crate) fn installed_members() -> Option<Arc<dyn ProfileRepository + Send + Sync>> {
+    MEMORY_PROFILES.get().cloned()
 }
 
 /// Spawn function compatible with Goose's `SpawnServerFn` type.

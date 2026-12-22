@@ -141,6 +141,7 @@ void i18n.use(initReactI18next).init({
     onceAt: 'Runs once on {{date}} at {{time}}',
     oncePast: 'That date and time has already passed. Pick a moment in the future.',
     unchanged: 'Nothing changed, so the schedule was left as it was.',
+    madeBy: 'Made by {{name}}',
     history: {
       loading: 'Loading runs…', none: 'No runs yet.', retry: 'Try again',
       failed: 'The runs could not be loaded: {{reason}}.',
