@@ -214,7 +214,8 @@ impl CartRepository for SqliteCartRepository {
     }
 
     async fn delete(&self, owner: &str, id: &str) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        // Reads, then writes: claimed up front, or a write elsewhere refuses this one at once.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let found = sqlx::query("SELECT 1 FROM cart_items WHERE id = ? AND profile_id = ?")
             .bind(id)
             .bind(owner)

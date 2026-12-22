@@ -72,7 +72,8 @@ impl ProfileRepository for SqliteProfileRepository {
         // same "no one else to defer to" trust `ProfileScope::Household` already carries
         // elsewhere. Checked inside the insert's own transaction so a concurrent create can't
         // both see zero and both become owner.
-        let mut tx = self.pool.begin().await?;
+        // Reads, then writes: claimed up front, or a write elsewhere refuses this one at once.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM profiles")
             .fetch_one(&mut *tx)
             .await?;

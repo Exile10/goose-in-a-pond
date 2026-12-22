@@ -171,6 +171,14 @@ A crate that depends on Goose (`goose` with `default-features = false`, never `c
 ordinary workspace member but must stay off the fast-crate lists in
 `.github/workflows/ci.yml`, which prove the rest of the workspace builds without Goose.
 
+### A transaction that reads before it writes
+
+Open it with `pool.begin_with("BEGIN IMMEDIATE")`, not `pool.begin()`. The plain form takes only a
+read snapshot, and if anything else writes before its first write, SQLite answers "database is
+locked" at once, without waiting out the busy timeout. A transaction whose first statement is a
+write can use `begin()`. `pond-infra/tests/a_read_then_write_waits_its_turn.rs` shows the
+difference; add a case there for a new one.
+
 ## 5. Wire into pond-server
 
 `crates/pond-server/src/main.rs` constructs every adapter and hands it to the services or to

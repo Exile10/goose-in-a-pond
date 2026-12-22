@@ -86,7 +86,8 @@ impl NotificationQueueRepository for SqliteNotificationQueue {
     }
 
     async fn take_held(&self) -> Result<Vec<Notification>> {
-        let mut tx = self.pool.begin().await?;
+        // Reads, then writes: claimed up front, or a write elsewhere refuses this one at once.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let rows = sqlx::query(
             "SELECT id, device_id, category, title, body, timestamp, data \
              FROM notifications WHERE held = 1 ORDER BY created_at ASC, rowid ASC",
