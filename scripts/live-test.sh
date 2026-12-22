@@ -316,6 +316,11 @@ say "auth allowlist (no token, no loopback bypass)"
 AUTH_DIR="$DATA_DIR-auth"
 mkdir -p "$AUTH_DIR"
 seed_espeak "$AUTH_DIR"
+# The voice is ~82 MB and fetched before the server answers, so on a slow link this one timed out
+# after the first had passed. That one has it by now: copy it.
+if [ -d "$DATA_DIR/models/kokoro" ]; then
+  mkdir -p "$AUTH_DIR/models" && cp -R "$DATA_DIR/models/kokoro" "$AUTH_DIR/models/"
+fi
 POND_DATA_DIR="$AUTH_DIR" RUST_LOG=warn \
   "$BIN" serve --port "$((PORT + 20))" > "$AUTH_DIR/server.out" 2>&1 < /dev/zero &
 AUTH_PID=$!

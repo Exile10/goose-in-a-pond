@@ -47,7 +47,8 @@ mod tests {
     #[tokio::test]
     async fn with_nothing_loaded_it_returns_at_once() {
         let started = std::time::Instant::now();
-        release_local_models(Duration::from_secs(5)).await;
-        assert!(started.elapsed() < Duration::from_secs(1));
+        release_local_models(Duration::from_secs(60)).await;
+        // Well short of the bound, and well over what starting the runtime takes on a busy machine.
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 }

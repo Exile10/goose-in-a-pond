@@ -1124,8 +1124,10 @@ def section_lane_clock_after_restart():
     )
     # The control. Every other job's clock is genuinely empty on this pond, so
     # if the check above were passing because the route reports an age for
-    # everything, this fails.
-    others = [j for j in jobs if j.get("job") != "titling"]
+    # everything, this fails. Except long_task_step: it looks every 30 seconds
+    # and needs only two quiet ones to compile the helper prompts, so a pass
+    # held up by a slow network finds it has run, and rightly.
+    others = [j for j in jobs if j.get("job") not in ("titling", "long_task_step")]
     check(
         "a job that never ran still says so",
         all(j.get("since_last_run_secs") is None for j in others),
