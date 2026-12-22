@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use pond_core::user_data::domain::sensor::CameraEvent;
 use pond_core::user_data::domain::settings::Settings;
 use pond_core::user_data::domain::vision::{self as policy, EventSignals};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch, Notify};
@@ -26,6 +26,8 @@ pub struct VisionBusConfig {
     pub enabled_event_types: Vec<String>,
     /// When parcels are announced: in daylight at the house (`daylight`).
     pub daylight: pond_core::user_data::domain::daylight::Daylight,
+    /// Where in each camera's picture a parcel counts, by camera id.
+    pub doorstep_zones: BTreeMap<String, policy::DoorstepZone>,
 }
 
 impl Default for VisionBusConfig {
@@ -51,6 +53,7 @@ impl VisionBusConfig {
                 s.weather_longitude,
                 &s.timezone,
             ),
+            doorstep_zones: policy::normalize_doorstep_zones(&s.vision_doorstep_zones),
         }
     }
 

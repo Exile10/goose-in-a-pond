@@ -1,5 +1,6 @@
 //! Vision types: the seam between `pond-adapters-vision` capture/detection and the Core.
 
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -95,6 +96,59 @@ pub fn normalize_settings(s: &mut Settings) {
     s.vision_classifier_confidence = clamp_classifier_confidence(s.vision_classifier_confidence);
     s.vision_event_types = normalize_event_types(&s.vision_event_types);
     s.vision_extra_cameras = normalize_extra_cameras(&s.vision_extra_cameras, &camera_id(s));
+    s.vision_doorstep_zones = normalize_doorstep_zones(&s.vision_doorstep_zones);
+}
+
+/// The part of a camera's picture where a parcel counts, in fractions of the frame's width and
+/// height from its top-left corner. A camera without one counts parcels anywhere in view.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DoorstepZone {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// The narrowest a zone may be, as a fraction of the frame: anything less is a slip of the finger
+/// that would quietly silence the camera's parcels.
+pub const MIN_ZONE_SIDE: f64 = 0.05;
+
+impl DoorstepZone {
+    /// The zone cut to the frame, or `None` when what is left is too small to hold a parcel or
+    /// is not made of numbers.
+    pub fn within_frame(self) -> Option<Self> {
+        if ![self.x, self.y, self.w, self.h]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let (x, y) = (self.x.clamp(0.0, 1.0), self.y.clamp(0.0, 1.0));
+        let (w, h) = (
+            (self.x + self.w).clamp(0.0, 1.0) - x,
+            (self.y + self.h).clamp(0.0, 1.0) - y,
+        );
+        (w >= MIN_ZONE_SIDE && h >= MIN_ZONE_SIDE).then_some(Self { x, y, w, h })
+    }
+
+    /// Whether the middle of `bbox` is inside the zone.
+    pub fn holds(&self, bbox: &FractionBox) -> bool {
+        let x = f64::from(bbox.x + bbox.w / 2.0);
+        let y = f64::from(bbox.y + bbox.h / 2.0);
+        x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
+    }
+}
+
+/// The zones by trimmed camera id, each cut to its frame; one with no id or no usable area is
+/// left out.
+pub fn normalize_doorstep_zones(
+    zones: &BTreeMap<String, DoorstepZone>,
+) -> BTreeMap<String, DoorstepZone> {
+    zones
+        .iter()
+        .filter(|(id, _)| !id.trim().is_empty())
+        .filter_map(|(id, zone)| Some((id.trim().to_string(), zone.within_frame()?)))
+        .collect()
 }
 
 /// A camera beside the main one (`vision_camera_url`): its own capture, events and ear, with the
@@ -310,6 +364,49 @@ pub struct DetectedObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn zone(x: f64, y: f64, w: f64, h: f64) -> DoorstepZone {
+        DoorstepZone { x, y, w, h }
+    }
+
+    #[test]
+    fn a_zone_is_cut_to_the_frame_and_refused_when_nothing_usable_is_left() {
+        assert_eq!(
+            zone(0.5, -0.5, 1.0, 1.0).within_frame(),
+            Some(zone(0.5, 0.0, 0.5, 0.5))
+        );
+        assert_eq!(zone(0.2, 0.2, 0.01, 0.5).within_frame(), None, "a sliver");
+        assert_eq!(zone(1.5, 0.2, 0.5, 0.5).within_frame(), None, "off frame");
+        assert_eq!(zone(0.5, 0.5, -0.2, 0.5).within_frame(), None, "backwards");
+        assert_eq!(zone(f64::NAN, 0.0, 1.0, 1.0).within_frame(), None);
+    }
+
+    #[test]
+    fn a_zone_holds_a_box_whose_middle_is_inside_it() {
+        let step = zone(0.5, 0.5, 0.5, 0.5);
+        let at = |x: f32, y: f32| FractionBox {
+            x,
+            y,
+            w: 0.2,
+            h: 0.2,
+        };
+        assert!(step.holds(&at(0.45, 0.6)), "over the edge, middle inside");
+        assert!(!step.holds(&at(0.35, 0.6)), "over the edge, middle outside");
+        assert!(!step.holds(&at(0.6, 0.1)));
+    }
+
+    #[test]
+    fn zones_are_kept_by_trimmed_id_and_unusable_ones_left_out() {
+        let zones = BTreeMap::from([
+            (" gate ".to_string(), zone(0.0, 0.0, 0.5, 0.5)),
+            ("  ".to_string(), zone(0.0, 0.0, 0.5, 0.5)),
+            ("porch".to_string(), zone(0.0, 0.0, 0.0, 0.5)),
+        ]);
+        assert_eq!(
+            normalize_doorstep_zones(&zones),
+            BTreeMap::from([("gate".to_string(), zone(0.0, 0.0, 0.5, 0.5))])
+        );
+    }
 
     #[test]
     fn overlap_is_measured_in_fractions_of_the_frame() {

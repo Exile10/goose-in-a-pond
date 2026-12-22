@@ -417,6 +417,12 @@ pub struct Settings {
     #[serde(default)]
     pub vision_extra_cameras: Vec<super::vision::CameraSource>,
 
+    /// Where in each camera's picture a parcel counts, by camera id. Kept apart from
+    /// `vision_extra_cameras` so a client that saves that list without knowing of zones cannot
+    /// clear them.
+    #[serde(default)]
+    pub vision_doorstep_zones: std::collections::BTreeMap<String, super::vision::DoorstepZone>,
+
     /// Kinds of camera event to record and announce; empty records every kind.
     #[serde(default = "Settings::default_vision_event_types")]
     pub vision_event_types: Vec<String>,
@@ -945,6 +951,7 @@ impl Default for Settings {
             vision_listen_for_deliveries: Self::default_vision_listen_for_deliveries(),
             vision_audio_url: String::new(),
             vision_extra_cameras: Vec::new(),
+            vision_doorstep_zones: Default::default(),
             vision_event_types: Self::default_vision_event_types(),
             picture_support_download_enabled: Self::default_picture_support_download_enabled(),
             matter_ws_url: Self::default_matter_ws_url(),
@@ -2223,6 +2230,7 @@ mod tests {
             "vision_listen_for_deliveries",
             "vision_audio_url",
             "vision_extra_cameras",
+            "vision_doorstep_zones",
             // Its control comes with the phone's Voice agent page, beside the detector it reports.
             "voice_wake_detector",
             // Needs a `vision-onnx` build; its UI comes with the Models-tab vision section.

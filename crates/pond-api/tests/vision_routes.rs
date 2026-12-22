@@ -276,6 +276,44 @@ async fn vision_bus_changes_are_settings_whichever_door_they_come_through() {
 }
 
 #[tokio::test]
+async fn a_doorstep_zone_is_set_and_cleared_per_camera_and_a_useless_one_is_refused() {
+    let (router, token, _dir) = pond(true).await;
+    let put = |body: serde_json::Value| {
+        call(
+            &router,
+            Method::PUT,
+            "/api/v1/vision/config",
+            Some(&token),
+            Some(body),
+        )
+    };
+    let step = json!({"x": 0.25, "y": 0.5, "w": 0.5, "h": 0.5});
+
+    let (status, body) = put(json!({"vision_doorstep_zones": {"door": step, "gate": step}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["vision_doorstep_zones"],
+        json!({"door": step, "gate": step})
+    );
+
+    let (status, body) = put(json!({"vision_extra_cameras": []})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["vision_doorstep_zones"]["gate"], step,
+        "saving the camera list leaves zones alone"
+    );
+
+    let (status, body) =
+        put(json!({"vision_doorstep_zones": {"door": {"x": 0.5, "y": 0.5, "w": 0.0, "h": 0.2}}}))
+            .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, body) = put(json!({"vision_doorstep_zones": {"gate": null}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["vision_doorstep_zones"], json!({"door": step}));
+}
+
+#[tokio::test]
 async fn vision_status_says_where_each_model_runs() {
     use pond_core::models::domain::acceleration::{self, record_onnx_device, OnnxDevice};
     let (router, token, _dir) = pond(true).await;

@@ -1456,6 +1456,15 @@ vision status (`GET /api/v1/vision/status`) still describes the main camera only
 camera's `live` is in `GET /api/v1/vision/config`, whose `url` has any password removed. Set the
 list with `PUT /api/v1/vision/config` `{"vision_extra_cameras": [...]}`, which replaces it whole.
 
+**A doorstep zone per camera.** `vision_doorstep_zones` maps a camera's id (the main one's too) to
+the part of its picture where a parcel counts, `{"x", "y", "w", "h"}` in fractions of the frame from
+its top-left corner. A parcel whose middle is outside its camera's zone is logged and never
+announced, and the picture model is not asked about it. People, pets and motion are not affected,
+and a camera with no zone counts parcels anywhere in view. `PUT /api/v1/vision/config`
+`{"vision_doorstep_zones": {"gate": {...}}}` sets only the cameras it names, and `null` clears one.
+A zone under 5% of the frame on a side, or outside it, answers 400. Zones follow the camera's id, so
+renaming a camera leaves its zone behind.
+
 **A delivery heard at the door** (`doorstep_ear.rs`). Each camera has its own ear: the main
 camera's while `vision_listen_for_deliveries` is on, an extra camera's while its
 `listen_for_deliveries` is (all off by default; set them through `PUT /api/v1/vision/config`). An ear

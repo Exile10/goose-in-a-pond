@@ -217,6 +217,11 @@ fn build_settings(store: &HashMap<String, String>) -> Settings {
             s.vision_extra_cameras = list;
         }
     }
+    if let Some(v) = store.get("vision_doorstep_zones") {
+        if let Ok(zones) = serde_json::from_str(v) {
+            s.vision_doorstep_zones = zones;
+        }
+    }
     if let Some(v) = store.get("vision_event_types") {
         if let Ok(list) = serde_json::from_str(v) {
             s.vision_event_types = list;
@@ -368,6 +373,10 @@ impl SettingsRepository for MockSettingsRepository {
         store.insert(
             "vision_extra_cameras".into(),
             serde_json::to_string(&settings.vision_extra_cameras).unwrap_or_else(|_| "[]".into()),
+        );
+        store.insert(
+            "vision_doorstep_zones".into(),
+            serde_json::to_string(&settings.vision_doorstep_zones).unwrap_or_else(|_| "{}".into()),
         );
         store.insert(
             "vision_event_types".into(),

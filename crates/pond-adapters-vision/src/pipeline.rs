@@ -369,7 +369,9 @@ async fn announce_sightings(
     let mut recorded = false;
     // Parcels are not delivered in the dark, and a night picture throws up shapes that are not
     // there: after dark a parcel is logged, never announced.
-    let daylight = registry.bus_config().daylight.is_daylight(at.captured_at);
+    let rules = registry.bus_config();
+    let daylight = rules.daylight.is_daylight(at.captured_at);
+    let zone = rules.doorstep_zones.get(&cfg.camera_id);
     for sighting in sightings {
         if !daylight {
             match &sighting {
@@ -392,6 +394,11 @@ async fn announce_sightings(
             } => {
                 if announced.iter().any(|a| same_place(&a.bbox, &bbox)) {
                     tracing::info!(camera = %cfg.camera_id, parcel = id, source = source.as_str(), "a parcel already announced was seen again");
+                    continue;
+                }
+                // Before the picture model is asked, which takes seconds.
+                if zone.is_some_and(|z| !z.holds(&bbox)) {
+                    tracing::info!(camera = %cfg.camera_id, parcel = id, source = source.as_str(), "a parcel seen outside the doorstep zone; not announced");
                     continue;
                 }
                 let verdict = judged(cfg.parcel_judge.as_deref(), at.jpeg, bbox).await;
@@ -2340,6 +2347,37 @@ mod tests {
             assert!(!stage.see(vec![left(ParcelSource::Scene, 1, 0.5)]).await);
             assert!(stage.events().await.is_empty());
             assert_eq!(judge.looked(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_parcel_outside_the_cameras_zone_is_neither_judged_nor_announced() {
+            use pond_core::user_data::domain::{settings::Settings, vision::DoorstepZone};
+            let zoned = |camera: &str| {
+                let middle = place(0.5);
+                let zone = DoorstepZone {
+                    x: f64::from(middle.x),
+                    y: 0.0,
+                    w: 1.0 - f64::from(middle.x),
+                    h: 1.0,
+                };
+                Settings {
+                    vision_doorstep_zones: [(camera.to_string(), zone)].into(),
+                    ..Settings::default()
+                }
+            };
+            let judge = Arc::new(FixedParcelJudge::new(ParcelVerdict::Parcel("a box".into())));
+            let mut stage = Stage::new(Some(judge.clone()));
+            stage.registry.sync_settings(&zoned("door"));
+            assert!(!stage.see(vec![left(ParcelSource::Scene, 1, 0.0)]).await);
+            assert_eq!(judge.looked(), 0, "the picture model is not asked");
+            assert!(stage.see(vec![left(ParcelSource::Scene, 2, 0.5)]).await);
+
+            let mut other = Stage::new(None);
+            other.registry.sync_settings(&zoned("gate"));
+            assert!(
+                other.see(vec![left(ParcelSource::Scene, 1, 0.0)]).await,
+                "another camera's zone does not apply here"
+            );
         }
 
         #[tokio::test]

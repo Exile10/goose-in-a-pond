@@ -1,7 +1,7 @@
 //! Camera and vision routes: live frames, event snapshots, the vision bus and its SSE feed,
 //! the supervisor's status, and the household's enrolled faces.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
@@ -468,9 +468,22 @@ pub(crate) struct VisionConfigUpdateRequest {
     vision_listen_for_deliveries: Option<bool>,
     vision_audio_url: Option<String>,
     vision_extra_cameras: Option<Vec<vision_policy::CameraSource>>,
+    /// Zones to set, by camera id; `null` clears one. Cameras not named keep theirs.
+    vision_doorstep_zones: Option<BTreeMap<String, Option<vision_policy::DoorstepZone>>>,
 }
 
 impl VisionConfigUpdateRequest {
+    /// The first camera whose zone is not one to keep, or that has no id.
+    fn unusable_zone(&self) -> Option<&str> {
+        self.vision_doorstep_zones
+            .iter()
+            .flatten()
+            .find(|(id, zone)| {
+                id.trim().is_empty() || zone.is_some_and(|z| z.within_frame().is_none())
+            })
+            .map(|(id, _)| id.as_str())
+    }
+
     /// Applies the request to `s` and names the settings keys it touched.
     fn apply(self, s: &mut Settings) -> HashSet<String> {
         let mut touched = HashSet::new();
@@ -525,6 +538,16 @@ impl VisionConfigUpdateRequest {
             s.vision_extra_cameras = v;
             mark("vision_extra_cameras");
         }
+        if let Some(zones) = self.vision_doorstep_zones {
+            for (id, zone) in zones {
+                let id = id.trim().to_string();
+                match zone {
+                    Some(zone) => s.vision_doorstep_zones.insert(id, zone),
+                    None => s.vision_doorstep_zones.remove(&id),
+                };
+            }
+            mark("vision_doorstep_zones");
+        }
         vision_policy::normalize_settings(s);
         touched
     }
@@ -564,6 +587,7 @@ fn vision_config_json(settings: &Settings) -> Value {
                 "live": registry().is_live(&c.id),
             }))
             .collect::<Vec<_>>(),
+        "vision_doorstep_zones": settings.vision_doorstep_zones,
         "ears": ear_status(),
         "min_event_interval_secs": bus.min_event_interval_secs,
         "classifier_confidence_threshold": bus.classifier_confidence_threshold,
@@ -586,6 +610,16 @@ pub(crate) async fn update_vision_config(
             Json(json!({"error": format!("Invalid request: {}", e)})),
         )
     })?;
+
+    // Refused, not dropped: a zone silently left out would look saved.
+    if let Some(id) = req.unusable_zone() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error": format!("The doorstep zone for camera \"{id}\" is too small or outside the picture")}),
+            ),
+        ));
+    }
 
     let mut settings = load_settings(&state).await?;
     let touched = req.apply(&mut settings);
