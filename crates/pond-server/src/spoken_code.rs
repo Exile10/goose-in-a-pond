@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use pond_audio_out::{bus, Claim, Floor};
+use pond_audio_out::{bus, report_spoken, Claim, Floor};
 use pond_core::models::ports::voice_output::VoiceOutput;
 use pond_core::network::ports::code_announcer::CodeAnnouncer;
 use pond_voice::dsp::{decode_wav, encode_wav_pcm16, f32_to_pcm16};
@@ -80,17 +80,21 @@ pub fn clip_sequence(digits: &str) -> Result<Vec<u8>> {
     Ok(encode_wav_pcm16(&f32_to_pcm16(&samples), rate))
 }
 
-/// Plays the code on the audio bus once nobody is listened to, and again from its start when it is
-/// cut off: half a code is none.
-fn read_out(deadline: Instant, play: impl Fn(&Floor) -> Result<()>) -> Result<()> {
+/// Plays the code on the audio bus once nobody is listened to, and again from its start when `play`
+/// says it was cut off: half a code is none.
+fn read_out(said: &str, deadline: Instant, play: impl Fn(&Floor) -> Result<bool>) -> Result<()> {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let floor = bus()
             .claim(Claim::Code, Some(left), || true)
             .context("the speaker stayed busy")?;
-        play(&floor)?;
-        if floor.keep() {
+        // It says "Goose": the ear would take its echo for the wake word.
+        report_spoken(said);
+        if play(&floor)? {
             return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("the pairing code kept being cut off");
         }
         tracing::info!(
             kind = "spoken_code_cut_off",
@@ -146,9 +150,10 @@ impl CodeAnnouncer for SpeakerCodeAnnouncer {
         .await;
         let wav = self.reading(digits).await?;
         let reading = decode_wav(&wav).context("the spoken code's audio is corrupt")?;
+        let said = spoken_sentence(digits);
         tokio::task::spawn_blocking(move || {
-            read_out(deadline, |floor| {
-                floor.play(reading.samples.clone(), reading.sample_rate, 1.0)
+            read_out(&said, deadline, |floor| {
+                floor.play_whole(reading.samples.clone(), reading.sample_rate, 1.0)
             })
         })
         .await
@@ -269,10 +274,15 @@ mod tests {
     }
 
     #[test]
-    fn a_code_cut_off_by_the_wake_ping_is_read_again() {
+    fn a_code_cut_off_is_read_again() {
         let readings = std::cell::Cell::new(0);
         let deadline = Instant::now() + Duration::from_secs(10);
-        read_out(deadline, |floor| {
+        let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+        pond_audio_out::set_spoken_tap(Some({
+            let told = told.clone();
+            Arc::new(move |text: &str| told.lock().unwrap().push(text.to_string()))
+        }));
+        read_out("Your code", deadline, |floor| {
             readings.set(readings.get() + 1);
             if readings.get() == 1 {
                 std::thread::spawn(|| drop(bus().claim(Claim::Ping, None, || true)));
@@ -281,10 +291,14 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
-            Ok(())
+            // The second is cut off by the sound moving to another speaker, which holds nothing.
+            Ok(readings.get() == 3)
         })
         .unwrap();
-        assert_eq!(readings.get(), 2);
+        pond_audio_out::set_spoken_tap(None);
+        assert_eq!(readings.get(), 3);
+        assert_eq!(*told.lock().unwrap(), ["Your code"; 3]);
+        assert!(read_out("", Instant::now(), |_| Ok(false)).is_err());
     }
 
     #[tokio::test]

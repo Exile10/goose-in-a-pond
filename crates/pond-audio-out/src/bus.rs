@@ -390,15 +390,22 @@ impl Floor {
 
     /// Plays mono `samples` to the end, or until this no longer holds the bus.
     pub fn play(&self, samples: Vec<f32>, rate: u32, volume: f32) -> Result<()> {
+        self.play_whole(samples, rate, volume).map(drop)
+    }
+
+    /// As [`Self::play`], and whether it was heard to its end: `false` when it was cut off, by a
+    /// claim that goes first or by the sound moving to another speaker.
+    pub fn play_whole(&self, samples: Vec<f32>, rate: u32, volume: f32) -> Result<bool> {
         self.play_source(rodio::buffer::SamplesBuffer::new(1, rate, samples).amplify(volume))
     }
 
     /// Plays a WAV to the end, or until this no longer holds the bus.
     pub fn play_wav(&self, wav: Vec<u8>) -> Result<()> {
         self.play_source(rodio::Decoder::new(std::io::Cursor::new(wav))?)
+            .map(drop)
     }
 
-    fn play_source<S>(&self, source: S) -> Result<()>
+    fn play_source<S>(&self, source: S) -> Result<bool>
     where
         S: Source + Send + 'static,
         S::Item: Sample + Send,
@@ -413,7 +420,7 @@ impl Floor {
         while !sink.empty() {
             if !self.keep() || speaker.generation() != generation {
                 sink.stop();
-                break;
+                return Ok(false);
             }
             if stall.stuck(&sink) {
                 sink.stop();
@@ -422,7 +429,7 @@ impl Floor {
             }
             std::thread::sleep(POLL);
         }
-        Ok(())
+        Ok(true)
     }
 }
 

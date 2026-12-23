@@ -153,21 +153,27 @@ impl ServeWhisper {
         runtime.block_on(hearing.model_hears())
     }
 
-    /// tiny.en while the chat model hears; otherwise the full model when it is loaded or there
-    /// is room for it, else tiny.en.
+    /// tiny.en while the chat model hears and it is on disk; otherwise the full model when it is
+    /// loaded or there is room for it, else tiny.en.
     pub fn transcribe_wav(&self, wav: &[u8]) -> Result<String> {
-        if self.model_hears() {
-            let whisper = match self.tiny_on_disk() {
-                Some(tiny) => self.hold(&self.full, tiny, "tiny", WhisperRsInput::new)?,
-                None => self.wake()?,
-            };
-            let out = whisper.transcribe_wav_bytes(wav);
-            // A model still held here would not be released.
-            drop(whisper);
+        let hears = self.model_hears();
+        let (path, which) = self.for_a_recording(hears, available_mb());
+        let whisper = self.hold(&self.full, path, which, WhisperRsInput::new)?;
+        let out = whisper.transcribe_wav_bytes(wav);
+        // A model still held here would not be released.
+        drop(whisper);
+        if hears {
             self.release_unheld("model_hears");
-            return out;
         }
-        self.full_if_it_fits()?.transcribe_wav_bytes(wav)
+        out
+    }
+
+    /// A chat model that hears needs the memory more, so tiny.en reads for it when it is on disk.
+    fn for_a_recording(&self, hears: bool, available_mb: Option<u64>) -> (PathBuf, &'static str) {
+        match self.tiny_on_disk() {
+            Some(tiny) if hears => (tiny, "tiny"),
+            _ => self.fits(available_mb),
+        }
     }
 
     /// The full model when it is loaded or there is room for it, else tiny.en. Blocking.
@@ -357,12 +363,19 @@ mod tests {
         );
         let short = Some(FULL_NEEDS_AVAILABLE_MB - 1);
         assert_eq!(speech.fits(short), (full.clone(), "full"), "no tiny.en yet");
+        assert_eq!(
+            speech.for_a_recording(true, None),
+            (full.clone(), "full"),
+            "a voice message can be longer than the wake-only copy hears"
+        );
         std::fs::write(&tiny, b"tiny").unwrap();
-        assert_eq!(speech.fits(short), (tiny, "tiny"));
+        assert_eq!(speech.fits(short), (tiny.clone(), "tiny"));
         assert_eq!(
             speech.fits(Some(FULL_NEEDS_AVAILABLE_MB)),
             (full.clone(), "full")
         );
-        assert_eq!(speech.fits(None), (full, "full"));
+        assert_eq!(speech.fits(None), (full.clone(), "full"));
+        assert_eq!(speech.for_a_recording(true, None), (tiny, "tiny"));
+        assert_eq!(speech.for_a_recording(false, None), (full, "full"));
     }
 }
