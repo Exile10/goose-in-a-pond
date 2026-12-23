@@ -51,7 +51,7 @@ fn engine(state: &AppState) -> Result<&Arc<dyn VoiceMatchEngine>, Refusal> {
     })
 }
 
-fn household_changed(state: &AppState) {
+pub(crate) fn household_changed(state: &AppState) {
     if let Some(room) = &state.room_voice {
         room.household_changed();
     }
@@ -257,6 +257,8 @@ pub(crate) async fn post_take(
             .update(&settings)
             .await
             .map_err(failed)?;
+        // Now, since the take itself may still fail.
+        household_changed(&state);
     }
 
     let heard = engine

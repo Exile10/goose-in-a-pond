@@ -1,6 +1,7 @@
 //! The ear's own thread: the only reader of its microphone claim and the only caller of the ear,
 //! so every rule about wakes, turns and interrupts is decided here, in sample order.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -137,6 +138,38 @@ pub(crate) enum Cmd {
     Shutdown,
 }
 
+/// When somebody was last heard speaking, for whoever would stop the ear: the loop learns of a wake
+/// only once the whole request behind it has been said.
+pub(crate) struct Engaged {
+    last: Mutex<Instant>,
+    /// Segments not yet matched against the wake phrase.
+    matching: AtomicUsize,
+}
+
+impl Engaged {
+    pub fn new() -> Engaged {
+        Engaged {
+            last: Mutex::new(Instant::now()),
+            matching: AtomicUsize::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    pub fn quiet_for(&self) -> Duration {
+        match self.matching.load(Ordering::SeqCst) {
+            0 => self
+                .last
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed(),
+            _ => Duration::ZERO,
+        }
+    }
+}
+
 pub(crate) struct Worker {
     pub hearing: Box<dyn Hearing>,
     pub mic: MicHandle,
@@ -147,6 +180,7 @@ pub(crate) struct Worker {
     pub cue: Option<Cue>,
     pub attending: Option<Attending>,
     pub audio_level: Option<Arc<ThrottledAudioLevelSink>>,
+    pub engaged: Arc<Engaged>,
     pub state: WorkerState,
 }
 
@@ -303,6 +337,17 @@ impl Worker {
         for event in std::mem::take(events) {
             self.event(event);
         }
+        if self.hearing.speaking()
+            || self.hearing.state() == State::Listen
+            || matches!(
+                self.state.host,
+                WorkflowState::Thinking | WorkflowState::Speak
+            )
+            || self.state.wake_turn.is_some()
+            || self.wake_kept()
+        {
+            self.engaged.touch();
+        }
     }
 
     fn paused(&self) -> bool {
@@ -364,13 +409,17 @@ impl Worker {
                 self.hearing.audio(start, end, &mut pcm);
                 if let Some(segments) = &self.segments {
                     // Full while one is still being transcribed: a backlog is not worth decoding.
-                    let _ = segments.try_send(Segment {
+                    self.engaged.matching.fetch_add(1, Ordering::SeqCst);
+                    let sent = segments.try_send(Segment {
                         start,
                         end,
                         pcm: pcm.clone(),
                         voiced,
                         cut,
                     });
+                    if sent.is_err() {
+                        self.engaged.matching.fetch_sub(1, Ordering::SeqCst);
+                    }
                 }
                 if self.state.host != WorkflowState::Speak {
                     let speaker = self.speaker_of(start, end);
@@ -786,13 +835,17 @@ impl Worker {
                 let waking =
                     self.state.wake_turn.is_some() && self.hearing.state() == State::Listen;
                 if !waking {
+                    self.state.wake_turn = None;
                     self.hearing.set_state(State::Wait);
                 }
             }
+            // A second wake's listen, still open here, ends with nothing heard: it is no wake.
             WorkflowState::Thinking if !self.state.interrupted => {
+                self.state.wake_turn = None;
                 self.hearing.set_state(State::Think);
             }
             WorkflowState::Speak if !self.state.interrupted => {
+                self.state.wake_turn = None;
                 self.hearing.set_state(State::Speak);
             }
             WorkflowState::Listen => {
@@ -831,6 +884,7 @@ impl Worker {
 pub(crate) async fn match_segments(
     mut segments: tokio::sync::mpsc::Receiver<Segment>,
     cmds: Sender<Cmd>,
+    engaged: Arc<Engaged>,
     transcriber: Arc<dyn crate::Transcriber>,
     triggers: Vec<String>,
 ) {
@@ -850,5 +904,8 @@ pub(crate) async fn match_segments(
             Ok(Err(e)) => tracing::debug!(error = %e, "ear: segment not transcribed"),
             Err(e) => tracing::warn!(error = %e, "ear: segment transcription panicked"),
         }
+        // The wake sent above counts as speech until the loop has it.
+        engaged.touch();
+        engaged.matching.fetch_sub(1, Ordering::SeqCst);
     }
 }

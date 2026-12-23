@@ -264,6 +264,11 @@ impl Ear {
         self.state
     }
 
+    /// Speech is going on, whatever the state.
+    pub fn speaking(&self) -> bool {
+        self.endpointer.speaking()
+    }
+
     /// Whether the ear reports segments for a host-side wake detector instead of running its CNN.
     pub fn segments(&self) -> bool {
         self.segmenter.is_some()

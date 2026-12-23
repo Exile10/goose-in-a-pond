@@ -72,6 +72,9 @@ struct Pond {
     prints: SqliteVoiceRecognition,
     settings: Arc<pond_infra::sqlite_settings::SqliteSettingsRepository>,
     room: Arc<pond_core::models::mocks::mock_room_voice::MockRoomVoice>,
+    /// The calling phone, and the store that says whose it is.
+    device_id: String,
+    attribution: pond_infra::sqlite_device_attribution::SqliteDeviceAttribution,
     _dir: tempfile::TempDir,
 }
 
@@ -104,7 +107,7 @@ async fn pond(ready: bool) -> Pond {
         .await
         .unwrap()
         .id;
-    state.handshake = Arc::new(DeviceHandshake(device_id));
+    state.handshake = Arc::new(DeviceHandshake(device_id.clone()));
     let engine = Arc::new(ScriptedEngine {
         ready: Mutex::new(ready),
         cnn: Mutex::new(VecDeque::new()),
@@ -118,6 +121,9 @@ async fn pond(ready: bool) -> Pond {
         Arc::new(move |_wav: Vec<u8>| Ok(heard.lock().unwrap().pop_front().unwrap_or_default()))
     });
     let prints = SqliteVoiceRecognition::new(state.db.system.clone());
+    let attribution = pond_infra::sqlite_device_attribution::SqliteDeviceAttribution::new(
+        state.db.system.clone(),
+    );
     let room = Arc::new(pond_core::models::mocks::mock_room_voice::MockRoomVoice::default());
     state.room_voice = Some(room.clone());
     Pond {
@@ -131,6 +137,8 @@ async fn pond(ready: bool) -> Pond {
         prints,
         settings,
         room,
+        device_id,
+        attribution,
         _dir: built.dir,
     }
 }
@@ -166,7 +174,23 @@ async fn retake(pond: &Pond, said: &str, profile: &str, replaces: &str) -> (Stat
     .await
 }
 
+/// The dashboard's calibration: a recording and nothing else.
+async fn calibrate(pond: &Pond, said: &str) -> (StatusCode, Value) {
+    post_audio(pond, "/api/v1/voice/calibrate", said, &[]).await
+}
+
 async fn post_take(pond: &Pond, said: &str, fields: &[(&str, &str)]) -> (StatusCode, Value) {
+    let mut all = vec![("prompt", "Hey goose, set a timer for ten minutes")];
+    all.extend_from_slice(fields);
+    post_audio(pond, "/api/v1/voice/takes", said, &all).await
+}
+
+async fn post_audio(
+    pond: &Pond,
+    uri: &str,
+    said: &str,
+    fields: &[(&str, &str)],
+) -> (StatusCode, Value) {
     // A take refused before transcription leaves nothing queued for the next.
     *pond.heard.lock().unwrap() = VecDeque::from([said.to_string()]);
     let boundary = "voice-take-boundary";
@@ -177,7 +201,6 @@ async fn post_take(pond: &Pond, said: &str, fields: &[(&str, &str)]) -> (StatusC
                 .as_bytes(),
         );
     };
-    text("prompt", "Hey goose, set a timer for ten minutes");
     for (name, value) in fields {
         text(name, value);
     }
@@ -191,7 +214,7 @@ async fn post_take(pond: &Pond, said: &str, fields: &[(&str, &str)]) -> (StatusC
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let request = Request::builder()
         .method(Method::POST)
-        .uri("/api/v1/voice/takes")
+        .uri(uri)
         .header("Authorization", "Bearer test-token")
         .header(
             "Content-Type",
@@ -565,4 +588,50 @@ async fn one_wake_variant_is_forgotten_without_the_others() {
         .unwrap()
         .voice_wake_word_transcriptions
         .is_empty());
+}
+
+/// The room chooses its wake detector and whose voice it knows by these, so each has to reach it.
+#[tokio::test]
+async fn the_room_is_told_of_every_change_it_listens_by() {
+    let pond = pond(true).await;
+    let mut told = 0;
+    let mut reached = |what: &str, wanted: bool| {
+        let now = pond.room.household_changes();
+        assert_eq!(now > told, wanted, "{what}");
+        told = now;
+    };
+
+    let (status, _) = take(&pond, SAID, Some(&pond.amina), true).await;
+    assert_eq!(status, StatusCode::OK);
+    reached("a take", true);
+
+    let detector = |name: &str| Some(json!({"voice_wake_detector": name}));
+    for (name, wanted) in [("whisper", true), ("whisper", false), ("auto", true)] {
+        let (status, body) = call(&pond, Method::PUT, "/api/v1/settings", detector(name)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        reached(name, wanted);
+    }
+
+    for (heard, wanted) in [("Hey juice.", true), ("Hey juice.", false)] {
+        let (status, body) = calibrate(&pond, heard).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        reached("a calibration", wanted);
+    }
+    let (status, body) = call(&pond, Method::DELETE, "/api/v1/voice/calibrate", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    reached("a calibration forgotten", true);
+
+    // Amina is the owner: only a phone of hers may delete a member, and never her.
+    use pond_core::user_data::ports::device_attribution::DeviceAttribution as _;
+    pond.attribution
+        .set_device_profile(&pond.device_id, Some(&pond.amina))
+        .await
+        .unwrap();
+    let zawadi = Some(json!({"display_name": "Zawadi", "avatar_emoji": "duck"}));
+    let (status, body) = call(&pond, Method::POST, "/api/v1/profiles", zawadi).await;
+    assert!(status.is_success(), "{body}");
+    let member = format!("/api/v1/profiles/{}", body["id"].as_str().unwrap());
+    let (status, body) = call(&pond, Method::DELETE, &member, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    reached("a member deleted", true);
 }

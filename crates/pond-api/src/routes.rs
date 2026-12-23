@@ -7797,6 +7797,12 @@ pub(crate) async fn update_settings(
         crate::voice_match::wake_phrase_changed(&state).await;
     }
 
+    if current.voice_wake_detector != merged.voice_wake_detector
+        || current.vad_backend != merged.vad_backend
+    {
+        crate::voice_match::household_changed(&state);
+    }
+
     // Privacy controls must apply now, not at the next restart.
     pond_core::models::domain::mic_gate::set_mic_enabled(merged.mic_enabled);
     pond_core::shared::domain::page_render::set_enabled(merged.browser_rendering_enabled);
@@ -10651,6 +10657,8 @@ async fn delete_profile(
             Json(json!({"error": e.to_string()})),
         )
     })?;
+    // Their voice prints and wake takes went with them.
+    crate::voice_match::household_changed(&state);
 
     Ok(Json(json!({
         "profile_id":   id,
@@ -11727,6 +11735,10 @@ async fn calibrate_wake_word(
         )
     })?;
 
+    if new_variant {
+        crate::voice_match::household_changed(&state);
+    }
+
     Ok(Json(json!({
         "transcript":   raw_transcript,
         "normalized":   normalized,
@@ -11779,6 +11791,7 @@ async fn reset_wake_word_calibration(
         )
     })?;
 
+    crate::voice_match::household_changed(&state);
     tracing::info!(
         kind = "wake_calibration_removed",
         one_variant = variant.is_some(),

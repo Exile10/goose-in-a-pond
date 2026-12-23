@@ -9452,6 +9452,7 @@ async fn run_calibrate(
     println!();
     println!("  The wake-word detector will now match any of these variants.");
     println!("  Run `pond-server chat --voice` to test it.");
+    println!("  A pond already running uses it once its room voice is switched off and on.");
     println!();
 
     mic_handle.shutdown();

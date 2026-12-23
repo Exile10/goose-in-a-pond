@@ -158,6 +158,7 @@ enum Primed {
 pub struct EarRig {
     cmds: Sender<Cmd>,
     refs: Sender<RefChunk>,
+    engaged: Arc<worker::Engaged>,
     triggers: Vec<String>,
     prompt: String,
     transcriber: Arc<dyn Transcriber>,
@@ -207,6 +208,13 @@ impl EarRig {
         Ok(rig)
     }
 
+    /// How long nobody has been speaking, nor a request been endpointed, matched or answered. A
+    /// request is under way from its first word, long before the loop hears of the wake that opened
+    /// it, and whoever was answered may well go on.
+    pub fn quiet_for(&self) -> std::time::Duration {
+        self.engaged.quiet_for()
+    }
+
     /// What each part of the ear holds, as it started.
     pub fn parts(&self) -> Vec<EarPart> {
         self.parts.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -220,6 +228,7 @@ impl EarRig {
     ) -> Result<Arc<EarRig>> {
         let (cmds, cmd_rx) = std::sync::mpsc::channel();
         let (refs, ref_rx) = std::sync::mpsc::channel();
+        let engaged = Arc::new(worker::Engaged::new());
         let segments = match cfg.wake {
             WakeMode::Segments => {
                 let runtime = tokio::runtime::Handle::try_current()
@@ -228,6 +237,7 @@ impl EarRig {
                 runtime.spawn(worker::match_segments(
                     rx,
                     cmds.clone(),
+                    engaged.clone(),
                     transcriber.clone(),
                     cfg.triggers.clone(),
                 ));
@@ -246,6 +256,7 @@ impl EarRig {
             cue: cfg.cue,
             attending: cfg.attending,
             audio_level: cfg.audio_level,
+            engaged: engaged.clone(),
             state: WorkerState::new(spoken.clone()),
         };
         std::thread::Builder::new()
@@ -255,6 +266,7 @@ impl EarRig {
         Ok(Arc::new(EarRig {
             cmds,
             refs,
+            engaged,
             triggers: cfg.triggers,
             prompt: cfg.prompt,
             transcriber,

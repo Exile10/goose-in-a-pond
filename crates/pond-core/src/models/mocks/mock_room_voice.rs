@@ -17,6 +17,7 @@ pub struct MockRoomVoice {
     status: Mutex<RoomStatus>,
     events: broadcast::Sender<RoomEvent>,
     interrupts: AtomicUsize,
+    household_changes: AtomicUsize,
 }
 
 impl Default for MockRoomVoice {
@@ -39,6 +40,7 @@ impl Default for MockRoomVoice {
             }),
             events: broadcast::channel(64).0,
             interrupts: AtomicUsize::new(0),
+            household_changes: AtomicUsize::new(0),
         }
     }
 }
@@ -68,6 +70,11 @@ impl MockRoomVoice {
     pub fn interrupts(&self) -> usize {
         self.interrupts.load(Ordering::SeqCst)
     }
+
+    /// How often it was told that the household changed.
+    pub fn household_changes(&self) -> usize {
+        self.household_changes.load(Ordering::SeqCst)
+    }
 }
 
 #[async_trait]
@@ -92,6 +99,10 @@ impl RoomVoiceControl for MockRoomVoice {
 
     fn interrupt(&self) {
         self.interrupts.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn household_changed(&self) {
+        self.household_changes.fetch_add(1, Ordering::SeqCst);
     }
 
     fn subscribe(&self) -> broadcast::Receiver<RoomEvent> {

@@ -16,7 +16,8 @@ pub trait RoomVoiceControl: Send + Sync {
     /// Every event the room emits from now on: the loop's, `audio_level` included, and its pauses.
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<RoomEvent>;
 
-    /// Voice prints or wake calibration changed: the ear learns the household again.
+    /// Voice prints, wake calibration or the wake settings changed: the ear learns the household
+    /// again, and once it is quiet the room listens with the detector they now ask for.
     fn household_changed(&self) {}
 
     /// Hear no wake word and start no turn for `span`, resuming on its own; never persisted. A

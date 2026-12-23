@@ -22,6 +22,7 @@ struct FakeEar {
     log: Arc<Mutex<Log>>,
     inbox: Arc<Mutex<VecDeque<Event>>>,
     pushed: Arc<AtomicUsize>,
+    speaking: Arc<AtomicBool>,
     audio: Vec<f32>,
     state: State,
     household: Household,
@@ -81,6 +82,10 @@ impl Hearing for FakeEar {
         self.state
     }
 
+    fn speaking(&self) -> bool {
+        self.speaking.load(Ordering::SeqCst)
+    }
+
     fn mic_samples(&self) -> usize {
         self.audio.len()
     }
@@ -102,6 +107,7 @@ struct Ctl {
     log: Arc<Mutex<Log>>,
     inbox: Arc<Mutex<VecDeque<Event>>>,
     pushed: Arc<AtomicUsize>,
+    speaking: Arc<AtomicBool>,
     mic: MicHandle,
     voice: Arc<Mutex<Option<String>>>,
     /// How often the ear said somebody is being listened to.
@@ -149,6 +155,8 @@ struct Says {
     /// Reads everything even so.
     reads_all: bool,
     takes: Duration,
+    /// The scan takes that long too.
+    scans_slowly: bool,
     heard: Mutex<Vec<usize>>,
 }
 
@@ -187,6 +195,9 @@ impl Transcriber for Says {
     }
 
     fn scan(&self, pcm: &[f32]) -> Result<Transcript> {
+        if self.scans_slowly {
+            std::thread::sleep(self.takes);
+        }
         self.heard.lock().unwrap().push(pcm.len());
         Ok(self.next())
     }
@@ -208,11 +219,13 @@ async fn rig_for(wake: WakeMode, says: Arc<Says>, phrase: &str) -> (Arc<EarRig>,
     let log = Arc::new(Mutex::new(Log::default()));
     let inbox = Arc::new(Mutex::new(VecDeque::new()));
     let pushed = Arc::new(AtomicUsize::new(0));
+    let speaking = Arc::new(AtomicBool::new(false));
     let voice = Arc::new(Mutex::new(None));
     let fake = FakeEar {
         log: log.clone(),
         inbox: inbox.clone(),
         pushed: pushed.clone(),
+        speaking: speaking.clone(),
         audio: Vec::new(),
         state: State::Wait,
         household: Household::default(),
@@ -239,6 +252,7 @@ async fn rig_for(wake: WakeMode, says: Arc<Says>, phrase: &str) -> (Arc<EarRig>,
         log,
         inbox,
         pushed,
+        speaking,
         mic,
         voice,
         attended,
@@ -1527,4 +1541,72 @@ async fn a_listen_asked_for_while_paused_ends_at_once() {
     let heard = bounded("the paused listen", listen).await.unwrap().unwrap();
     assert_eq!(heard.as_deref(), Some(""));
     assert!(ctl.listens().is_empty(), "the ear never began to listen");
+}
+
+const QUIET: Duration = Duration::from_millis(150);
+
+/// Waits for the ear to be quiet, or not. A stalled thread only delays it: without a touch
+/// `quiet_for` never comes down again.
+async fn until_quiet(rig: &EarRig, quiet: bool, why: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (rig.quiet_for() >= QUIET) != quiet {
+        assert!(Instant::now() < deadline, "quiet should be {quiet}: {why}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_ear_is_not_quiet_from_a_requests_first_word_until_it_is_answered() {
+    let (rig, ctl) = rig(WakeMode::HeyGoose, Says::new(&["Hey goose, add milk"])).await;
+    let rest = QUIET * 2;
+    until_quiet(&rig, true, "nobody has spoken").await;
+    ctl.speaking.store(true, Ordering::SeqCst);
+    tokio::time::sleep(rest).await;
+    until_quiet(&rig, false, "somebody is speaking").await;
+    let mut waiting = tokio::spawn({
+        let rig = rig.clone();
+        async move { rig.wait_for_activation_with_audio().await }
+    });
+    // A pause inside the request: no speech, and the loop still waits for the wake.
+    ctl.emit(wake(ctl.at() - S, ctl.at()));
+    ctl.speaking.store(false, Ordering::SeqCst);
+    assert!(tokio::time::timeout(rest, &mut waiting).await.is_err());
+    until_quiet(&rig, false, "its request is being endpointed").await;
+    ctl.emit(utterance(ctl.at() - S, ctl.at()));
+    bounded("the wake", waiting).await.unwrap().unwrap();
+    until_quiet(&rig, true, "the loop has the request").await;
+    let hook = rig.state_hook();
+    hook(WorkflowState::Speak);
+    tokio::time::sleep(rest).await;
+    until_quiet(&rig, false, "it is being answered").await;
+    hook(WorkflowState::Wait);
+    until_quiet(&rig, true, "the answer is over").await;
+}
+
+/// "Hey goose" said again while the first request is still being read ends with that turn.
+#[tokio::test]
+async fn a_wake_the_turn_overtook_does_not_keep_the_ear_from_being_quiet() {
+    let (rig, ctl) = rig(WakeMode::HeyGoose, Says::new(&[])).await;
+    until_quiet(&rig, true, "nobody has spoken").await;
+    let hook = rig.state_hook();
+    hook(WorkflowState::Listen);
+    ctl.emit(wake(ctl.at() - S, ctl.at()));
+    until_quiet(&rig, false, "it is being endpointed").await;
+    hook(WorkflowState::Thinking);
+    hook(WorkflowState::Wait);
+    until_quiet(&rig, true, "the turn it was said over has ended").await;
+}
+
+#[tokio::test]
+async fn the_ear_is_not_quiet_while_a_segment_is_matched() {
+    let says = Arc::new(Says {
+        takes: Duration::from_secs(2),
+        scans_slowly: true,
+        ..Says::default()
+    });
+    let (rig, ctl) = rig(WakeMode::Segments, says).await;
+    ctl.emit(segment(ctl.at() - S, ctl.at()));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(rig.quiet_for() < QUIET, "Whisper is still reading it");
+    until_quiet(&rig, true, "it held no wake phrase").await;
 }

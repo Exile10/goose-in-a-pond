@@ -15,6 +15,8 @@ pub trait Hearing: Send {
     /// Echo-cancelled audio between absolute samples.
     fn audio(&self, start: usize, end: usize, out: &mut Vec<f32>);
     fn state(&self) -> State;
+    /// Speech is going on, whatever the state.
+    fn speaking(&self) -> bool;
     /// Microphone samples pushed so far: the clock `play` stamps against.
     fn mic_samples(&self) -> usize;
     /// Samples the parts have seen; event indices are on this clock.
@@ -54,6 +56,10 @@ impl Hearing for Ear {
 
     fn state(&self) -> State {
         Ear::state(self)
+    }
+
+    fn speaking(&self) -> bool {
+        Ear::speaking(self)
     }
 
     fn mic_samples(&self) -> usize {

@@ -96,6 +96,9 @@ fn build_settings(store: &HashMap<String, String>) -> Settings {
     //         s.speculative_decoding_enabled = b;
     //     }
     // }
+    if let Some(v) = store.get("voice_wake_detector") {
+        s.voice_wake_detector = v.clone();
+    }
     if let Some(v) = store.get("voice_wake_word") {
         s.voice_wake_word = v.clone();
     }
@@ -280,6 +283,10 @@ impl SettingsRepository for MockSettingsRepository {
         //     settings.speculative_decoding_enabled.to_string(),
         // );
         store.insert("voice_wake_word".into(), settings.voice_wake_word.clone());
+        store.insert(
+            "voice_wake_detector".into(),
+            settings.voice_wake_detector.clone(),
+        );
         store.insert("voice_tts_voice".into(), settings.voice_tts_voice.clone());
         store.insert(
             "voice_recording_duration_secs".into(),
