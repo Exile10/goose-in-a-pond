@@ -1158,7 +1158,12 @@ async fn an_anchor_that_is_over_keeps_its_deliverables_and_loses_its_tasks() {
 #[tokio::test]
 async fn a_job_whose_task_was_stopped_is_closed_and_its_deliverable_released() {
     let pond = pond().await;
-    let now = Utc::now();
+    // Noon, or seven hours on passes 06:00 on some runs and the morning's set of ideas is queued too.
+    let now = Utc::now()
+        .date_naive()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_utc();
     let summit = pond.summit(now).await;
     tick(&pond.deps, now).await;
     let job = pond.dossier_job(&summit).await;
