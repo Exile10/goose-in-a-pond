@@ -11899,6 +11899,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "zune-core",
  "zune-jpeg",
 ]

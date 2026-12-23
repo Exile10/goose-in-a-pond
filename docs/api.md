@@ -1478,6 +1478,13 @@ Its metadata carries `source: "doorstep_audio"`, `phrase`, `transcript`, `confir
 `vision_audio_url_set`, never the audio address. Whisper's English model does not write Swahili
 down, so Swahili words are matched only as far as the transcript carries them.
 
+**A camera that is switched off** is tried again for as long as it is in the settings: its picture
+after 2 s, then twice as long each time up to 30 s, and its sound after 10 s, up to 60 s. The log
+warns when it is lost (`camera lost`, `the doorstep audio is lost`) and again only for a reason it
+has not given yet, up to five, and says once that it is back, with how long it was gone; the other
+tries are at debug. For the main camera `state` stays
+`reconnecting` and `last_error` holds the latest reason.
+
 With `cameras_enabled` off, the snapshot, stream, event-snapshot and SSE routes and
 `POST /faces/register-from-camera` answer `403 {"error", "reason": "cameras_disabled"}`, read from
 the stored setting on every request. The `?token=` form of the session token works on the three

@@ -4,11 +4,11 @@
 //! each of `vision_extra_cameras` runs beside it and stops when it leaves the list.
 
 use std::collections::HashMap;
-
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use pond_core::shared::ports::event_bus::EventBus;
 use pond_core::user_data::domain::settings::Settings;
 use pond_core::user_data::domain::vision as policy;
@@ -21,8 +21,9 @@ use pond_core::user_data::services::face_recognition_slot::FaceRecognitionSlot;
 use crate::annotate::KnownPerson;
 use crate::capture::{OpenFuture, OpenedSource};
 use crate::ffmpeg_source::CaptureConfig;
-use crate::live_feed::{LiveCameraRegistry, SourceKind, VisionState};
+use crate::live_feed::{CapturePath, LiveCameraRegistry, SourceKind, VisionState};
 use crate::motion::MotionConfig;
+use crate::outage::Outage;
 use crate::pipeline::{run_vision_pipeline, VisionPipelineConfig};
 use crate::snapshot::SnapshotConfig;
 
@@ -392,7 +393,8 @@ impl VisionSupervisor {
     /// wanted.
     async fn run_slot(&self, slot: CameraSlot) {
         let main = slot == CameraSlot::Main;
-        let mut backoff = self.timing.backoff_min;
+        let mut outage = Outage::default();
+        let mut last: Option<CaptureSpec> = None;
 
         loop {
             let Some(settings) = self.read_settings().await else {
@@ -409,21 +411,24 @@ impl VisionSupervisor {
                         return;
                     }
                     self.mark_idle(&idle, &settings);
-                    backoff = self.timing.backoff_min;
+                    outage = Outage::default();
                     self.wait_for_settings().await;
                     continue;
                 }
             };
 
+            // What was lost is no longer what is asked for, so a new wrong address is said too.
+            if last.as_ref() != Some(&spec) {
+                outage = Outage::default();
+                last = Some(spec.clone());
+            }
             if main {
                 self.mark_starting(&spec);
             }
-            let shown = redact_source(&spec.source);
             let opened = tokio::select! {
                 opened = (self.open_source)(spec.capture_config()) => opened,
                 change = self.watch_for_change(&spec, &slot) => {
                     self.log_change(&spec, change);
-                    backoff = self.timing.backoff_min;
                     continue;
                 }
             };
@@ -434,14 +439,11 @@ impl VisionSupervisor {
                 Ok(opened) => opened,
                 Err(e) => {
                     let error = format!("{e:#}");
-                    tracing::warn!(camera = %spec.camera_id, source = %shown, %error, retry_in = ?backoff, "camera unavailable; retrying");
+                    self.log_failure(&spec, &error, &mut outage);
                     if main {
                         self.mark_reconnecting(error);
                     }
-                    match self.wait_out(backoff, &spec, &slot).await {
-                        Some(change) => self.log_change(&spec, change),
-                        None => backoff = (backoff * 2).min(self.timing.backoff_max),
-                    }
+                    self.wait_out(&spec, &slot, &outage).await;
                     continue;
                 }
             };
@@ -449,7 +451,9 @@ impl VisionSupervisor {
             if main {
                 self.registry.update_status(|s| s.capture = Some(capture));
             }
-            tracing::info!(camera = %spec.camera_id, source = %shown, fps = spec.fps, capture = capture.as_str(), "vision supervisor started the camera pipeline");
+            if !outage.is_on() {
+                tracing::info!(camera = %spec.camera_id, source = %redact_source(&spec.source), fps = spec.fps, capture = capture.as_str(), "vision supervisor started the camera pipeline");
+            }
             let started = Utc::now();
             let outcome = tokio::select! {
                 ended = run_vision_pipeline(
@@ -462,6 +466,7 @@ impl VisionSupervisor {
                     spec.pipeline_config(self.snapshots.clone(), self.parcel_judge.clone()),
                 ) => RunOutcome::Ended(ended),
                 change = self.watch_for_change(&spec, &slot) => RunOutcome::Changed(change),
+                never = self.watch_for_return(&spec, started, capture, &mut outage) => match never {},
             };
             // The next open of the same camera would find it still held.
             source.close().await;
@@ -475,30 +480,21 @@ impl VisionSupervisor {
                     if main && change.restarts() {
                         self.registry.update_status(|s| s.restarts += 1);
                     }
-                    backoff = self.timing.backoff_min;
                 }
                 RunOutcome::Ended(ended) => {
-                    let produced = self
-                        .registry
-                        .last_frame_at(&spec.camera_id)
-                        .is_some_and(|at| at >= started);
-                    if produced {
-                        backoff = self.timing.backoff_min;
+                    if self.delivered_since(&spec, started) {
+                        log_return(&spec, capture, &mut outage);
                     }
                     let error = match ended {
                         Ok(()) => "camera stream ended".to_string(),
                         Err(e) => format!("{e:#}"),
                     };
-                    tracing::warn!(camera = %spec.camera_id, source = %shown, %error, retry_in = ?backoff, "camera stream stopped; vision supervisor will reconnect");
+                    self.log_failure(&spec, &error, &mut outage);
                     if main {
                         self.mark_reconnecting(error);
                         self.registry.update_status(|s| s.restarts += 1);
                     }
-                    match self.wait_out(backoff, &spec, &slot).await {
-                        Some(change) => self.log_change(&spec, change),
-                        None if !produced => backoff = (backoff * 2).min(self.timing.backoff_max),
-                        None => {}
-                    }
+                    self.wait_out(&spec, &slot, &outage).await;
                 }
             }
         }
@@ -564,16 +560,50 @@ impl VisionSupervisor {
         }
     }
 
-    /// Sleeps `backoff`, cut short by a settings change that affects `spec`.
-    async fn wait_out(
+    /// Whether a picture from `spec`'s camera has arrived since `started`.
+    fn delivered_since(&self, spec: &CaptureSpec, started: DateTime<Utc>) -> bool {
+        self.registry
+            .last_frame_at(&spec.camera_id)
+            .is_some_and(|at| at >= started)
+    }
+
+    /// Ends `outage` once the pipeline begun at `started` has a picture; runs beside it.
+    async fn watch_for_return(
         &self,
-        backoff: Duration,
         spec: &CaptureSpec,
-        slot: &CameraSlot,
-    ) -> Option<CaptureChange> {
+        started: DateTime<Utc>,
+        capture: CapturePath,
+        outage: &mut Outage,
+    ) -> Infallible {
+        while !self.delivered_since(spec, started) {
+            tokio::time::sleep(self.timing.poll).await;
+        }
+        log_return(spec, capture, outage);
+        std::future::pending().await
+    }
+
+    /// Counts a failed try and warns when its reason is new to the outage; a try that fails as
+    /// the last one did is no news.
+    fn log_failure(&self, spec: &CaptureSpec, error: &str, outage: &mut Outage) {
+        let new = outage.failed(error);
+        let source = redact_source(&spec.source);
+        let retry_in = self.retry_in(outage);
+        if new {
+            tracing::warn!(camera = %spec.camera_id, %source, %error, "camera lost; trying again until it is back");
+        } else {
+            tracing::debug!(camera = %spec.camera_id, %source, %error, ?retry_in, "camera still lost");
+        }
+    }
+
+    fn retry_in(&self, outage: &Outage) -> Duration {
+        outage.wait(self.timing.backoff_min, self.timing.backoff_max)
+    }
+
+    /// Waits before the next try, cut short by a settings change that affects `spec`.
+    async fn wait_out(&self, spec: &CaptureSpec, slot: &CameraSlot, outage: &Outage) {
         tokio::select! {
-            _ = tokio::time::sleep(backoff) => None,
-            change = self.watch_for_change(spec, slot) => Some(change),
+            _ = tokio::time::sleep(self.retry_in(outage)) => {}
+            change = self.watch_for_change(spec, slot) => self.log_change(spec, change),
         }
     }
 
@@ -627,10 +657,16 @@ impl VisionSupervisor {
     }
 }
 
+/// Ends `outage`, with one line when there was one.
+fn log_return(spec: &CaptureSpec, capture: CapturePath, outage: &mut Outage) {
+    if let Some(back) = outage.over() {
+        tracing::info!(camera = %spec.camera_id, capture = capture.as_str(), gone_secs = back.gone_secs, failed_tries = back.failures, "camera is back");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::live_feed::CapturePath;
     use async_trait::async_trait;
     use pond_core::shared::services::in_process_event_bus::InProcessEventBus;
     use pond_core::user_data::domain::vision::{CapturedFrame, Frame};

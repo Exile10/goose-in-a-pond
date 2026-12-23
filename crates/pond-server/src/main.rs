@@ -4554,13 +4554,8 @@ async fn run_server(
         if let Some(whisper) = serve_whisper.clone() {
             let silero = model_download::silero_model_path(&data_dir);
             let detector: pond_adapters_vision::DetectorFactory = Arc::new(move || {
-                match pond_adapters_silero::SileroDetector::new(&silero) {
-                    Ok(d) => Some(Box::new(d) as Box<dyn pond_voice::dsp::SpeechDetector + Send>),
-                    Err(e) => {
-                        tracing::warn!(error = %format!("{e:#}"), "the doorstep ear has no speech detector");
-                        None
-                    }
-                }
+                let detector = pond_adapters_silero::SileroDetector::new(&silero)?;
+                Ok(Box::new(detector) as Box<dyn pond_voice::dsp::SpeechDetector + Send>)
             });
             let ear = pond_adapters_vision::DoorstepEar::new(
                 settings_repo.clone(),

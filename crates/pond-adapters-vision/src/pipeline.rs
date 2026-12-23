@@ -619,11 +619,8 @@ pub async fn run_vision_pipeline(
     let mut people = PeopleWatch::default();
     let mut scene = SceneWatch::new(&cfg.camera_id);
     let mut announced: Vec<Announced> = Vec::new();
-    tracing::info!(
-        camera = %cfg.camera_id,
-        follows_people = locator.is_some(),
-        "vision pipeline started"
-    );
+    // A camera that is switched off is opened again and again, so only a picture is worth a line.
+    let mut started = false;
     // Recognition may still be downloading; said once when matching stops and once when it starts.
     let mut face_waiting_logged = false;
 
@@ -632,10 +629,18 @@ pub async fn run_vision_pipeline(
             Ok(Some(f)) => f,
             Ok(None) => break Ok(()),
             Err(e) => {
-                tracing::warn!(camera = %cfg.camera_id, error = %e, "frame read failed; stopping");
+                tracing::debug!(camera = %cfg.camera_id, error = %e, "frame read failed; stopping");
                 break Err(e);
             }
         };
+        if !started {
+            started = true;
+            tracing::info!(
+                camera = %cfg.camera_id,
+                follows_people = locator.is_some(),
+                "vision pipeline started"
+            );
+        }
         let captured_at = captured.captured_at();
 
         // One JPEG per frame, shared by the live feed, snapshots and face recognition.
@@ -997,7 +1002,9 @@ pub async fn run_vision_pipeline(
             last_event = Some(Instant::now());
         }
     };
-    tracing::info!(camera = %cfg.camera_id, "vision pipeline stopped");
+    if started {
+        tracing::info!(camera = %cfg.camera_id, "vision pipeline stopped");
+    }
     ended
 }
 

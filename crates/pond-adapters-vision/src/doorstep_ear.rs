@@ -32,15 +32,18 @@ use tokio::sync::mpsc;
 
 use crate::ffmpeg_source::resolve_ffmpeg_bin;
 use crate::live_feed::LiveCameraRegistry;
+use crate::outage::Outage;
 use crate::process::CaptureProcess;
 
 /// How often the settings are read for a change of switch or address.
 const SETTINGS_POLL: Duration = Duration::from_secs(5);
-/// The wait before reopening an audio stream that ended or failed.
-const RECONNECT_AFTER: Duration = Duration::from_secs(10);
+/// The wait before reopening an audio stream that ended or failed; it doubles while the stream
+/// stays gone.
+const RECONNECT_MIN: Duration = Duration::from_secs(10);
+const RECONNECT_MAX: Duration = Duration::from_secs(60);
 
-/// Makes a fresh speech detector for each stream; `None` when none can be loaded.
-pub type DetectorFactory = Arc<dyn Fn() -> Option<Box<dyn SpeechDetector + Send>> + Send + Sync>;
+/// Makes a speech detector for an ear, or says why none can be loaded.
+pub type DetectorFactory = Arc<dyn Fn() -> Result<Box<dyn SpeechDetector + Send>> + Send + Sync>;
 
 /// One ear to run: the camera it listens for and where its audio comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,12 +308,14 @@ pub async fn hear(
 /// Reads 16 kHz s16le samples from `audio` until it ends, cutting spoken segments while
 /// `last_person` is recent and handing them to `segments`. A segment that arrives while the
 /// last one is still being written down is dropped, so a slow model never stalls the stream.
-pub async fn listen(
+/// The first samples end `outage`.
+async fn listen(
     camera_id: &str,
     mut audio: impl AsyncRead + Unpin,
-    mut detector: Box<dyn SpeechDetector + Send>,
+    detector: &mut (dyn SpeechDetector + Send),
     last_person: impl Fn() -> Option<Instant>,
     segments: &mpsc::Sender<Vec<f32>>,
+    outage: &mut Outage,
 ) -> Result<()> {
     let mut segmenter = SpeechSegmenter::new();
     let mut bytes = vec![0u8; CHUNK * 2];
@@ -322,6 +327,9 @@ pub async fn listen(
                 std::io::ErrorKind::UnexpectedEof => Ok(()),
                 _ => Err(e.into()),
             };
+        }
+        if let Some(back) = outage.over() {
+            tracing::info!(camera = %camera_id, gone_secs = back.gone_secs, failed_tries = back.failures, "the doorstep audio is back");
         }
         for (sample, pair) in chunk.iter_mut().zip(bytes.chunks_exact(2)) {
             *sample = f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0;
@@ -425,7 +433,8 @@ impl DoorstepEar {
     }
 }
 
-/// Opens the audio stream, listens until it ends, and reopens it after [`RECONNECT_AFTER`].
+/// Opens the audio stream, listens until it ends, and reopens it, for as long as the ear runs.
+/// A stream that is gone is warned about once for each reason, and its return is logged once.
 async fn stream_forever(
     source: String,
     camera_id: String,
@@ -443,41 +452,52 @@ async fn stream_forever(
             }
         })
     };
-    loop {
-        let Some(vad) = detector() else {
-            tracing::warn!(camera = %camera_id, "no speech detector could be loaded; the doorstep ear waits");
-            tokio::time::sleep(RECONNECT_AFTER).await;
-            continue;
+    let mut unloaded = Outage::default();
+    let mut vad = loop {
+        let error = match detector() {
+            Ok(vad) => break vad,
+            Err(e) => format!("{e:#}"),
         };
-        match open_audio(&source) {
+        if unloaded.failed(&error) {
+            tracing::warn!(camera = %camera_id, %error, "no speech detector could be loaded; the doorstep ear waits for one");
+        }
+        tokio::time::sleep(unloaded.wait(RECONNECT_MIN, RECONNECT_MAX)).await;
+    };
+    if let Some(loaded) = unloaded.over() {
+        tracing::info!(camera = %camera_id, waited_secs = loaded.gone_secs, "the doorstep ear has its speech detector");
+    }
+    let mut outage = Outage::default();
+    loop {
+        vad.reset();
+        let reason = match open_audio(&source) {
             Ok(mut process) => {
                 let outcome = listen(
                     &camera_id,
                     &mut process.stdout,
-                    vad,
+                    vad.as_mut(),
                     || registry.person_seen_at(&camera_id),
                     &segments,
+                    &mut outage,
                 )
                 .await;
                 let reason = process.exit_reason().await;
                 process.close().await;
                 match outcome {
-                    Ok(()) => {
-                        tracing::warn!(camera = %camera_id, reason = %reason, "the doorstep audio ended; reopening it")
-                    }
-                    Err(e) => {
-                        tracing::warn!(camera = %camera_id, error = %e, reason = %reason, "the doorstep audio failed; reopening it")
-                    }
+                    Ok(()) => reason,
+                    Err(e) => format!("{e:#} ({reason})"),
                 }
             }
-            Err(e) => {
-                tracing::warn!(camera = %camera_id, error = %format!("{e:#}"), "the doorstep audio could not be opened")
-            }
-        }
+            Err(e) => format!("{e:#}"),
+        };
         if worker.is_finished() {
             return;
         }
-        tokio::time::sleep(RECONNECT_AFTER).await;
+        if outage.failed(&reason) {
+            tracing::warn!(camera = %camera_id, %reason, "the doorstep audio is lost; trying again until it is back");
+        } else {
+            tracing::debug!(camera = %camera_id, %reason, "the doorstep audio is still lost");
+        }
+        tokio::time::sleep(outage.wait(RECONNECT_MIN, RECONNECT_MAX)).await;
     }
 }
 
@@ -749,9 +769,19 @@ mod tests {
     #[tokio::test]
     async fn speech_is_cut_into_a_segment_only_while_someone_was_seen() {
         let (tx, mut rx) = mpsc::channel(4);
-        listen("door-test", &s16le(2)[..], Box::new(Loud), || None, &tx)
-            .await
-            .unwrap();
+        let mut outage = Outage::default();
+        outage.failed("off");
+        listen(
+            "door-test",
+            &s16le(2)[..],
+            &mut Loud,
+            || None,
+            &tx,
+            &mut outage,
+        )
+        .await
+        .unwrap();
+        assert!(!outage.is_on(), "sound arrived, so the ear is back");
         assert!(
             rx.try_recv().is_err(),
             "speech with nobody at the door was cut"
@@ -761,9 +791,10 @@ mod tests {
         listen(
             "door-test",
             &s16le(2)[..],
-            Box::new(Loud),
+            &mut Loud,
             || Some(seen),
             &tx,
+            &mut outage,
         )
         .await
         .unwrap();
