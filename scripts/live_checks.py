@@ -92,9 +92,13 @@ def api_port():
     return _PORT
 
 
-def call(method, path, body=None, token=None, headers=None):
-    url = "http://127.0.0.1:%s%s" % (api_port(), path)
+def call(method, path, body=None, token=None, headers=None, lan=None):
+    """`lan` is what `lan_listener` found, to call as a phone elsewhere in the house does."""
+    url = (lan["url"] if lan else "http://127.0.0.1:%s" % api_port()) + path
     cmd = ["curl", "-s", "-o", "/dev/stdout", "-w", "\n%{http_code}", "-X", method, url]
+    if lan:
+        # The certificate is the pond's own, so its key is checked against the pin instead.
+        cmd += ["-k", "--pinnedpubkey", lan["pin"]]
     if token:
         cmd += ["-H", "Authorization: Bearer " + token]
     for name, value in (headers or {}).items():
@@ -542,6 +546,181 @@ def section_whose_conversation(liz, liz_token):
         expect("whoever may read %s deletes it" % sid, code, 204, body)
     code, body = call("DELETE", "/api/v1/profiles/" + guest, token=OWNER_TOKEN)
     check("the guest is removed again", code in (200, 204), "HTTP %s: %s" % (code, body))
+
+
+# A 403 that names the owner as the one who can allow it.
+ASK = "403 naming the owner"
+
+
+def lan_listener(token):
+    """Where this pond's phones reach it: its address on the network and the key they pin. A call
+    from 127.0.0.1 with a device linked to nobody is the pond's own screen, which has the owner's
+    say; only a call from another address is a phone's. None when this machine has no network."""
+    code, info = call("GET", "/api/v1/system/info", token=token)
+    if not expect("the pond says where its phones reach it", code, 200, info,
+                  ("on this network", lambda b: bool(b.get("lan_address")))):
+        return None
+    return {
+        "url": "https://%s:%s" % (info["lan_address"], info["https_port"]),
+        "pin": info["tls_spki_sha256"].replace("sha256/", "sha256//", 1),
+    }
+
+
+def wrong_answer(code, body, want):
+    """What is wrong with an answer, or None. The status is judged before the body."""
+    if code != (403 if want is ASK else want):
+        return "HTTP %s (wanted %s): %s" % (code, want, body)
+    if want is ASK and not (isinstance(body, dict) and body.get("who_can_grant") == "owner"):
+        return "HTTP 403 that does not say who can allow it: %s" % (body,)
+    return None
+
+
+def section_what_each_phone_may_do(liz_token):
+    """What the owner's phone, a member's, a guest's and one linked to nobody are each answered.
+    An allowed caller asks for something that does not exist or sends a body the route rejects, so
+    its answer proves the role check let it past and nothing changes. Who may read a conversation is
+    section_whose_conversation's, and the pairing lock and My Pond have scripts of their own."""
+    print("\n=== what each kind of phone may do ===")
+    if not liz_token or not OWNER_TOKEN:
+        return
+    lan = lan_listener(OWNER_TOKEN)
+    guest = lan and new_profile("Ada")
+    guest_token = guest and member_token(guest, "live-roles-guest")
+    nobodys_token = guest_token and member_token(None, "live-roles-nobodys")
+    if not nobodys_token:
+        return
+    con = db()
+    con.execute("UPDATE profiles SET role = 'guest' WHERE id = ?", (guest,))
+    con.commit()
+    con.close()
+    phones = {
+        "owner's": OWNER_TOKEN,
+        "member's": liz_token,
+        "guest's": guest_token,
+        "nobody's": nobodys_token,
+    }
+
+    def ask(who, method, path, body=None):
+        return call(method, "/api/v1" + path, body, token=phones[who], lan=lan)
+
+    for who in phones:
+        code, body = ask(who, "GET", "/devices/self")
+        role = None if who == "nobody's" else who[:-2]
+        expect("%s phone reads its role" % who, code, 200, body,
+               ("as %s" % role, lambda b: "role" in b and b["role"] == role))
+
+    yearly = {"name": "live test: roles", "prompt": "Hi", "cron": "0 0 3 1 1 *", "timezone": "UTC"}
+    rule = {
+        "name": "live test: roles",
+        "source": {"kind": "sensor", "device_id": "live-none", "signal": "motion"},
+        "actions": [{"type": "notify", "title": "Motion", "body": "Nobody is there"}],
+    }
+    lamp = {"id": "live-roles-lamp", "name": "live roles lamp", "device_type": "light",
+            "capabilities": ["power"]}
+    made = {}
+    for name, who, path, body in (
+        ("schedule", "owner's", "/schedules", yearly),
+        ("rule", "owner's", "/rules", rule),
+        ("memory", "member's", "/memories",
+         {"content": "The bins go out on Friday", "shared": True}),
+        ("lamp", "owner's", "/devices", lamp),
+    ):
+        code, answer = ask(who, "POST", path, body)
+        if expect("%s phone makes a %s to ask about" % (who, name), code, 201, answer):
+            made[name] = answer["id"]
+
+    none = "live-none"
+    schedule, its_rule = "/schedules/%s" % made.get("schedule"), "/rules/%s" % made.get("rule")
+    # Asked from the right-hand column to the left, so the owner is last and may delete what the
+    # others were refused. None is not asked: that caller is allowed, and the work would start.
+    table = (
+        # method, path, body, and the answer for: owner, member, guest, nobody
+        ("GET", "/logs", None, 200, ASK, ASK, ASK),
+        ("PUT", "/developer/debug", {"enabled": False}, 409, ASK, ASK, ASK),
+        ("PUT", "/settings", {"chat_model": 5}, 422, ASK, ASK, ASK),
+        ("POST", "/models/none/none/activate", {"role": "chat"}, 400, ASK, ASK, ASK),
+        ("DELETE", "/devices/" + none, None, 204, ASK, ASK, ASK),
+        ("DELETE", "/profiles/" + none, None, 404, ASK, ASK, ASK),
+        ("PUT", "/profiles/%s/role" % none, {"role": "member"}, 404, ASK, ASK, ASK),
+        ("PUT", "/rooms/%s/guest-access" % none, {"accessible": True}, 404, ASK, ASK, ASK),
+        ("POST", schedule + "/pause", None, 200, ASK, ASK, ASK),
+        ("DELETE", schedule, None, 200, ASK, ASK, ASK),
+        ("PUT", its_rule, rule, 200, ASK, ASK, ASK),
+        ("DELETE", its_rule, None, 200, ASK, ASK, ASK),
+        # A phone linked to nobody is not shown the memory, so to it there is none.
+        ("DELETE", "/memories/%s" % made.get("memory"), None, 204, ASK, ASK, 404),
+        ("POST", "/rooms", {}, 400, 400, ASK, ASK),
+        ("DELETE", "/rooms/" + none, None, 404, 404, ASK, ASK),
+        ("POST", "/extensions", {}, 422, 422, ASK, ASK),
+        ("DELETE", "/extensions/" + none, None, 204, 204, ASK, ASK),
+        ("GET", "/extensions/%s/secrets" % none, None, 404, 404, ASK, ASK),
+        ("GET", "/secrets", None, 200, 200, ASK, ASK),
+        ("GET", "/secrets/LIVE_NONE/exists", None, 200, 200, ASK, ASK),
+        ("PUT", "/secrets/LIVE_NONE", {}, 400, 400, ASK, ASK),
+        ("PUT", "/prompts/" + none, {}, 400, 400, ASK, ASK),
+        ("POST", "/prompts/%s/reset" % none, None, 400, 400, ASK, ASK),
+        ("PUT", "/web-search/key", {}, 400, 400, ASK, ASK),
+        ("POST", "/models/rollback", {"role": none}, 404, 404, ASK, ASK),
+        ("POST", "/memory/consolidate", None, None, None, ASK, ASK),
+        ("POST", "/memory/consolidate/stop", None, 200, 200, ASK, ASK),
+        ("DELETE", "/activity?category=" + none, None, 400, 400, ASK, ASK),
+        ("GET", "/security/policy-report", None, 200, 200, ASK, ASK),
+        ("POST", "/schedules", {}, 400, 400, ASK, ASK),
+        ("POST", "/rules", {}, 400, 400, ASK, ASK),
+        # What is the guest's own is theirs and the owner's, and not another member's.
+        ("PATCH", "/profiles/" + guest, {"preferences": {}}, 200, ASK, 200, ASK),
+        ("DELETE", "/faces/profile/" + guest, None, 200, ASK, 200, ASK),
+        ("DELETE", "/voice/prints/" + guest, None, 204, ASK, 204, ASK),
+        # Notes are the member's alone, the owner included among those refused.
+        ("GET", "/profiles/%s/notes" % guest, None, 403, 403, 200, 403),
+        # A guest is a member here; a phone linked to nobody has no member to keep these for.
+        ("GET", "/saved-items/" + none, None, 404, 404, 404, 403),
+        ("DELETE", "/saved-items/" + none, None, 404, 404, 404, 403),
+        ("GET", "/web-watches/" + none, None, 404, 404, 404, 403),
+        ("DELETE", "/web-watches/" + none, None, 404, 404, 404, 403),
+        ("GET", "/me/todos", None, 200, 200, 200, 409),
+        # Nobody's phone may do these: another device's push token, and what only the pond may.
+        ("DELETE", "/devices/%s/push-token" % none, None, 403, 403, 403, 403),
+        ("GET", "/uber/accounts", None, 403, 403, 403, 403),
+    )
+    for method, path, body, *wants in table:
+        wrong = None
+        for who, want in reversed(list(zip(phones, wants))):
+            if want is None:
+                continue
+            code, answer = ask(who, method, path, body)
+            problem = wrong_answer(code, answer, want)
+            if problem and not wrong:
+                wrong = "%s phone got %s" % (who, problem)
+        check("%s %s is answered by role" % (method, path), not wrong, wrong or "")
+
+    if "lamp" in made:
+        turn_on = {"server": "giap-device-control", "tool": "set_device_state",
+                   "args": {"device_id": made["lamp"], "power": True}}
+        for who, refusal in (
+            ("guest's", "this guest has not been given access to this device"),
+            ("nobody's", "isn't in a room guests can use"),
+        ):
+            code, body = ask(who, "POST", "/tools/invoke", turn_on)
+            expect("%s phone is refused a lamp" % who, code, 200, body,
+                   ("as a failure", lambda b: b.get("success") is False),
+                   ("for who is asking", lambda b: refusal in b.get("content", "")))
+        # No such lamp is on this pond's Matter fabric, so it fails for them too, but later.
+        for who in ("member's", "owner's"):
+            code, body = ask(who, "POST", "/tools/invoke", turn_on)
+            expect("%s phone is not refused it" % who, code, 200, body,
+                   ("it reached the lamp", lambda b: "Couldn't set power" in b.get("content", "")))
+
+    ours = {lamp["id"], "live-roles-guest", "live-roles-nobodys"}
+    for device in sorted(ours):
+        code, body = ask("owner's", "DELETE", "/devices/" + device)
+        expect("%s is removed again" % device, code, 204, body)
+    # The route answers 204 for a device it never had, so the list is what shows they went.
+    code, body = ask("owner's", "GET", "/devices")
+    expect("the devices are listed", code, 200, body,
+           ("without the ones made here", lambda b: not ours & {d["id"] for d in b["devices"]}))
+    code, body = ask("owner's", "DELETE", "/profiles/" + guest)
+    expect("the guest whose phone asked is removed again", code, 200, body)
 
 
 def section_schedule_owners_after_restart():
@@ -2666,6 +2845,7 @@ def main():
         jerry, liz = section_identity()
         liz_token = section_schedule_owners(jerry, liz)
         section_whose_conversation(liz, liz_token)
+        section_what_each_phone_may_do(liz_token)
         section_deletion(jerry, liz)
         section_legacy_rows(jerry)
         section_secret_store()

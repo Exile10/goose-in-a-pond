@@ -11,7 +11,8 @@ Verified against code 2026-08-03.
 > outside the phase list: `language` is collected at onboarding but never written to
 > `profiles.preferences` (section 4b), and what sections 4f and 4g still list. The conversation list
 > and the chat routes were closed 2026-11-05 (section 4f); what one member may change of another's,
-> 2026-12-22 (sections 4g and 4h).
+> 2026-12-22 (sections 4g and 4h). **2026-12-23:** sections 4i to 4k are done here, 4l and 4m are on
+> branches of their own, and what needs a decision is in one list, section 4n.
 > Programme summary: [checklist section 0](./00-checklist.md).
 
 ---
@@ -727,6 +728,8 @@ reaches `profiles.preferences` and `Always respond in {language}` is still unrea
 Writing it is one entry in that patch; the UX decision this section used to record (an explicit picker,
 not `navigator.language`) is already made by the locale step.
 
+**2026-12-23:** still so here. The writer is on its own branch (section 4l).
+
 ---
 
 ## 4c. A device paired to nobody stays nobody's (2026-10-28)
@@ -793,6 +796,9 @@ choice about who may assert identity, since `PairedDevice` outranks face and exp
 3. **"This is me" from the phone**, confirmed at the pond (a code read out or shown on the pond's
    screen, as pairing is). Fits a second member's phone best and needs a new confirmation flow.
 
+**2026-12-23:** still open. `UpdateDeviceBody` takes no member, and
+`PUT /profiles/{id}/devices/{device_id}` lets a guest use a device; it does not link one.
+
 ---
 
 ## 4d. The memory tools and the session reads follow the speaker (2026-11-02)
@@ -841,13 +847,16 @@ have read less than the turn already injected, or the other member's memories.
 ### Still open
 
 * `GET /sessions` lists every conversation's id, title and first answer to any paired client.
-  Opening another member's from that list now returns 404.
+  Opening another member's from that list now returns 404. **2026-12-23:** no longer true. Closed in
+  section 4f; since 4j the list goes by `SessionReader::reads`, as reading a conversation does.
 * `POST /chat/stream` checks no ownership of the session it is given, so a member's phone naming
   another member's session id continues that conversation, history included. Read from the code,
-  not reproduced.
+  not reproduced. **2026-12-23:** no longer true. Closed in section 4f; since 4j every chat route
+  goes through `turn_session`, which checks the conversation before the turn.
 * The paths that call tools through `McpToolDispatcher` (the quarantined `pond-agent` and the
   `mistralrs-agent` feature) carry no `_meta`, so their memory calls are refused. Neither is the
-  live path.
+  live path. **2026-12-23:** still true. The dispatcher now carries the caller's scope, but the
+  memory tools' `scope_for` reads only `_meta`.
 
 ---
 
@@ -960,6 +969,8 @@ from 13 to 4.
 - A member's `forget`, and a long task's step, which holds the whole `giap-memory` group, could delete
   a household memory. Closed in section 4h: only the owner may.
 
+All three were checked again on 2026-12-23 and hold.
+
 ## 4g. What belongs to a member is changed by them or the owner (2026-12-22)
 
 4d and 4f settled who may read a member's conversations and memories. Writing was left behind: the
@@ -1045,6 +1056,8 @@ hardware.
 - Any member may still reword or re-tier a shared memory, which can empty it of its meaning.
 - Every paired device, a guest's included, reads the household's event log (`GET /activity`).
 
+**2026-12-23:** both still open, and both need a decision (section 4n).
+
 ## 4i. A schedule or rule is its maker's and the owner's to change (2026-12-22)
 
 ### What the pond did
@@ -1087,6 +1100,8 @@ hardware.
 ### Still open
 
 - A run's history and its live event are still everyone's to read for a household schedule.
+  **2026-12-23:** still true (`ScheduleUse::Read`, `schedule_events_sse`).
+- Found 2026-12-23: what a guest can still ask for in chat (section 4n).
 
 ## 4j. A conversation never says who is asking for it (2026-12-22)
 
@@ -1167,6 +1182,109 @@ unlinked tablet, a conversation taken mid-turn included; `session_read_scope.rs`
   included.
 - Deleting a member does not sign their devices out. In a home that leaves with one member, their old
   phone counts as that member's, as any unlinked device in a home of one does.
+
+**2026-12-23:** all six still open. The last needs a decision (section 4n).
+
+## 4k. A phone knows its role (2026-12-23)
+
+### What the pond did
+
+- A phone could not tell what it would be refused. The role in `GET /profiles` is the stored one; the
+  route checks read the main member's seat, and take a phone linked to nobody as the owner in a home
+  of one and as nobody in a larger one.
+- A device command refused to a guest came back as a success with a sentence in it, so the phone's
+  switch went back without a word.
+
+### What changed
+
+- `GET /devices/self` carries `role`, worked out by the code the route checks use (`seated_role`,
+  `caller_role`). It is `null` for a phone linked to nobody in a home of several.
+- A refused device command is an error (`not_done` in `device_control.rs`), so `POST /tools/invoke`
+  answers `success: false`. The sentence the model reads is unchanged.
+- The phone app reads the role when it opens, on each return to it, and every five minutes
+  (`useCallerReader`). `refusalFor` then has each screen leave a control out, or show it read only
+  with a line saying who may change it. Until the pond has said, nothing is hidden, and the pond still
+  decides. That half is in goose-on-the-go, branch `feat/phone-knows-its-role` (`624f2652`).
+
+### Tests
+
+`pond-api` `pairing_member_capture.rs`: `a_phone_reads_the_role_its_requests_are_checked_against`
+pairs an owner's, a member's, a guest's and an unlinked phone, and
+`an_unclaimed_phone_in_a_household_of_one_reads_as_the_owner` covers a home of one. The guest refusal
+test in `device_control.rs` asserts the error. On the Orin, 2026-12-23: the owner's phone was shown
+every control on the 18 pages opened. No member's or guest's phone has run it.
+
+### Still open
+
+- The role matches the checks for a phone, but not for the pond's own screen when that is linked to
+  nobody in a home of several. `caller_role` answers `owner` for it; the handlers that ask
+  `resolve_role_from_principal` know nobody and refuse it: `DELETE /devices/{id}`, `PUT /settings` with
+  a chat model, `activate_model`, `DELETE /profiles/{id}`, `PUT /profiles/{id}/role`,
+  `PUT /rooms/{id}/guest-access` and `/profiles/{id}/devices`.
+- The chat tools and the direct tool dispatcher read the stored role, not the seat. Handing the seat
+  on rewrites both (`hand_ownership_to`), so they differ only if one of those writes is lost.
+- The phone offers Switch back on the Models page to the owner alone, though a member may roll back.
+
+## 4l. The member's language reaches replies (on its own branch, not landed here)
+
+Branch `fix/language-reaches-the-profile` (`66f972109`), cut from main. As read there on 2026-12-23:
+
+- The dashboard's language step is saved on the main member's profile, which the prompt already reads.
+- `PATCH /profiles/{id}` merges: a key left out is kept, an empty value removes its key. **Here it
+  still replaces the whole map**, though `docs/api.md` says it merges.
+- In a home of one, a turn from a screen linked to nobody follows that member's language.
+
+Its own open points: a room voice nobody recognises ignores the language, and nothing changes the
+language after setup. The phone's half should ship first or together: an older phone cannot clear a
+birthday on a pond that merges.
+
+## 4m. The owner's phone enrolls for remote access (on its own branch, not landed here)
+
+Here, in a home of several, every phone is refused enrollment, the owner's included. `register_phone`
+looks the role up by the coordinator's hash of the device id, and no member is linked to a hash. A home
+of one never showed it, since an unlinked device there is the owner.
+
+Branch `fix/remote-access-owner-lookup` (`fc954b75d`), cut from main, looks it up by the id the phone
+paired with, and logs a refusal with its role. Its test enrolls against two members: the owner's phone
+passes the check; a member's and an unlinked one do not. Recovery still checks no role (section 4n).
+
+## 4n. Open, and each needs a decision (2026-12-23)
+
+Each was read in the code on 2026-12-23. Five were also reproduced that day on a scratch pond on the
+Mac, and say so. The rest were only read.
+
+- **A guest's timer acts for the household.** `set_timer` asks who is speaking only for a private
+  one, and `create_schedule` refuses only a guest the pond can name, not a voice or phone it does
+  not recognise. Both make a household prompt (`prompt_kind`), and `DeviceControlMcpServer::caller` gives
+  a schedule's run the owner's say over devices. So a guest refused a device can ask for it in a
+  minute's time.
+- **Device names reach guests.** `list_registered_devices` narrows only for a speaker nobody
+  recognises; an invited guest has a profile, so sees every device. The "No device matches" reply
+  names them all to any guest (reproduced), and `GET /devices` is open to every paired device.
+- **A guest can move a device into a room guests may use.** `PUT /devices/{id}` sets the room of
+  anything that is not a paired phone or dashboard, for any paired device (`device_edit::may_edit`).
+  A phone linked to nobody may use what is in those rooms, so it can give itself a device. Reproduced:
+  refused a lamp, it moved the lamp and was no longer refused.
+- **`POST /profiles` and `POST /recipes` check no role.** Any paired device adds a member
+  (reproduced) or an agent. `create_recipe` looks at the caller only to record whose it is. A second
+  member also ends an unlinked device's standing as the owner.
+- **`PUT /settings` is open to guests**, apart from `chat_model` and `chat_provider`. That leaves them
+  `security_policy_mode`, `network_mode` and `mic_enabled`. Reproduced for a guest's phone and one
+  linked to nobody.
+- **A guest can name themself main member while the pond has none.**
+  `refuse_primary_profile_change_by_a_non_owner` allows anyone until one is set, even when a member is
+  already the owner. The pond's own screen then acts as that guest and is refused `GET /logs`.
+  Reproduced.
+- **A member may roll the model back but not choose one.** `POST /models/rollback` is any member's;
+  `activate_model` is the owner's.
+- **A shared memory can be reworded or re-tiered by any member**, and by a guest with a profile:
+  `update_memory` checks only that the caller can read it. Deleting one is the owner's.
+- **Every paired device reads `GET /activity`**, a guest's included.
+- **Removing a member does not sign their phones out.** `delete_profile` revokes no token; the phone
+  stays paired and linked to nobody.
+- **Recovering remote access checks no role.** `recovery::request` asks for the home network, a valid
+  token and an enrollment to replace. The approval, at the pond or by the recovery PIN, is the only
+  check on who it is.
 
 ---
 
@@ -1280,6 +1398,24 @@ New tests, and what each would have to be broken for:
 | `session.rs` domain | a member's conversation is readable by them and the household only; an unattributed one by every scope; a member named without evidence still narrows the read |
 | `child_sessions.rs`, orchestrator tests | a child resolves to its scope only while its lease lives, and a running child resolves to its plan's scope |
 | `pond-api` `session_read_scope.rs` | through the router with real tokens: a member reads their own and shared conversations and gets 404 for another's, identical to a missing one; a phone paired to nobody reads only unattributed ones; pictures follow their messages |
+
+### What the 2026-12-22 and 2026-12-23 stages ran (sections 4g to 4k)
+
+On the Mac, on the code of section 4k:
+
+* `pond-api` and `pond-mcp-server`: 1,776 tests in 105 programs, none failed.
+* `scripts/live-test.sh`: 269 checks, then 49 after the restart, none failed. That run then stopped
+  before the part without the loopback bypass: its server was waiting on a model download. That part
+  was run on its own afterwards and passed.
+* `section_what_each_phone_may_do` in `scripts/live_checks.py`, added on top: an owner's, a member's, a
+  guest's and an unlinked phone each ask 42 routes from the network, not from the pond's own address.
+  With it the first pass is 329 checks, none failed. The pass after the restart was not run with it.
+
+**Not proved.** No run yet on the Orin with two linked phones and a guest. Until then these sections
+rest on tests and on a scratch pond on the Mac. 4l and 4m are on other branches and are not covered.
+
+> **ORIN RESULT, TWO LINKED PHONES AND A GUEST: PENDING.** Put the date, the commit, and what each
+> phone was allowed and refused here.
 
 ### The plan
 
