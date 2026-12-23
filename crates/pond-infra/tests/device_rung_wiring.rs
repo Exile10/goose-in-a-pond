@@ -448,14 +448,21 @@ fn handlers_take_the_device_from_the_principal() {
          from now is the thing to argue about"
     );
     // `Caller` carries the same principal, so either spelling reads what the auth layer proved.
-    let readers = ROUTES.matches("proven_device(principal.as_ref())").count()
-        + ROUTES.matches("proven_device(caller.principal())").count();
-    assert!(
-        readers >= 8,
-        "only {readers} handlers read the device off their principal. A turn route (chat, \
-         chat_stream, run_recipe, agent_chat_stream) that stopped taking one resolves every turn \
-         as if no device existed."
-    );
+    for handler in ["chat", "chat_stream", "run_recipe", "agent_chat_stream"] {
+        let at = ROUTES
+            .find(&format!("async fn {handler}("))
+            .unwrap_or_else(|| {
+                panic!("{handler} has been renamed or removed; this guard is blind")
+            });
+        let rest = &ROUTES[at..];
+        let body = &rest[..rest.find("\n}\n").expect("no closing brace at column 0")];
+        assert!(
+            body.contains("proven_device(principal.as_ref())")
+                || body.contains("proven_device(caller.principal())"),
+            "{handler} no longer reads the device off its principal, so every turn it starts \
+             resolves as if no device existed."
+        );
+    }
 }
 
 #[test]

@@ -186,6 +186,26 @@ async fn the_phone_that_claimed_the_pond_may_not_change_it_once_a_guests() {
         "setup goes on, whoever is linked: {body}"
     );
 
+    // Nor is it told a camera's login by the save that setup lets it make.
+    let settings = &pond.state.settings_repo;
+    let address = "rtsp://user:duck@10.0.0.9/live";
+    settings
+        .set_key("vision_camera_url", address.into())
+        .await
+        .unwrap();
+    let (status, body) = send(
+        &pond.lan,
+        Method::PUT,
+        "/api/v1/settings",
+        Some("{}"),
+        Some(&phone),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["vision_camera_url"], "rtsp://***@10.0.0.9/live");
+    assert_eq!(settings.get().await.unwrap().vision_camera_url, address);
+
     let onboarding = &pond.state.onboarding_repo;
     onboarding
         .save_step(OnboardingStep::Completed)

@@ -7475,21 +7475,30 @@ async fn get_settings(
     State(state): State<Arc<AppState>>,
     caller: crate::member_access::Caller,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    use pond_core::user_data::services::household_permission::{
-        may_change_household, PermissionDecision,
-    };
-    let mut settings = state.settings_repo.get().await.map_err(|e| {
+    let settings = state.settings_repo.get().await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": format!("Failed to load settings: {}", e)})),
         )
     })?;
-    let role = crate::member_access::caller_role(&state, &caller).await;
+    Ok(Json(settings_for(&state, &caller, settings).await))
+}
+
+/// The settings as `caller` may read them: without the camera's login for a guest.
+async fn settings_for(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+    mut settings: pond_core::user_data::domain::settings::Settings,
+) -> Value {
+    use pond_core::user_data::services::household_permission::{
+        may_change_household, PermissionDecision,
+    };
+    let role = crate::member_access::caller_role(state, caller).await;
     if may_change_household(role) != PermissionDecision::Allowed {
         settings.vision_camera_url =
             pond_adapters_vision::redact_source(&settings.vision_camera_url);
     }
-    Ok(Json(serde_json::to_value(settings).unwrap_or(json!({}))))
+    serde_json::to_value(settings).unwrap_or(json!({}))
 }
 
 /// Keeps a camera's login when a form sends back the address it was shown without one.
@@ -8069,9 +8078,7 @@ pub(crate) async fn update_settings(
     }
     // f32 fields echo widened (`0.7` -> 0.699999988079071); clients must diff against the patch
     // they sent. Don't round here: that would report a value the server doesn't hold.
-    Ok(Json(
-        serde_json::to_value(&merged).unwrap_or(json!({ "status": "ok" })),
-    ))
+    Ok(Json(settings_for(&state, &caller, merged).await))
 }
 
 /// Prefix warm-up status for the boot banner and voice greeting gate.

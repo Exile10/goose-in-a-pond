@@ -273,7 +273,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
 | GET | /settings | token | a camera's address comes without its login for a guest, or a device linked to nobody in a home of several | The whole `Settings` record |
-| PUT | /settings | wizard | not a guest, unless setting the pond up; owner, to change `primary_profile_id`, `chat_model` or `chat_provider` | Partial update; answers with the merged record |
+| PUT | /settings | wizard | not a guest, unless setting the pond up; owner, to change `primary_profile_id`, `chat_model` or `chat_provider` | Partial update; answers with the merged record, read by the same rule as `GET /settings` |
 
 ### Chat and runs
 
