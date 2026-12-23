@@ -265,6 +265,9 @@ con.execute(
     "ON CONFLICT(job) DO UPDATE SET last_run_at = excluded.last_run_at",
     ("titling", at.replace(microsecond=0).isoformat().replace("+00:00", "Z")),
 )
+# And that run only. The engine's first tick comes about when the first pass ends, so on some runs
+# that server had just worked on a long task, which the restart pass reads as a clock made up.
+con.execute("DELETE FROM lane_job_runs WHERE job <> 'titling'")
 # A memory with no vector; the restart pass asserts the embedding slot embeds it
 # (live_checks.UNEMBEDDED_BEFORE_RESTART_ID).
 con.execute(
