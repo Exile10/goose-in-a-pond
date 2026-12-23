@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor, cleanup, within } from "@testing-library/react";
+import { ConfirmProvider } from "../components/shared";
 import { SettingsCatalogueView } from "./SettingsCatalogue";
 import { summariseRetitle, parseText } from "./catalogueView";
 import { api } from "../api/PondApiClient";
@@ -111,7 +112,7 @@ async function renderPage(overrides: Record<string, unknown> = {}, models: unkno
   });
   mockApi.updateSettings.mockImplementation(async (patch: Record<string, unknown>) =>
     serverSettings({ ...overrides, ...patch }));
-  const view = render(<SettingsCatalogueView />);
+  const view = render(<ConfirmProvider><SettingsCatalogueView /></ConfirmProvider>);
   await screen.findByText(settledOn);
   return view;
 }
@@ -398,6 +399,17 @@ describe("SettingsCatalogue", () => {
     await renderPage();
     fireEvent.click(screen.getByRole("button", { name: /^Appearance/ }));
     expect(document.querySelector(".scat__panel--appearance")).toBeTruthy();
+  });
+
+  it("offers Send feedback, and a search still finds settings from there", async () => {
+    await renderPage();
+    fireEvent.click(screen.getByRole("button", { name: "Send feedback" }));
+    expect(screen.getByRole("button", { name: "Open on GitHub" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Account & Home/ }).getAttribute("aria-current")).toBe("false");
+
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "time zone" } });
+    expect(screen.queryByRole("button", { name: "Open on GitHub" })).toBeNull();
+    expect(screen.getByRole("heading", { name: /result/ })).toBeTruthy();
   });
 
   it("still offers wake-word training beside the phrase", async () => {

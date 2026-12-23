@@ -46,6 +46,8 @@ import {
   type Subcategory,
 } from "./catalogue";
 import { AppearanceView } from "../hub/views/settings/Appearance";
+import { FeedbackForm } from "../hub/views/settings/Feedback";
+import { FEEDBACK_COPY } from "../feedback/feedbackCopy";
 import { WakeWordCalibration } from "../components/WakeWordCalibration";
 import "../styles/settings-catalogue.css";
 import { wakePhraseWarning } from "../modes/voice/wakePhrase";
@@ -656,8 +658,8 @@ export function SettingsCatalogueView({
     typeof window !== "undefined" &&
     window.matchMedia?.("(max-height: 720px)").matches === true;
   const [bannerOpen, setBannerOpen] = useState(!short);
-  /** Appearance is app-local, so it is a destination rather than a category. */
-  const [appearance, setAppearance] = useState(false);
+  /** These hold no Pond setting, so they are destinations rather than categories. */
+  const [chosenAppPage, setAppPage] = useState<"appearance" | "feedback" | null>(null);
   const [searchOpen, setSearchOpen] = useState(!short);
 
   /** Wake-word training; typing a phrase alone does not teach the pond to hear it. */
@@ -716,6 +718,7 @@ export function SettingsCatalogueView({
   }
 
   const searching = query.trim().length > 0;
+  const appPage = searching ? null : chosenAppPage;
   const category = CATALOGUE.find((c) => c.id === categoryId) ?? CATALOGUE[0];
 
   /** Withholds mirrors (Models owns `active_*`) and, outside developer view, settings nothing reads. */
@@ -764,7 +767,7 @@ export function SettingsCatalogueView({
   const goTo = useCallback((id: string) => {
     setCategoryId(id);
     setQuery("");
-    setAppearance(false);
+    setAppPage(null);
   }, []);
 
   const { clauses, reach, tail } = postureClauses(settings);
@@ -1140,7 +1143,7 @@ export function SettingsCatalogueView({
                     <button
                       type="button"
                       className="scat__navBtn"
-                      aria-current={!searching && categoryId === c.id}
+                      aria-current={!searching && appPage === null && categoryId === c.id}
                       onClick={() => goTo(c.id)}
                     >
                       <span>{c.name}</span>
@@ -1174,21 +1177,42 @@ export function SettingsCatalogueView({
                 <button
                   type="button"
                   className="scat__navBtn"
-                  aria-current={appearance}
+                  aria-current={appPage === "appearance"}
                   onClick={() => {
-                    setAppearance(true);
+                    setAppPage("appearance");
                     setQuery("");
                   }}
                 >
                   <span>Appearance</span>
                 </button>
+                <button
+                  type="button"
+                  className="scat__navBtn"
+                  aria-current={appPage === "feedback"}
+                  onClick={() => {
+                    setAppPage("feedback");
+                    setQuery("");
+                  }}
+                >
+                  <span>{FEEDBACK_COPY.title}</span>
+                </button>
               </div>
             </nav>
 
-            {appearance ? (
+            {appPage === "appearance" ? (
               /* Rendered bare: it brings its own heading. */
               <div className="scat__panel scat__panel--appearance">
                 <AppearanceView />
+              </div>
+            ) : appPage === "feedback" ? (
+              <div className="scat__panel">
+                <div className="scat__panelHead">
+                  <h2 className="scat__panelTitle">{FEEDBACK_COPY.title}</h2>
+                  <p className="scat__panelSub">{FEEDBACK_COPY.subtitle}</p>
+                </div>
+                <div className="setd__body">
+                  <FeedbackForm />
+                </div>
               </div>
             ) : (
               <div className="scat__panel">

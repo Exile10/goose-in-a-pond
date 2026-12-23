@@ -30,6 +30,7 @@ import { ConnectionsDetail } from "./views/settings/Connections";
 import { NotificationsDetail } from "./views/settings/Notifications";
 import { AppearanceView } from "./views/settings/Appearance";
 import { AccountDetail } from "./views/settings/Account";
+import { FeedbackDetail } from "./views/settings/Feedback";
 import { HubOverlay } from "./overlays/HubOverlay";
 import { centreUnreadCount } from "../state/householdNotices";
 import { sendTurn } from "../state/chatRunStore";
@@ -94,6 +95,7 @@ const SETTINGS_VIEWS: Record<SettingsRowId, DetailComponent> = {
   // AppearanceView doesn't accept a go prop — wrap it so the prop is silently dropped
   appearance:    () => <AppearanceView />,
   account:       AccountDetail,
+  feedback:      FeedbackDetail,
 };
 
 const SETTINGS_ROUTE_IDS = Object.keys(SETTINGS_VIEWS) as SettingsRowId[];

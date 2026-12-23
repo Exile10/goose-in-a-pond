@@ -1,5 +1,7 @@
 // ─── Settings IA config ────────────────────────────────────────
 
+import { FEEDBACK_COPY } from "../../feedback/feedbackCopy";
+
 // ─── HX icon dictionary (extra icons used across settings screens) ─────────
 export const HX_PATHS = {
   chat:      "M21 12a8 8 0 0 1-11.5 7.2L4 21l1.8-5.4A8 8 0 1 1 21 12z",
@@ -35,7 +37,8 @@ export type SettingsRowId =
   | "cameras"
   | "notifications"
   | "appearance"
-  | "account";
+  | "account"
+  | "feedback";
 
 // ─── SettingsGroup ─────────────────────────────────────────────
 export type SettingsGroupName =
@@ -219,6 +222,14 @@ export const SETTINGS: SettingsGroup[] = [
         bg: "#F1F5F9",
         label: "Account",
         sub: "Jerry · Goose In A Pond",
+      },
+      {
+        id: "feedback",
+        iconPath: HX_PATHS.chat,
+        color: "#0369A1",
+        bg: "#E0F2FE",
+        label: FEEDBACK_COPY.title,
+        sub: FEEDBACK_COPY.subtitle,
       },
     ],
   },

@@ -1,0 +1,24 @@
+/* Send feedback. The card has the border; what is inside it is set apart by fill and rules only. */
+.fb-block { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px 12px; }
+.fb-label { font-size: 13.5px; font-weight: 700; color: var(--ink); }
+.fb-hint { margin: 0; max-width: 68ch; font-size: 13px; font-weight: 600; line-height: 1.5; color: var(--mut); }
+.fb-public { margin: 0; max-width: 68ch; font-size: 14px; font-weight: 700; line-height: 1.5; color: var(--ink); }
+.fb-input { box-sizing: border-box; width: 100%; padding: 12px 14px; border: none; border-radius: 12px; background: var(--hub-bg); color: var(--ink); font-family: inherit; font-size: 14px; font-weight: 500; line-height: 1.55; }
+textarea.fb-input { resize: vertical; }
+select.fb-input { min-height: 44px; }
+.fb-input:focus-visible { outline: 2px solid var(--pp); outline-offset: -2px; }
+.fb-input--log { font-family: var(--font-mono); font-size: 12.5px; }
+.fb-kinds { align-self: flex-start; }
+.fb-kinds .hseg__opt, .fb-actions .mrow__btn { min-height: 44px; }
+.fb-preview { margin: 0; display: flex; flex-direction: column; gap: 10px; }
+.fb-preview dt { font-size: 12.5px; font-weight: 700; color: var(--mut); }
+.fb-preview dd { margin: 2px 0 0; }
+.fb-preview pre { margin: 0; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.5; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.fb-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.fb-actions .mrow__btn:disabled { opacity: 0.55; cursor: default; }
+.fb-notice { margin: 0; padding: 10px 12px; border-radius: 10px; font-size: 13.5px; font-weight: 600; line-height: 1.5; background: var(--color-success-soft); color: var(--color-success-fg); }
+.fb-notice[data-ok="false"] { background: var(--color-warning-soft); color: var(--color-warning-fg); }
+.fb-status { display: flex; flex-direction: column; gap: 8px; }
+.fb-saved { margin: 0; padding: 0; list-style: none; }
+.fb-saved > li { display: flex; flex-direction: column; gap: 10px; padding: 12px; }
+.fb-saved > li + li { border-top: 1px solid var(--line); }

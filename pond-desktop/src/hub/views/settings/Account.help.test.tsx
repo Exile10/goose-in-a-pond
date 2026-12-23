@@ -12,17 +12,12 @@ vi.mock("../../../api/PondApiClient", () => ({
   },
 }));
 
-vi.mock("../../../api/followSignIn", () => ({
-  openExternal: vi.fn(),
-}));
-
 vi.mock("../../../state/useAppContext", () => ({
   useAppDispatch: () => vi.fn(),
 }));
 
 import { AccountDetail } from "./Account";
 import { api } from "../../../api/PondApiClient";
-import { openExternal } from "../../../api/followSignIn";
 
 afterEach(cleanup);
 beforeEach(() => {
@@ -33,10 +28,11 @@ beforeEach(() => {
 });
 
 describe("Account settings, Help & feedback", () => {
-  it("opens the project's issues page in the browser", async () => {
-    render(<AccountDetail go={() => {}} />);
+  it("opens the Send feedback screen", async () => {
+    const go = vi.fn();
+    render(<AccountDetail go={go} />);
     await act(async () => {});
     fireEvent.click(screen.getByRole("button", { name: /Help & feedback/ }));
-    expect(vi.mocked(openExternal)).toHaveBeenCalledWith("https://github.com/jarida-io/goose-in-a-pond/issues");
+    expect(go).toHaveBeenCalledWith("feedback");
   });
 });

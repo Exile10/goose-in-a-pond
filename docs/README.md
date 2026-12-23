@@ -20,6 +20,7 @@ bash scripts/giap.sh doctor   # health check; exits 1 on any FAIL
 | [CLI reference](cli.md) | `pond-server` commands, `giap.sh` verbs, `make` targets |
 | [REST API reference](api.md) | Every route, its auth and its DTOs |
 | [Debug guide](developer/debug_guide.md) | Logs, data directory, common failures |
+| [Feedback reports](feedback-reports.md) | What Send feedback puts in a GitHub issue, and what it hides |
 | [HOWTOAI.md](../HOWTOAI.md) | For coding agents: where things are and the traps |
 
 ## Architecture

@@ -25,6 +25,13 @@ describe("the Hub's Settings list", () => {
     expect(row?.sub).toBe("Wi-Fi, cable, Bluetooth and pairing");
   });
 
+  it("opens Send feedback", () => {
+    const go = vi.fn();
+    render(<SettingsHubView go={go} />);
+    fireEvent.click(screen.getByRole("button", { name: "Send feedback" }));
+    expect(go).toHaveBeenCalledWith("feedback");
+  });
+
   it("gives every row its own route", () => {
     const ids = SETTINGS.flatMap((g) => g.rows).map((r) => r.id);
     expect(new Set(ids).size).toBe(ids.length);
