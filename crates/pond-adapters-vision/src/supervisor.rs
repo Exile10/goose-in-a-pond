@@ -402,6 +402,11 @@ impl VisionSupervisor {
                 continue;
             };
             let desired = self.desired_for(&settings, &slot);
+            // A change that lands as one try ends and the next begins is seen by neither's watch.
+            let missed = last.as_ref().and_then(|was| capture_change(was, &desired));
+            if let Some(change) = missed {
+                self.log_change(&mut last, change);
+            }
             let spec = match desired {
                 DesiredCapture::Capture(spec) => spec,
                 idle => {
@@ -428,7 +433,7 @@ impl VisionSupervisor {
             let opened = tokio::select! {
                 opened = (self.open_source)(spec.capture_config()) => opened,
                 change = self.watch_for_change(&spec, &slot) => {
-                    self.log_change(&spec, change);
+                    self.log_change(&mut last, change);
                     continue;
                 }
             };
@@ -443,7 +448,7 @@ impl VisionSupervisor {
                     if main {
                         self.mark_reconnecting(error);
                     }
-                    self.wait_out(&spec, &slot, &outage).await;
+                    self.wait_out(&mut last, &spec, &slot, &outage).await;
                     continue;
                 }
             };
@@ -476,7 +481,7 @@ impl VisionSupervisor {
 
             match outcome {
                 RunOutcome::Changed(change) => {
-                    self.log_change(&spec, change);
+                    self.log_change(&mut last, change);
                     if main && change.restarts() {
                         self.registry.update_status(|s| s.restarts += 1);
                     }
@@ -494,7 +499,7 @@ impl VisionSupervisor {
                         self.mark_reconnecting(error);
                         self.registry.update_status(|s| s.restarts += 1);
                     }
-                    self.wait_out(&spec, &slot, &outage).await;
+                    self.wait_out(&mut last, &spec, &slot, &outage).await;
                 }
             }
         }
@@ -600,14 +605,24 @@ impl VisionSupervisor {
     }
 
     /// Waits before the next try, cut short by a settings change that affects `spec`.
-    async fn wait_out(&self, spec: &CaptureSpec, slot: &CameraSlot, outage: &Outage) {
+    async fn wait_out(
+        &self,
+        last: &mut Option<CaptureSpec>,
+        spec: &CaptureSpec,
+        slot: &CameraSlot,
+        outage: &Outage,
+    ) {
         tokio::select! {
             _ = tokio::time::sleep(self.retry_in(outage)) => {}
-            change = self.watch_for_change(spec, slot) => self.log_change(spec, change),
+            change = self.watch_for_change(spec, slot) => self.log_change(last, change),
         }
     }
 
-    fn log_change(&self, spec: &CaptureSpec, change: CaptureChange) {
+    /// Says once why what was `last` asked for stopped, and forgets it.
+    fn log_change(&self, last: &mut Option<CaptureSpec>, change: CaptureChange) {
+        let Some(spec) = last.take() else {
+            return;
+        };
         if change.clears_feed() {
             self.registry.clear_camera(&spec.camera_id);
         }

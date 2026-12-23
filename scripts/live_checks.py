@@ -2345,6 +2345,22 @@ def _wait_for_vision(states, seconds=20):
     return body
 
 
+def _wait_for_log(*words, seconds=8):
+    """Whether the server's output comes to hold every one of `words`. The status answers from the
+    settings at once; the supervisor reads them every two seconds, and only then logs."""
+    import time
+
+    log = os.path.join(DATA_DIR, "server.out")
+    deadline = time.time() + seconds
+    while True:
+        text = open(log, errors="replace").read() if os.path.exists(log) else ""
+        if all(word in text for word in words):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
 def section_vision():
     """The vision supervisor on a real server: it follows settings live, shows why it is not
     capturing, never shows camera credentials, and stops for camera consent. Leaves a bus setting
@@ -2425,12 +2441,10 @@ def section_vision():
             code, 403, body,
             ("reason", lambda b: isinstance(b, dict) and b.get("reason") == "cameras_disabled"),
         )
-        log = os.path.join(DATA_DIR, "server.out")
-        text = open(log, errors="replace").read() if os.path.exists(log) else ""
         check(
             "the stop is logged with its reason",
-            "vision supervisor stopped the camera pipeline" in text and "camera consent turned off" in text,
-            log,
+            _wait_for_log("vision supervisor stopped the camera pipeline", "camera consent turned off"),
+            os.path.join(DATA_DIR, "server.out"),
         )
     finally:
         code, body = call(
