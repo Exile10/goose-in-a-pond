@@ -52,6 +52,9 @@ pub const RUN_ON_MS: usize = 300;
 pub const WAKE_PHRASE_MS: usize = 1_000;
 /// The official 30 ms speech pad after the last voiced chunk.
 pub const SPEECH_PAD_MS: usize = 30;
+/// The longest sound of the pond's own that is left out of the request, a little over the wake
+/// ping. An announcement lasts longer: somebody talking over one still means what they say.
+const PING_MS: usize = 400;
 /// Playback this close to the end of the last chunk continues it.
 const PLAY_GAP_MS: usize = 40;
 
@@ -59,7 +62,7 @@ const PLAY_GAP_MS: usize = 40;
 pub enum Outcome {
     /// `start..end` (absolute samples) is the whole utterance, wake phrase included. `voiced` is
     /// how many samples of speech the request itself holds: neither the wake phrase's end nor what
-    /// was heard over sound the pond began to play during the turn counts.
+    /// was heard over a ping the pond played during the turn counts.
     Utterance {
         start: usize,
         end: usize,
@@ -92,8 +95,10 @@ struct Turn {
 
 impl Turn {
     fn over_playback(&self, end: usize) -> bool {
-        self.played
-            .is_some_and(|(from, to)| end > from && end.saturating_sub(CHUNK) < to)
+        self.played.is_some_and(|(from, to)| {
+            let to = to.min(from + RATE * PING_MS / 1000);
+            end > from && end.saturating_sub(CHUNK) < to
+        })
     }
 }
 
@@ -638,6 +643,20 @@ mod tests {
         e.wake(8_000, at);
         ping(&mut e);
         assert_eq!(voiced_of(&run(&mut e, &mut at, &request)), 20 * CHUNK);
+    }
+
+    #[test]
+    fn a_request_spoken_over_an_announcement_still_counts() {
+        let mut e = Endpointer::new(Endpoint::default());
+        let mut at = 16_000;
+        e.wake(8_000, at);
+        // It begins with the request and outlasts it, told a chunk at a time as playback is.
+        for chunk in 2..60 {
+            e.playing(at + chunk * CHUNK, at + (chunk + 1) * CHUNK);
+        }
+        let out = run(&mut e, &mut at, &[(0.1, 2), (0.9, 40), (0.1, 30)]);
+        let left_out = (RATE * PING_MS / 1000).div_ceil(CHUNK);
+        assert_eq!(voiced_of(&out), (40 - left_out) * CHUNK);
     }
 
     #[test]

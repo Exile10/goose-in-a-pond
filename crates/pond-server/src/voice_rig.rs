@@ -31,6 +31,8 @@ pub enum WhisperHandle {
     Loaded(Arc<WhisperRsInput>),
     OnDemand {
         get: Arc<dyn Fn() -> anyhow::Result<Arc<WhisperRsInput>> + Send + Sync>,
+        /// The one to keep for a whole session, whatever the memory left just now.
+        get_to_keep: Arc<dyn Fn() -> anyhow::Result<Arc<WhisperRsInput>> + Send + Sync>,
         skip_scan: Arc<dyn Fn() -> bool + Send + Sync>,
         skip_transcribe: Arc<dyn Fn() -> bool + Send + Sync>,
         /// Whether the chat model hears recordings itself just now.
@@ -52,14 +54,21 @@ impl WhisperHandle {
         }
     }
 
-    fn should_skip_scan(&self) -> bool {
+    fn get_to_keep(&self) -> anyhow::Result<Arc<WhisperRsInput>> {
+        match self {
+            Self::Loaded(w) => Ok(w.clone()),
+            Self::OnDemand { get_to_keep, .. } => get_to_keep(),
+        }
+    }
+
+    pub(crate) fn should_skip_scan(&self) -> bool {
         match self {
             Self::Loaded(_) => false,
             Self::OnDemand { skip_scan, .. } => skip_scan(),
         }
     }
 
-    fn should_skip_transcribe(&self) -> bool {
+    pub(crate) fn should_skip_transcribe(&self) -> bool {
         match self {
             Self::Loaded(_) => false,
             Self::OnDemand {
@@ -292,6 +301,7 @@ pub async fn build_listening(mut opts: ListeningOptions<'_>) -> Listening {
         pond_voice::text::wake_triggers(&wake_word, &settings.voice_wake_word_transcriptions);
     let mut cfg = EarConfig::new(mode, triggers, format!("say \"{wake_word}\""));
     cfg.cue = Some(Arc::new(pond_audio_out::play_wake_ping));
+    cfg.attending = Some(Arc::new(|span| pond_audio_out::bus().attend(span)));
     cfg.audio_level = opts.audio_level.clone();
     cfg.speaker = opts.speaker.take();
     let transcriber: Arc<dyn Transcriber> = Arc::new(WhisperTranscriber {
@@ -352,7 +362,7 @@ async fn whisper_front(
 ) -> Listening {
     let settings = opts.settings;
     let whisper = opts.whisper.clone();
-    let backend = tokio::task::spawn_blocking(move || whisper.get())
+    let backend = tokio::task::spawn_blocking(move || whisper.get_to_keep())
         .await
         .expect("loading Whisper panicked")
         .expect("Whisper front end requires a loadable Whisper model");
@@ -471,6 +481,9 @@ mod tests {
             whisper: WhisperHandle::OnDemand {
                 get: Arc::new(|| -> anyhow::Result<Arc<WhisperRsInput>> {
                     anyhow::bail!("Whisper was asked for")
+                }),
+                get_to_keep: Arc::new(|| -> anyhow::Result<Arc<WhisperRsInput>> {
+                    anyhow::bail!("Whisper was asked for, to keep")
                 }),
                 skip_scan: Arc::new(|| false),
                 skip_transcribe: asked.clone(),

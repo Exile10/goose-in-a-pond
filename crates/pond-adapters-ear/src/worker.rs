@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use crate::echo::Spoken;
 use crate::hearing::Hearing;
 use crate::reference::{Reference, RATE};
-use crate::Cue;
+use crate::{Attending, Cue};
 
 /// How long the thread waits for a command before it reads the microphone again.
 const POLL: Duration = Duration::from_millis(10);
@@ -31,7 +31,7 @@ const STASH_TOLERANCE: usize = RATE as usize / 20;
 /// Other audio stays paused while the words after a wake are captured, renewed as capture goes
 /// on, and after the capture for the reply's turn to take over.
 const QUIET_WHILE_LISTENING: Duration = Duration::from_secs(2);
-const QUIET_UNTIL_THE_TURN: Duration = Duration::from_secs(5);
+pub(crate) const QUIET_UNTIL_THE_TURN: Duration = Duration::from_secs(5);
 const QUIET_RENEW: Duration = Duration::from_millis(500);
 /// How much of an interrupt the ear had confirmed as speech when it fired.
 const BARGE_IN: usize = RATE as usize * BARGE_IN_MS as usize / 1000;
@@ -75,7 +75,11 @@ pub(crate) struct Woke {
 
 pub(crate) enum ListenFrom {
     Now,
-    At(usize),
+    At {
+        sample: usize,
+        /// Whether a wake promised a request, or it only listens on after a noise.
+        asked: bool,
+    },
     Since(Instant),
     /// A request that began at `start` and has not been said yet by `after`: its recording
     /// reaches back to `start`, and the wait for it counts from now.
@@ -83,6 +87,13 @@ pub(crate) enum ListenFrom {
         start: usize,
         after: usize,
     },
+}
+
+impl ListenFrom {
+    /// Whether a request is promised or has begun, so other audio stays paused for all of it.
+    pub(crate) fn has_a_request(&self) -> bool {
+        !matches!(self, Self::Now | Self::At { asked: false, .. })
+    }
 }
 
 /// A segment for the matcher to transcribe.
@@ -115,6 +126,8 @@ pub(crate) enum Cmd {
     },
     /// The matcher heard the wake phrase in a segment.
     SegmentWake(Woke),
+    /// A request heard is still being read.
+    Reading,
     /// The pond is about to say this.
     Spoken(String),
     /// Hear no wake and start nothing until then; `None` ends a pause.
@@ -132,6 +145,7 @@ pub(crate) struct Worker {
     pub segments: Option<tokio::sync::mpsc::Sender<Segment>>,
     pub latency: usize,
     pub cue: Option<Cue>,
+    pub attending: Option<Attending>,
     pub audio_level: Option<Arc<ThrottledAudioLevelSink>>,
     pub state: WorkerState,
 }
@@ -160,8 +174,11 @@ pub(crate) struct WorkerState {
     /// When the last push ended, and the parts' clock after it.
     last_push: (Instant, usize),
     dropped: u64,
+    /// The person was promised quiet: other audio stays paused while they are listened to.
     quiet_listening: bool,
-    quiet_renewed: Instant,
+    /// It was, and what that listen heard may still be being read.
+    quiet_reading: bool,
+    attended: Instant,
     /// What the pond said lately, to tell its echo from a person.
     spoken: Arc<Mutex<Spoken>>,
     /// When the turn under way began thinking; what it says is kept for the whole turn.
@@ -191,7 +208,8 @@ impl WorkerState {
             last_push: (now, 0),
             dropped: 0,
             quiet_listening: false,
-            quiet_renewed: now,
+            quiet_reading: false,
+            attended: now,
             spoken,
             turn_began: None,
             paused_until: None,
@@ -392,9 +410,42 @@ impl Worker {
         if let Some(cue) = &self.cue {
             cue();
         }
-        linger(QUIET_WHILE_LISTENING);
+        self.quieten();
+    }
+
+    /// Other audio stays paused until this listen ends.
+    fn quieten(&mut self) {
         self.state.quiet_listening = true;
-        self.state.quiet_renewed = Instant::now();
+        self.attend();
+    }
+
+    /// What was heard is still to be read before its turn takes the speaker: until then an
+    /// announcement would only be cut off by it, and paused audio would come back between them.
+    fn hold_until_the_turn(&mut self) {
+        self.state.quiet_reading = self.state.quiet_listening;
+        self.still_reading();
+    }
+
+    /// [`Self::hold_until_the_turn`] once more: reading may outlast one hold.
+    fn still_reading(&self) {
+        if let Some(attending) = &self.attending {
+            attending(QUIET_UNTIL_THE_TURN);
+        }
+        if self.state.quiet_reading {
+            linger(QUIET_UNTIL_THE_TURN);
+        }
+    }
+
+    /// Announcements wait until this listen ends, or the pond would answer its own; `watch`
+    /// renews it.
+    fn attend(&mut self) {
+        if let Some(attending) = &self.attending {
+            attending(QUIET_WHILE_LISTENING);
+        }
+        if self.state.quiet_listening {
+            linger(QUIET_WHILE_LISTENING);
+        }
+        self.state.attended = Instant::now();
     }
 
     fn instant_of(&self, sample: usize) -> Instant {
@@ -430,8 +481,8 @@ impl Worker {
     }
 
     fn heard(&mut self, heard: Heard) {
-        if self.state.quiet_listening && matches!(heard, Heard::Utterance { .. }) {
-            linger(QUIET_UNTIL_THE_TURN);
+        if matches!(heard, Heard::Utterance { .. }) {
+            self.hold_until_the_turn();
         }
         self.state.quiet_listening = false;
         let mut heard = heard;
@@ -543,7 +594,7 @@ impl Worker {
                 let now = self.hearing.samples();
                 let start = match from {
                     ListenFrom::Now => now.max(tap_floor),
-                    ListenFrom::At(sample) => sample.max(tap_floor),
+                    ListenFrom::At { sample, .. } => sample.max(tap_floor),
                     ListenFrom::Since(instant) => self.sample_of(instant),
                     ListenFrom::GoingOn { after, .. } => after.max(tap_floor),
                 };
@@ -571,6 +622,10 @@ impl Worker {
                     }
                 }
                 self.state.stash = None;
+                match from.has_a_request() {
+                    true => self.quieten(),
+                    false => self.attend(),
+                }
                 if self.hearing.state() != State::Listen {
                     match from {
                         ListenFrom::GoingOn { start, .. } => {
@@ -581,7 +636,7 @@ impl Worker {
                             let voiced = now.saturating_sub(start).min(BARGE_IN);
                             self.hearing.listen_on(start, now, voiced);
                         }
-                        ListenFrom::Now | ListenFrom::At(_) => {
+                        ListenFrom::Now | ListenFrom::At { .. } => {
                             self.hearing.listen(start);
                         }
                     }
@@ -652,13 +707,14 @@ impl Worker {
                 let who = self.speaker_of(woke.start, woke.end);
                 woke.speaker = speaker_named(self.hearing.household(), who.clone());
                 self.cue();
-                linger(QUIET_UNTIL_THE_TURN);
+                self.hold_until_the_turn();
                 self.state.quiet_listening = false;
                 if woke.cut {
                     // The rest of the request is still being said: endpoint it whole from the wake.
                     self.state.stash = None;
                     let now = self.hearing.samples();
                     self.hearing.listen_on(woke.start, now, woke.voiced);
+                    self.quieten();
                     self.state.turn_start = woke.start;
                     match self.state.host {
                         WorkflowState::Thinking | WorkflowState::Speak => {
@@ -687,6 +743,7 @@ impl Worker {
                     _ => self.woke(woke),
                 }
             }
+            Cmd::Reading => self.still_reading(),
             Cmd::Spoken(text) => {
                 let now = Instant::now();
                 let mut spoken = self.state.spoken.lock().unwrap();
@@ -753,12 +810,8 @@ impl Worker {
         if self.state.listen.as_ref().is_some_and(|w| w.is_closed()) {
             self.state.listen = None;
         }
-        if self.state.quiet_listening
-            && self.hearing.state() == State::Listen
-            && self.state.quiet_renewed.elapsed() >= QUIET_RENEW
-        {
-            linger(QUIET_WHILE_LISTENING);
-            self.state.quiet_renewed = Instant::now();
+        if self.hearing.state() == State::Listen && self.state.attended.elapsed() >= QUIET_RENEW {
+            self.attend();
         }
         if self.state.last_audio.elapsed() < MIC_STALL {
             return;

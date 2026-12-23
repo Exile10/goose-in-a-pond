@@ -88,6 +88,9 @@ pub struct EarPart {
 /// Played when the wake word is heard.
 pub type Cue = Arc<dyn Fn() + Send + Sync>;
 
+/// Told, again and again while somebody is being listened to, for how long that may last.
+pub type Attending = Arc<dyn Fn(Duration) + Send + Sync>;
+
 /// Mono f32 at a sample rate, as `pond_audio_out::PlaybackTap` delivers it.
 pub type Tap = Arc<dyn Fn(&[f32], u32) + Send + Sync>;
 
@@ -106,6 +109,7 @@ pub struct EarConfig {
     /// canceller's delay search covers the rest, but only after the stamp, never before.
     pub output_latency_ms: u32,
     pub cue: Option<Cue>,
+    pub attending: Option<Attending>,
     pub audio_level: Option<Arc<ThrottledAudioLevelSink>>,
     /// Voice Match's speaker model (`.vmw`); without it nobody is recognised.
     pub speaker: Option<ModelFile>,
@@ -119,6 +123,7 @@ impl EarConfig {
             prompt: prompt.into(),
             output_latency_ms: 10,
             cue: None,
+            attending: None,
             audio_level: None,
             speaker: None,
         }
@@ -239,6 +244,7 @@ impl EarRig {
             segments,
             latency: (cfg.output_latency_ms as usize) * reference::RATE as usize / 1000,
             cue: cfg.cue,
+            attending: cfg.attending,
             audio_level: cfg.audio_level,
             state: WorkerState::new(spoken.clone()),
         };
@@ -376,9 +382,15 @@ impl EarRig {
 
     async fn transcribe(&self, pcm: Vec<f32>) -> Result<Transcript> {
         let transcriber = self.transcriber.clone();
-        tokio::task::spawn_blocking(move || transcriber.transcribe(&pcm))
-            .await
-            .context("transcription panicked")?
+        let mut reading = tokio::task::spawn_blocking(move || transcriber.transcribe(&pcm));
+        loop {
+            match tokio::time::timeout(STILL_READING_EVERY, &mut reading).await {
+                Ok(read) => return read.context("transcription panicked")?,
+                Err(_) => {
+                    let _ = self.cmds.send(Cmd::Reading);
+                }
+            }
+        }
     }
 
     async fn heard(&self, from: ListenFrom) -> Result<Heard> {
@@ -396,6 +408,9 @@ impl Drop for EarRig {
     }
 }
 
+/// How often the worker is told a request is still being read, well within what one word of it
+/// holds (`QUIET_UNTIL_THE_TURN`).
+const STILL_READING_EVERY: Duration = Duration::from_secs(1);
 /// The wake phrase alone this many times over ends a listen: a second is the person repeating it.
 const WAKE_ALONE_ROUNDS: usize = 2;
 /// How long noise may keep a listen going: the reply's tail, still in the ring when the follow-up
@@ -544,7 +559,12 @@ impl VoiceInput for EarRig {
         let mut begun: Option<Begun> = None;
         match primed {
             // The ear is already endpointing the whole request from the wake's start.
-            Some(Primed::Woke(woke)) if woke.cut => from = ListenFrom::At(woke.start),
+            Some(Primed::Woke(woke)) if woke.cut => {
+                from = ListenFrom::At {
+                    sample: woke.start,
+                    asked: true,
+                }
+            }
             Some(Primed::Woke(woke)) => match self.read(woke.transcript, &woke.pcm).await? {
                 Transcript::Words(raw) => {
                     let command = self.command(&raw);
@@ -561,7 +581,10 @@ impl VoiceInput for EarRig {
                     }
                     // The wake phrase alone: the request comes after it.
                     log_path("wake_phrase_alone", woke.voiced);
-                    from = ListenFrom::At(woke.end);
+                    from = ListenFrom::At {
+                        sample: woke.end,
+                        asked: true,
+                    };
                 }
                 Transcript::NotTranscribed => {
                     if self
@@ -670,7 +693,10 @@ impl VoiceInput for EarRig {
                             return self.give_up("only_noise", None).await;
                         }
                         log_path("too_little_speech", voiced);
-                        from = ListenFrom::At(end);
+                        from = ListenFrom::At {
+                            sample: end,
+                            asked: false,
+                        };
                         continue;
                     }
                     let mut so_far = begun.take().unwrap_or_default();
@@ -720,7 +746,10 @@ impl VoiceInput for EarRig {
                         "ear: only noise or filler hallucination heard, ignored; still listening"
                     );
                 }
-                from = ListenFrom::At(end);
+                from = ListenFrom::At {
+                    sample: end,
+                    asked: !follow_up,
+                };
                 continue;
             }
             let is_echo = self.spoken.lock().unwrap().echo_of(&cleaned).is_some()

@@ -21,7 +21,7 @@ use crate::voice_models::WhisperModel;
 const IDLE: Duration = Duration::from_secs(5);
 const REAP_EVERY: Duration = Duration::from_secs(2);
 /// The full model (about 330 MB on the Jetson) loads only with this much available; below it, a
-/// transcription uses the wake-only copy instead. Loading it beside a room conversation, the
+/// transcription uses tiny.en instead. Loading it beside a room conversation, the
 /// encoder and Kokoro ran the 8 GB board out of memory.
 const FULL_NEEDS_AVAILABLE_MB: u64 = 700;
 
@@ -154,7 +154,7 @@ impl ServeWhisper {
     }
 
     /// tiny.en while the chat model hears; otherwise the full model when it is loaded or there
-    /// is room for it, else the wake-only copy.
+    /// is room for it, else tiny.en.
     pub fn transcribe_wav(&self, wav: &[u8]) -> Result<String> {
         if self.model_hears() {
             let whisper = match self.tiny_on_disk() {
@@ -167,21 +167,39 @@ impl ServeWhisper {
             self.release_unheld("model_hears");
             return out;
         }
-        let loaded = lock(&self.full)
-            .as_ref()
-            .is_some_and(|h| h.path == self.full_path());
-        let available = available_mb();
-        if loaded || available.is_none_or(|mb| mb >= FULL_NEEDS_AVAILABLE_MB) {
-            return self.full()?.transcribe_wav_bytes(wav);
+        self.full_if_it_fits()?.transcribe_wav_bytes(wav)
+    }
+
+    /// The full model when it is loaded or there is room for it, else tiny.en. Blocking.
+    pub fn full_if_it_fits(&self) -> Result<Arc<WhisperRsInput>> {
+        let (path, which) = self.fits(available_mb());
+        self.hold(&self.full, path, which, WhisperRsInput::new)
+    }
+
+    /// Not the wake-only copy: it reads the first 7.7 s of a request and drops the rest, so
+    /// without tiny.en the full model loads all the same.
+    fn fits(&self, available_mb: Option<u64>) -> (PathBuf, &'static str) {
+        let full = self.full_path();
+        let loaded = lock(&self.full).as_ref().is_some_and(|h| h.path == full);
+        if loaded || available_mb.is_none_or(|mb| mb >= FULL_NEEDS_AVAILABLE_MB) {
+            return (full, "full");
         }
+        let Some(tiny) = self.tiny_on_disk() else {
+            tracing::warn!(
+                available_mb,
+                needs_mb = FULL_NEEDS_AVAILABLE_MB,
+                "loading the full Whisper with little memory left: tiny.en is not on disk"
+            );
+            return (full, "full");
+        };
         tracing::info!(
             target: "giap::trace",
             kind = "whisper_full_skipped",
-            available_mb = available,
+            available_mb,
             needs_mb = FULL_NEEDS_AVAILABLE_MB,
-            "transcribing with the wake-only Whisper: too little memory for the full one"
+            "transcribing with tiny.en: too little memory for the full Whisper"
         );
-        self.wake()?.transcribe_wav_bytes(wav)
+        (tiny, "tiny")
     }
 
     /// The states the loaded models hold, for the room's memory lines.
@@ -316,4 +334,35 @@ fn available_mb() -> Option<u64> {
         .find_map(|l| l.strip_prefix("MemAvailable:"))
         .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
         .map(|kb| kb / 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn short_of_memory_a_request_is_read_by_tiny_and_never_by_the_wake_only_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture = pond_audio::testing::ScriptedCapture::silence(1_000, 20);
+        let (mic, _owner) = pond_audio::spawn(Box::new(capture), 16_000, 1_000, true);
+        let (full, tiny) = (dir.path().join("full.bin"), dir.path().join("tiny.bin"));
+        let speech = ServeWhisper::new(
+            full.clone(),
+            Some(WhisperModel {
+                path: tiny.clone(),
+                download: None,
+            }),
+            dir.path(),
+            mic,
+        );
+        let short = Some(FULL_NEEDS_AVAILABLE_MB - 1);
+        assert_eq!(speech.fits(short), (full.clone(), "full"), "no tiny.en yet");
+        std::fs::write(&tiny, b"tiny").unwrap();
+        assert_eq!(speech.fits(short), (tiny, "tiny"));
+        assert_eq!(
+            speech.fits(Some(FULL_NEEDS_AVAILABLE_MB)),
+            (full.clone(), "full")
+        );
+        assert_eq!(speech.fits(None), (full, "full"));
+    }
 }

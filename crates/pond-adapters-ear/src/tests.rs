@@ -104,6 +104,12 @@ struct Ctl {
     pushed: Arc<AtomicUsize>,
     mic: MicHandle,
     voice: Arc<Mutex<Option<String>>>,
+    /// How often the ear said somebody is being listened to.
+    attended: Arc<AtomicUsize>,
+    /// The longest it said that for, in milliseconds.
+    attended_for: Arc<AtomicUsize>,
+    /// How often it said it for a request still to be read.
+    held_for_a_turn: Arc<AtomicUsize>,
 }
 
 impl Ctl {
@@ -142,6 +148,7 @@ struct Says {
     hears: AtomicBool,
     /// Reads everything even so.
     reads_all: bool,
+    takes: Duration,
     heard: Mutex<Vec<usize>>,
 }
 
@@ -175,6 +182,7 @@ impl Transcriber for Says {
         if self.model_hears() && !self.reads_all {
             return Ok(Transcript::NotTranscribed);
         }
+        std::thread::sleep(self.takes);
         self.scan(pcm)
     }
 
@@ -211,7 +219,21 @@ async fn rig_for(wake: WakeMode, says: Arc<Says>, phrase: &str) -> (Arc<EarRig>,
         voice: voice.clone(),
     };
     let triggers = pond_voice::text::wake_triggers(phrase, &[]);
-    let cfg = EarConfig::new(wake, triggers, format!("say \"{phrase}\""));
+    let mut cfg = EarConfig::new(wake, triggers, format!("say \"{phrase}\""));
+    let attended = Arc::new(AtomicUsize::new(0));
+    let attended_for = Arc::new(AtomicUsize::new(0));
+    let held_for_a_turn = Arc::new(AtomicUsize::new(0));
+    cfg.attending = Some({
+        let (attended, attended_for) = (attended.clone(), attended_for.clone());
+        let held_for_a_turn = held_for_a_turn.clone();
+        Arc::new(move |span: Duration| {
+            attended.fetch_add(1, Ordering::SeqCst);
+            attended_for.fetch_max(span.as_millis() as usize, Ordering::SeqCst);
+            if span == crate::worker::QUIET_UNTIL_THE_TURN {
+                held_for_a_turn.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    });
     let rig = EarRig::with_hearing(cfg, Box::new(fake), mic.clone(), says).unwrap();
     let ctl = Ctl {
         log,
@@ -219,6 +241,9 @@ async fn rig_for(wake: WakeMode, says: Arc<Says>, phrase: &str) -> (Arc<EarRig>,
         pushed,
         mic,
         voice,
+        attended,
+        attended_for,
+        held_for_a_turn,
     };
     ctl.until("two seconds of audio", |_, at| at >= 2 * S).await;
     (rig, ctl)
@@ -1098,6 +1123,66 @@ async fn a_request_after_a_bare_wake_is_recorded_together_with_it() {
     let heard = bounded("the request", listen).await.unwrap().unwrap();
     assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
     assert_eq!(recorded(&rig), to - start, "from the wake to the end");
+}
+
+/// What it says meanwhile, as a reminder, would be heard as the request.
+#[tokio::test]
+async fn the_ear_says_so_for_as_long_as_somebody_is_listened_to() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let told = || ctl.attended.load(Ordering::SeqCst);
+    assert_eq!(told(), 0, "not while it waits for the wake word");
+    let listen = listening(&rig);
+    ctl.until("the ear to say it again", |_, _| told() >= 3)
+        .await;
+    ctl.emit(Event::Silence { t: 0.0 });
+    bounded("the listen", listen).await.unwrap().unwrap();
+    let last = told();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(told(), last, "nor once it is over");
+}
+
+/// Whisper can take longer over a request than the ear's last word on it lasts.
+#[tokio::test]
+async fn a_request_still_being_read_keeps_announcements_waiting_for_its_turn() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let listen = listening(&rig);
+    ctl.until("the listen", |l, _| l.listens.len() == 1).await;
+    let while_listening = ctl.attended_for.load(Ordering::SeqCst);
+    let to = ctl.at();
+    ctl.emit(spoken(to - S, to, S));
+    bounded("the listen", listen).await.unwrap().unwrap();
+    assert!(ctl.attended_for.load(Ordering::SeqCst) > while_listening);
+}
+
+/// Whisper loading and reading a long request can outlast one hold.
+#[tokio::test]
+async fn a_slow_read_goes_on_holding_announcements() {
+    let says = Arc::new(Says {
+        lines: Mutex::new(["what time is it".to_string()].into()),
+        takes: Duration::from_millis(2_500),
+        ..Says::default()
+    });
+    let (rig, ctl) = rig(WakeMode::HeyGoose, says).await;
+    let listen = listening(&rig);
+    ctl.until("the listen", |l, _| l.listens.len() == 1).await;
+    let to = ctl.at();
+    ctl.emit(spoken(to - S, to, S));
+    let heard = bounded("the listen", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some("what time is it"));
+    let held = ctl.held_for_a_turn.load(Ordering::SeqCst);
+    assert!(held >= 3, "once when heard and again each second: {held}");
+}
+
+/// Music comes back between a reply and its follow-up; only a request pauses it again.
+#[test]
+fn only_a_listen_with_a_request_in_it_keeps_music_paused() {
+    use crate::worker::ListenFrom;
+    let at = |asked| ListenFrom::At { sample: 0, asked };
+    assert!(ListenFrom::Since(Instant::now()).has_a_request());
+    assert!(ListenFrom::GoingOn { start: 0, after: 0 }.has_a_request());
+    assert!(at(true).has_a_request());
+    assert!(!at(false).has_a_request());
+    assert!(!ListenFrom::Now.has_a_request());
 }
 
 #[tokio::test]

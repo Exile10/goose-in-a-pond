@@ -150,17 +150,28 @@ context, not Whisper.
 A chat model with an audio encoder hears the recording itself, so the room transcribes nothing: the
 only Whisper left is the one that scans segments for a custom wake phrase. The ear's `Transcriber`
 answers `NotTranscribed` for audio nobody read, which is a different answer from no words
-(`Words("")`). Whether the model hears is asked again for every request (`Transcriber::model_hears`),
-so a chat model changed while the room runs takes effect at the next one: Whisper reads it if the new
-model cannot hear.
+(`Words("")`). Whether the model hears is asked again for every request
+(`Transcriber::model_hears`), so a chat model changed while the room runs takes effect at the next
+one: Whisper reads it if the new model cannot hear, however busy the pond is. The full model loads
+for it only when 700 MB are available, as for `/transcribe`; below that tiny.en reads it, not the
+wake-only copy, which hears only the first 7.7 s. Only the scan for a custom wake phrase waits for a
+quiet pond; the wake itself claims the model for its turn, so a request held to that rule was read
+by nobody.
 
-**What the ear does with an untranscribed wake** (`EarRig::listen`). The endpointer counts the voiced
-time of the request itself, in 32 ms steps: it leaves out the first 300 ms after the wake phrase,
-which is the phrase running on, and anything heard while a sound the pond began during the turn, as
-the wake ping, was playing. Music that was already playing is not held against the person. The wake
-phrase said again within the detector's 2 s cooldown is no second wake, but its speech (one second at
-most) is taken back off the count. That needs the detector to hear the second phrase too; one it
-misses still counts as speech.
+**What the ear does with an untranscribed wake** (`EarRig::listen`). The endpointer counts the
+voiced time of the request itself, in 32 ms steps: it leaves out the first 300 ms after the wake
+phrase, which is the phrase running on, and anything heard in the first 400 ms of a sound the pond
+began during the turn, which is the wake ping. Music that was already playing is not held against
+the person, nor is a sound that lasts longer than a ping. A reminder would be: its echo is speech
+too. So while somebody is listened to, the audio bus keeps announcements waiting and stops one that
+is playing, which picks up again after the turn (`AudioBus::attend`); a pairing code waits to start
+too. Once begun it goes on, and one cut off by the wake ping is read again from its start, all
+within 120 s. Whatever is queued behind either does not wait with it. The 2 s after a reply count as
+listening, since its follow-up starts a moment later. The hold lasts for as long as Whisper is still
+reading the request. Music paused for a request stays paused until the request ends. The wake phrase
+said again within the detector's 2 s cooldown is no second wake, but its speech (one second at most)
+is taken back off the count. That needs the detector to hear the second phrase too; one it misses
+still counts as speech.
 
 | Voiced after the phrase | What happens |
 |---|---|

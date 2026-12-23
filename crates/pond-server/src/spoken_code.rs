@@ -2,10 +2,11 @@
 //! compiled into the binary, since a fresh pond may have no voice downloaded yet.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
+use pond_audio_out::{bus, Claim, Floor};
 use pond_core::models::ports::voice_output::VoiceOutput;
 use pond_core::network::ports::code_announcer::CodeAnnouncer;
 use pond_voice::dsp::{decode_wav, encode_wav_pcm16, f32_to_pcm16};
@@ -30,8 +31,8 @@ const AGAIN_CLIP: &[u8] = include_bytes!("../assets/spoken-code/again.wav");
 const DIGIT_GAP: Duration = Duration::from_millis(300);
 /// Around the two readings, so "once more" reads as a new start.
 const PHRASE_GAP: Duration = Duration::from_millis(700);
-/// How long the clips wait for a turn or another sound to finish.
-const WAIT_FOR_BUS: Duration = Duration::from_secs(30);
+/// How long the code waits to be read whole, behind a turn or somebody being listened to.
+const READ_WITHIN: Duration = Duration::from_secs(120);
 
 /// What the configured voice says. Digits are comma-separated so each is read on its own.
 pub fn spoken_sentence(digits: &str) -> String {
@@ -79,13 +80,23 @@ pub fn clip_sequence(digits: &str) -> Result<Vec<u8>> {
     Ok(encode_wav_pcm16(&f32_to_pcm16(&samples), rate))
 }
 
-/// Plays the clips on the audio bus once nothing else is playing there.
-fn play_on_the_bus(wav: Vec<u8>) -> Result<()> {
-    let clips = decode_wav(&wav).context("the joined spoken-code clips are corrupt")?;
-    let floor = pond_audio_out::bus()
-        .claim(pond_audio_out::Claim::Code, Some(WAIT_FOR_BUS), || true)
-        .context("the speaker stayed busy")?;
-    floor.play(clips.samples, clips.sample_rate, 1.0)
+/// Plays the code on the audio bus once nobody is listened to, and again from its start when it is
+/// cut off: half a code is none.
+fn read_out(deadline: Instant, play: impl Fn(&Floor) -> Result<()>) -> Result<()> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let floor = bus()
+            .claim(Claim::Code, Some(left), || true)
+            .context("the speaker stayed busy")?;
+        play(&floor)?;
+        if floor.keep() {
+            return Ok(());
+        }
+        tracing::info!(
+            kind = "spoken_code_cut_off",
+            "the pairing code was cut off; it will be read again"
+        );
+    }
 }
 
 fn output_device_present() -> bool {
@@ -104,28 +115,44 @@ impl SpeakerCodeAnnouncer {
         Self { tts }
     }
 
-    async fn play_clips(digits: &str) -> Result<()> {
-        let wav = clip_sequence(digits)?;
-        tokio::task::spawn_blocking(move || play_on_the_bus(wav))
-            .await
-            .context("the spoken-code playback task panicked")?
-    }
-}
-
-#[async_trait]
-impl CodeAnnouncer for SpeakerCodeAnnouncer {
-    async fn announce_code(&self, digits: &str) -> Result<()> {
+    /// The code read by the configured voice, else by the bundled clips.
+    async fn reading(&self, digits: &str) -> Result<Vec<u8>> {
         if let Some(tts) = &self.tts {
-            // Words said whole: they queue for the speaker and never cut off a turn.
-            match tts.speak(&spoken_sentence(digits)).await {
-                Ok(()) => return Ok(()),
+            match tts.synthesize(&spoken_sentence(digits)).await {
+                Ok(Some(wav)) => return Ok(wav),
+                Ok(None) => tracing::debug!(
+                    "the voice only speaks for itself; playing the bundled clips for the pairing code"
+                ),
                 Err(error) => tracing::warn!(
                     %error,
                     "the voice could not read the pairing code; playing the bundled clips"
                 ),
             }
         }
-        Self::play_clips(digits).await
+        clip_sequence(digits)
+    }
+}
+
+#[async_trait]
+impl CodeAnnouncer for SpeakerCodeAnnouncer {
+    async fn announce_code(&self, digits: &str) -> Result<()> {
+        let deadline = Instant::now() + READ_WITHIN;
+        // A reply under way needs the voice's engine for its next sentence, and goes first anyway.
+        let mut speaker = bus().subscribe();
+        let _ = tokio::time::timeout(
+            READ_WITHIN,
+            speaker.wait_for(|bus| bus.holder != Some(Claim::Turn)),
+        )
+        .await;
+        let wav = self.reading(digits).await?;
+        let reading = decode_wav(&wav).context("the spoken code's audio is corrupt")?;
+        tokio::task::spawn_blocking(move || {
+            read_out(deadline, |floor| {
+                floor.play(reading.samples.clone(), reading.sample_rate, 1.0)
+            })
+        })
+        .await
+        .context("the spoken-code playback task panicked")?
     }
 
     async fn is_available(&self) -> bool {
@@ -207,15 +234,23 @@ mod tests {
         async fn speak(&self, _text: &str) -> Result<()> {
             anyhow::bail!("no voice")
         }
+
+        async fn synthesize(&self, _text: &str) -> Result<Option<Vec<u8>>> {
+            anyhow::bail!("no voice")
+        }
     }
 
     struct RecordingVoice(std::sync::Mutex<Vec<String>>);
 
     #[async_trait]
     impl VoiceOutput for RecordingVoice {
-        async fn speak(&self, text: &str) -> Result<()> {
+        async fn speak(&self, _text: &str) -> Result<()> {
+            anyhow::bail!("it would start while somebody is listened to")
+        }
+
+        async fn synthesize(&self, text: &str) -> Result<Option<Vec<u8>>> {
             self.0.lock().unwrap().push(text.to_string());
-            Ok(())
+            Ok(Some(b"read by the voice".to_vec()))
         }
     }
 
@@ -223,11 +258,41 @@ mod tests {
     async fn a_working_voice_reads_the_sentence_and_the_clips_stay_unused() {
         let voice = Arc::new(RecordingVoice(Default::default()));
         let announcer = SpeakerCodeAnnouncer::new(Some(voice.clone()));
-        announcer.announce_code("123456").await.unwrap();
+        assert_eq!(
+            announcer.reading("123456").await.unwrap(),
+            b"read by the voice"
+        );
         assert_eq!(
             voice.0.lock().unwrap().as_slice(),
             [spoken_sentence("123456")]
         );
+    }
+
+    #[test]
+    fn a_code_cut_off_by_the_wake_ping_is_read_again() {
+        let readings = std::cell::Cell::new(0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        read_out(deadline, |floor| {
+            readings.set(readings.get() + 1);
+            if readings.get() == 1 {
+                std::thread::spawn(|| drop(bus().claim(Claim::Ping, None, || true)));
+                while floor.keep() {
+                    assert!(Instant::now() < deadline, "the ping never cut in");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(readings.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_voice_that_cannot_read_the_code_leaves_it_to_the_clips() {
+        for tts in [None, Some(Arc::new(FailingVoice) as Arc<dyn VoiceOutput>)] {
+            let read = SpeakerCodeAnnouncer::new(tts).reading("482913").await;
+            assert_eq!(read.unwrap(), clip_sequence("482913").unwrap());
+        }
     }
 
     /// Needs a speaker: `cargo test -p pond-server --bin pond-server spoken_code -- --ignored`.

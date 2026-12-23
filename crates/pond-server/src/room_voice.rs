@@ -145,7 +145,8 @@ struct Inner {
     ear: Mutex<Option<Arc<pond_adapters_ear::EarRig>>>,
     /// Deaf until then, as the ear and the status show it; never persisted.
     paused: Mutex<Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)>>,
-    /// Someone is using the app or sending messages until then, so Whisper stays unloaded.
+    /// Someone is using the app or sending messages until then, so Whisper loads only to read a
+    /// request said to the room.
     app_active_until: Mutex<Option<std::time::Instant>>,
     /// The ear's Whisper prompt: the wake phrase and the members' names, rewritten as they change.
     prompt: voice_rig::WhisperPrompt,
@@ -702,6 +703,65 @@ async fn wait_or_change(enabled: &mut watch::Receiver<bool>, span: Duration) {
     let _ = tokio::time::timeout(span, enabled.changed()).await;
 }
 
+/// The room's Whisper, loaded when it is needed: small while the chat model hears recordings
+/// itself, and scanning no speech for a wake phrase while the pond is busy.
+fn whisper_for_the_room(
+    inner: &Arc<Inner>,
+    speech: &Arc<crate::serve_whisper::ServeWhisper>,
+    model_hears: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> voice_rig::WhisperHandle {
+    voice_rig::WhisperHandle::OnDemand {
+        get: {
+            let speech = speech.clone();
+            let model_hears = model_hears.clone();
+            Arc::new(move || {
+                if model_hears() {
+                    match speech.wake() {
+                        Ok(whisper) => return Ok(whisper),
+                        Err(e) => tracing::warn!(
+                            error = format!("{e:#}"),
+                            "room voice: no wake-only Whisper; using one that reads whole requests"
+                        ),
+                    }
+                }
+                speech.full_if_it_fits()
+            })
+        },
+        // Kept through a change of chat model, to one that may not hear.
+        get_to_keep: {
+            let speech = speech.clone();
+            Arc::new(move || speech.full())
+        },
+        skip_scan: {
+            let inner = Arc::downgrade(inner);
+            let speech = speech.clone();
+            Arc::new(move || {
+                let skip = inner
+                    .upgrade()
+                    .is_some_and(|inner| inner.whisper_busy_or_active());
+                if skip {
+                    speech.release_unheld("busy");
+                }
+                skip
+            })
+        },
+        skip_transcribe: {
+            // Never for a busy pond: the wake's own claim on the model makes it busy, and a request
+            // nobody reads is lost.
+            let speech = speech.clone();
+            let model_hears = model_hears.clone();
+            Arc::new(move || {
+                let hears = model_hears();
+                if hears {
+                    speech.release_unheld("model_hears");
+                }
+                hears
+            })
+        },
+        model_hears,
+    }
+}
+
 async fn run_once(
     inner: &Arc<Inner>,
     settings: &pond_core::user_data::domain::settings::Settings,
@@ -733,56 +793,7 @@ async fn run_once(
         let runtime = tokio::runtime::Handle::current();
         Arc::new(move || runtime.block_on(hearing.model_hears()))
     };
-    let whisper = voice_rig::WhisperHandle::OnDemand {
-        get: {
-            let speech = speech.clone();
-            let model_hears = model_hears.clone();
-            Arc::new(move || {
-                if model_hears() {
-                    match speech.wake() {
-                        Ok(whisper) => return Ok(whisper),
-                        Err(e) => tracing::warn!(
-                            error = format!("{e:#}"),
-                            "room voice: no wake-only Whisper; using the full model"
-                        ),
-                    }
-                }
-                speech.full()
-            })
-        },
-        skip_scan: {
-            let inner = Arc::downgrade(inner);
-            let speech = speech.clone();
-            Arc::new(move || {
-                let skip = inner
-                    .upgrade()
-                    .is_some_and(|inner| inner.whisper_busy_or_active());
-                if skip {
-                    speech.release_unheld("busy");
-                }
-                skip
-            })
-        },
-        skip_transcribe: {
-            let inner = Arc::downgrade(inner);
-            let speech = speech.clone();
-            let model_hears = model_hears.clone();
-            Arc::new(move || {
-                if model_hears() {
-                    speech.release_unheld("model_hears");
-                    return true;
-                }
-                let skip = inner
-                    .upgrade()
-                    .is_some_and(|inner| inner.whisper_busy_or_active());
-                if skip {
-                    speech.release_unheld("busy");
-                }
-                skip
-            })
-        },
-        model_hears,
-    };
+    let whisper = whisper_for_the_room(inner, &speech, model_hears);
     // Its row is made at the first turn: a room switched on and off leaves no empty conversation.
     let session_id = uuid::Uuid::new_v4().to_string();
 
@@ -1154,6 +1165,30 @@ mod tests {
         assert!(room.inner.app_active());
         assert!(room.inner.whisper_busy_or_active());
         assert_eq!(room.status().state, RoomState::Off);
+        room.shutdown().await;
+    }
+
+    /// The wake claims the model for its turn, which makes the pond busy with that very request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_is_read_though_its_own_wake_made_the_pond_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = deps(Arc::new(RunSupervisor::default()));
+        let absent = dir.path().join("absent.bin");
+        let speech =
+            crate::serve_whisper::ServeWhisper::new(absent, None, dir.path(), deps.mic.clone());
+        let room = RoomVoice::start(deps, false, wake());
+        let hears = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let model_hears = {
+            let hears = hears.clone();
+            Arc::new(move || hears.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let whisper = whisper_for_the_room(&room.inner, &speech, model_hears);
+        room.note_user_activity();
+        assert!(room.inner.whisper_busy_or_active());
+        assert!(whisper.should_skip_scan());
+        assert!(!whisper.should_skip_transcribe());
+        hears.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(whisper.should_skip_transcribe());
         room.shutdown().await;
     }
 }
