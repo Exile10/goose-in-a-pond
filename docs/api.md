@@ -382,7 +382,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
-| GET | /devices/self | token | paired device | The caller's device and its member |
+| GET | /devices/self | token | paired device | The caller's device, its member and its role |
 | POST | /devices/{id}/push-token | token | own device | Set the device's push token |
 | DELETE | /devices/{id}/push-token | token | own device | Remove it |
 | GET | /notifications/stream | token | own device | Notifications for one device (SSE) |
@@ -1317,7 +1317,7 @@ itself must keep calling the heartbeat.
 
 | Route | Request | Response |
 |---|---|---|
-| `GET /devices/self` | | `{device_id, profile: {id, display_name} \| null}`; `404` when the request did not come from a paired device, `503` when attribution could not be read |
+| `GET /devices/self` | | `{device_id, profile: {id, display_name} \| null, role}`; `role` is what the permission checks go by: `owner`, `member`, `guest`, `developer`, or `null` for a device linked to nobody in a household of several (alone in one, it is the `owner`); `404` when the request did not come from a paired device, `503` when attribution could not be read |
 | `POST /devices/{id}/push-token` | `{token, platform: "fcm" \| "apns" \| "expo"}` | `{ok}` |
 | `DELETE /devices/{id}/push-token` | | `{ok}` |
 | `GET /devices` | | `{devices: [...]}` |

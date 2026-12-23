@@ -163,7 +163,7 @@ impl DeviceControlMcpServer {
         if allowed {
             None
         } else {
-            Some(guidance(format!(
+            Some(not_done(format!(
                 "'{device_id}' isn't in a room guests can use here."
             )))
         }
@@ -200,7 +200,7 @@ impl DeviceControlMcpServer {
         match may_control_device(role, device_id, &allowed, guest_until, chrono::Utc::now()) {
             PermissionDecision::Allowed => None,
             PermissionDecision::Denied { reason, .. } => {
-                Some(guidance(self.named_denial(reason).await))
+                Some(not_done(self.named_denial(reason).await))
             }
         }
     }
@@ -312,7 +312,7 @@ impl DeviceControlMcpServer {
             Err(e) => {
                 tracing::warn!(error = %e, tool, "device list unavailable");
                 if held_to_guest_devices(scope, role) {
-                    return Err(guidance(DEVICES_UNCHECKED.to_string()));
+                    return Err(not_done(DEVICES_UNCHECKED.to_string()));
                 }
                 Ok(reference.to_string())
             }
@@ -705,7 +705,7 @@ impl DeviceControlMcpServer {
                 // Registry down: pass the reference through; a backend may still understand it.
                 tracing::warn!(error = %e, "device resolution unavailable; using raw id");
                 if held_to_guest_devices(scope, role) {
-                    return Ok(guidance(DEVICES_UNCHECKED.to_string()));
+                    return Ok(not_done(DEVICES_UNCHECKED.to_string()));
                 }
                 device_id.to_string()
             }
@@ -739,7 +739,7 @@ impl DeviceControlMcpServer {
                     requested.on = Some(on);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set power on '{device_id}': {e}"
                     )))
                 }
@@ -753,7 +753,7 @@ impl DeviceControlMcpServer {
                     requested.brightness = Some(pct);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set brightness on '{device_id}': {e}"
                     )))
                 }
@@ -766,7 +766,7 @@ impl DeviceControlMcpServer {
                     requested.target_temp = Some(t);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set temperature on '{device_id}': {e}"
                     )))
                 }
@@ -778,11 +778,7 @@ impl DeviceControlMcpServer {
                     applied.push(format!("locked={locked}"));
                     requested.locked = Some(locked);
                 }
-                Err(e) => {
-                    return Ok(device_failed(format!(
-                        "Couldn't (un)lock '{device_id}': {e}"
-                    )))
-                }
+                Err(e) => return Ok(not_done(format!("Couldn't (un)lock '{device_id}': {e}"))),
             }
         }
         if let Some(open) = p.valve {
@@ -793,9 +789,7 @@ impl DeviceControlMcpServer {
                 }
                 Err(e) => {
                     let asked = if open { "open" } else { "close" };
-                    return Ok(device_failed(format!(
-                        "Couldn't {asked} '{device_id}': {e}"
-                    )));
+                    return Ok(not_done(format!("Couldn't {asked} '{device_id}': {e}")));
                 }
             }
         }
@@ -810,7 +804,7 @@ impl DeviceControlMcpServer {
                     requested.saturation = Some(sat);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set colour on '{device_id}': {e}"
                     )))
                 }
@@ -824,7 +818,7 @@ impl DeviceControlMcpServer {
                     requested.volume = Some(pct);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set volume on '{device_id}': {e}"
                     )))
                 }
@@ -838,7 +832,7 @@ impl DeviceControlMcpServer {
                     requested.color_temp = Some(kelvin);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set colour temperature on '{device_id}': {e}"
                     )))
                 }
@@ -852,7 +846,7 @@ impl DeviceControlMcpServer {
                     requested.fan_speed = Some(pct);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set fan speed on '{device_id}': {e}"
                     )))
                 }
@@ -865,7 +859,7 @@ impl DeviceControlMcpServer {
                     requested.fan_mode = Some(mode.to_string());
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set fan mode on '{device_id}': {e}"
                     )))
                 }
@@ -895,7 +889,7 @@ impl DeviceControlMcpServer {
                     }
                 },
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set {setting} on '{device_id}': {e}"
                     )))
                 }
@@ -912,11 +906,7 @@ impl DeviceControlMcpServer {
                         OperationNote::Missed(text) => notes.push(text),
                     }
                 }
-                Err(e) => {
-                    return Ok(device_failed(format!(
-                        "Couldn't {operation} '{device_id}': {e}"
-                    )))
-                }
+                Err(e) => return Ok(not_done(format!("Couldn't {operation} '{device_id}': {e}"))),
             }
         }
         if let Some(open) = p.tilt {
@@ -926,7 +916,7 @@ impl DeviceControlMcpServer {
                     applied.push(format!("tilt={pct}% open"));
                     requested.tilt = Some(pct);
                 }
-                Err(e) => return Ok(device_failed(format!("Couldn't tilt '{device_id}': {e}"))),
+                Err(e) => return Ok(not_done(format!("Couldn't tilt '{device_id}': {e}"))),
             }
         }
 
@@ -938,7 +928,7 @@ impl DeviceControlMcpServer {
                     requested.position = Some(pct);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set position on '{device_id}': {e}"
                     )))
                 }
@@ -1166,9 +1156,10 @@ fn guidance(msg: String) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(msg)])
 }
 
-/// A command the device refused or never got: no other tool can fix it (the MCP server standard's
-/// error case), and `/tools/invoke` keeps no reply for it, so a resent tap tries the device again.
-fn device_failed(msg: String) -> CallToolResult {
+/// A command the device refused or never got, or a device this caller may not use: no other tool
+/// can fix it (the MCP server standard's error case), a phone's switch can tell it from success,
+/// and `/tools/invoke` keeps no reply for it, so a resent tap tries the device again.
+fn not_done(msg: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(msg)])
 }
 
@@ -2048,6 +2039,7 @@ mod tests {
             text.contains("isn't in a room guests can use"),
             "expected a denial, got: {text}"
         );
+        assert_eq!(result.is_error, Some(true), "a switch reads this: {text}");
     }
 
     fn meta_for(session: &str) -> RequestMetaObject {

@@ -6584,13 +6584,14 @@ async fn announce_device_removed(state: &Arc<AppState>, name: String, actor: Opt
     };
 }
 
-/// `GET /api/v1/devices/self` -- the caller's own device and the member it's attributed to.
+/// `GET /api/v1/devices/self` -- the caller's own device, the member it's attributed to and the
+/// role the permission checks give it, so an app can leave out what would be refused.
 /// Display only; not on `GET /devices`, which would leak the whole device-to-member map.
 async fn device_self(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
 ) -> (StatusCode, Json<Value>) {
-    let device = proven_device(principal.as_ref());
+    let device = proven_device(caller.principal());
     let Some(device_id) = device.id().map(str::to_owned) else {
         return (
             StatusCode::NOT_FOUND,
@@ -6604,26 +6605,31 @@ async fn device_self(
             Json(json!({"error": "could not read which household member this device belongs to"})),
         )
     };
+    let unclaimed = || async {
+        let role = crate::member_access::caller_role(&state, &caller).await;
+        (
+            StatusCode::OK,
+            Json(json!({"device_id": device_id, "profile": null, "role": role})),
+        )
+    };
     match device.rung(device_attribution(&state).device_profile(&device_id).await) {
         DeviceRung::Member(profile_id) => match state.profile_repo.get(&profile_id).await {
-            Ok(Some(member)) => (
-                StatusCode::OK,
-                Json(json!({
-                    "device_id": device_id,
-                    "profile": {"display_name": member.display_name, "id": member.id},
-                })),
-            ),
+            Ok(Some(member)) => {
+                let role = crate::pairing_lock::seated_role(&state, &member.id, member.role).await;
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "device_id": device_id,
+                        "profile": {"display_name": member.display_name, "id": member.id},
+                        "role": role,
+                    })),
+                )
+            }
             // A member deleted mid-read (ON DELETE SET NULL): the device is now unclaimed.
-            Ok(None) => (
-                StatusCode::OK,
-                Json(json!({"device_id": device_id, "profile": null})),
-            ),
+            Ok(None) => unclaimed().await,
             Err(e) => unreadable(format!("{e:#}")),
         },
-        DeviceRung::Unattributed => (
-            StatusCode::OK,
-            Json(json!({"device_id": device_id, "profile": null})),
-        ),
+        DeviceRung::Unattributed => unclaimed().await,
         // Only for a device with no id, handled above; listed since the match has no wildcard.
         DeviceRung::NoDevice => (
             StatusCode::NOT_FOUND,
