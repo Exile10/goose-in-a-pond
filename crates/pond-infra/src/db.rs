@@ -59,6 +59,7 @@ impl Database {
         "context_items",
         "context_sources",
         "deliverables",
+        "device_link_requests",
         "devices",
         "dont_list",
         "drafts",
