@@ -1,9 +1,12 @@
+use crate::models::domain::audio_input::is_wordless;
 use crate::models::domain::message::{ChatMessage, Role, ToolCallRecord};
 use crate::models::ports::agent::Agent;
 use crate::models::ports::interrupt::InterruptWatch;
 use crate::models::ports::provider::LlmProvider;
 use crate::models::ports::speech_energy::{MicHold, SpeechEnergy};
-use crate::models::ports::voice_input::{ModelHears, SpeculativeSignal, VoiceInput};
+use crate::models::ports::voice_input::{
+    HeardAudio, ModelHears, SpeculativeSignal, VoiceInput, UNWORDED_SPEECH,
+};
 use crate::models::ports::voice_output::VoiceOutput;
 use crate::models::ports::wake_word::{StreamingWakeWordDetector, WakeWordActivation};
 use crate::models::services::instant_activation::InstantActivation;
@@ -464,9 +467,19 @@ struct TurnOutcome {
     usage: Option<crate::models::ports::provider::UsageStats>,
     stats: Option<crate::shared::domain::turn_stats::TurnStats>,
     total_latency_ms: u64,
+    /// The model called a tool, so it made something of what it was asked.
+    used_tool: bool,
     /// Set when the user spoke over the reply, which ended it unfinished.
     barged_in: Option<BargedIn>,
 }
+
+/// A wordless follow-up with less speech than this may be noise, or too little to understand.
+const CLEAR_SPEECH_MS: u32 = 600;
+/// Wordless follow-ups in a row, with no tool called, after which the wake word is needed again:
+/// one when it may be noise, and more when it is long enough to be a person. A television is as
+/// long, so there is an end to those too.
+const DOUBTFUL_FOLLOW_UPS: u32 = 1;
+const WORDLESS_FOLLOW_UPS: u32 = 3;
 
 /// The user talked over the reply.
 #[derive(Debug)]
@@ -836,20 +849,23 @@ impl ChatService {
     /// transcript rides along only as `heard_as`, for memory recall and tool choice.
     async fn heard_audio_for_turn(
         &self,
-        wav: Option<Vec<u8>>,
+        heard: Option<HeardAudio>,
         transcript: &str,
     ) -> Vec<crate::models::domain::message::AudioAttachment> {
         use base64::Engine as _;
-        let (Some(wav), Some(hearing)) = (wav, &self.model_hearing) else {
+        let (Some(HeardAudio { wav, voiced_ms }), Some(hearing)) = (heard, &self.model_hearing)
+        else {
             return Vec::new();
         };
-        if !hearing.model_hears().await || !hearing.room_to_hear().await {
+        if !hearing.model_hears().await {
             return Vec::new();
         }
         tracing::info!(
             target: "giap::trace",
             kind = "voice_turn_heard",
             seconds = wav.len().saturating_sub(44) as f64 / 32_000.0,
+            voiced_ms,
+            worded = transcript != UNWORDED_SPEECH,
             "the model hears this voice turn's recording"
         );
         vec![crate::models::domain::message::AudioAttachment {
@@ -858,7 +874,7 @@ impl ChatService {
             name: None,
             // Words the transcriber could not make are no query for memory recall or tool choice.
             heard_as: Some(match transcript {
-                crate::models::ports::voice_input::UNWORDED_SPEECH => String::new(),
+                UNWORDED_SPEECH => String::new(),
                 words => words.to_string(),
             }),
         }]
@@ -1132,7 +1148,10 @@ impl ChatService {
             _ => return,
         };
 
-        let context = format!("User: {}\nAssistant: {}", user_text, assistant_text);
+        let context = match is_wordless(user_text) {
+            true => format!("Assistant: {assistant_text}"),
+            false => format!("User: {user_text}\nAssistant: {assistant_text}"),
+        };
         let messages = vec![ChatMessage::user(&context)];
 
         match provider.complete(TITLE_SYSTEM_PROMPT, messages).await {
@@ -1366,7 +1385,8 @@ impl ChatService {
         }
     }
 
-    /// Best-effort: title an untitled session from its first user message, without an LLM.
+    /// Best-effort: title an untitled session from its first user message with words in it,
+    /// without an LLM.
     async fn ensure_session_title(&self) {
         // A missing session counts as untitled; the update is a no-op for it.
         if let Ok(session) = self.session_storage.get_session(&self.session_id()).await {
@@ -1382,7 +1402,7 @@ impl ChatService {
         {
             Ok(msgs) => msgs
                 .into_iter()
-                .find(|m| m.message.role == Role::User)
+                .find(|m| m.message.role == Role::User && !is_wordless(&m.message.content))
                 .map(|m| m.message.content),
             Err(_) => None,
         };
@@ -1515,6 +1535,7 @@ impl ChatService {
         let mut turn_usage: Option<crate::models::ports::provider::UsageStats> = None;
         let mut turn_stats: Option<crate::shared::domain::turn_stats::TurnStats> = None;
         let mut full_text = String::new();
+        let mut used_tool = false;
         let mut splitter = ReplySplitter::new();
         let mut spoken_first = false;
         let mut barge_in: Option<BargeInWatch> = None;
@@ -1550,6 +1571,7 @@ impl ChatService {
                 };
                 match event_result? {
                 AgentStreamEvent::ToolCall { id, tool, .. } => {
+                    used_tool = true;
                     // Shown, not spoken: the working tone covers tool use, and keeps playing.
                     self.emit_event(WorkflowEvent::ToolCall {
                         tool: tool.clone(),
@@ -1706,6 +1728,7 @@ impl ChatService {
             usage: turn_usage,
             stats: turn_stats,
             total_latency_ms: fired_at.elapsed().as_millis() as u64,
+            used_tool,
             barged_in,
         })
     }
@@ -1981,6 +2004,9 @@ impl ChatService {
         // Text captured by a wake-word interrupt; the next iteration skips listening for it.
         let mut pending_input: Option<String> = None;
 
+        // Follow-ups in a row, since the last wake, that nothing shows were understood.
+        let mut unheard_follow_ups = 0;
+
         // The assistant's last spoken reply; used to ignore its own echo if heard back.
         let mut last_spoken: Option<String> = None;
 
@@ -2021,6 +2047,7 @@ impl ChatService {
             // Subscribed before listening: a speculative reply can start speaking, and be
             // interrupted, while the listen is still running.
             let interrupted_while_listening = self.interrupt_signal();
+            let follow_up = !first_turn && pending_input.is_none();
 
             // `speculative`: a (provisional transcript, job) already streaming a reply.
             let (input, speculative) = if let Some(text) = pending_input.take() {
@@ -2132,7 +2159,10 @@ impl ChatService {
                 }
                 Some(text) => {
                     // A turn opened by the wake word is a new request, however its words compare.
-                    let echo_of = last_spoken.as_ref().filter(|_| !first_turn);
+                    // The mark of a recording is no words, so it echoes nothing.
+                    let echo_of = last_spoken
+                        .as_ref()
+                        .filter(|_| !first_turn && text != UNWORDED_SPEECH);
                     if let Some(spoken) = echo_of {
                         if pond_voice::text::is_echo_transcript(&text, spoken) {
                             tracing::info!(
@@ -2184,19 +2214,14 @@ impl ChatService {
                 VoiceCommand::Normal => {}
             }
 
-            // Conversation is active — subsequent turns skip the wake word
-            first_turn = false;
-
-            // NDJSON `transcript` before the LLM starts; `UserInput` is kept for the tracing hook.
-            self.emit_event(WorkflowEvent::Transcript {
-                text: input.clone(),
-            });
-            self.emit_event(WorkflowEvent::UserInput(input.clone()));
+            let unworded = input == UNWORDED_SPEECH;
 
             // ── Phantom-turn gate ───────────────────────────────────────────
             // Reuse the speculative job only if its transcript matches: one persisted turn each.
             let reusable_speculative = match speculative {
-                Some((spec_transcript, handle)) if spec_transcript == input => Some(handle),
+                Some((spec_transcript, handle)) if spec_transcript == input && !unworded => {
+                    Some(handle)
+                }
                 Some((_, handle)) => {
                     // Mismatch: abort and silence the job; nothing was persisted.
                     handle.abort();
@@ -2206,6 +2231,35 @@ impl ChatService {
                 }
                 None => None,
             };
+
+            // Taken every turn, so a recording never rides a later turn than its own.
+            let heard_audio = self.voice_input.take_heard_audio();
+            let voiced_ms = heard_audio.as_ref().and_then(|heard| heard.voiced_ms);
+            let audio = match reusable_speculative {
+                Some(_) => Vec::new(),
+                None => self.heard_audio_for_turn(heard_audio, &input).await,
+            };
+            if unworded && audio.is_empty() {
+                // Neither words nor a recording: there is nothing to ask the model.
+                tracing::warn!(
+                    target: "giap::trace",
+                    kind = "voice_turn_unheard",
+                    voiced_ms,
+                    "speech nobody worded has no model to hear it; no turn is made"
+                );
+                diag!("  nothing heard");
+                first_turn = true;
+                continue;
+            }
+
+            // Conversation is active — subsequent turns skip the wake word
+            first_turn = false;
+
+            // NDJSON `transcript` before the LLM starts; `UserInput` is kept for the tracing hook.
+            self.emit_event(WorkflowEvent::Transcript {
+                text: input.clone(),
+            });
+            self.emit_event(WorkflowEvent::UserInput(input.clone()));
 
             // Only a reused reply was audible during the listen; otherwise an Interrupt then was idle.
             let interrupted = if reusable_speculative.is_some() {
@@ -2225,16 +2279,11 @@ impl ChatService {
             }
 
             let input_for_task = input.clone();
-            // Taken every turn, so a recording never rides a later turn than its own.
-            let heard_audio = self.voice_input.take_heard_audio();
             let chat_handle = reusable_speculative.unwrap_or_else(|| {
                 let svc = self.clone();
                 let msg = input_for_task;
                 let fired_at = std::time::Instant::now();
-                tokio::spawn(async move {
-                    let audio = svc.heard_audio_for_turn(heard_audio, &msg).await;
-                    svc.stream_response_heard(msg, audio, fired_at).await
-                })
+                tokio::spawn(async move { svc.stream_response_heard(msg, audio, fired_at).await })
             });
 
             // ── InstantActivation race guard ─────────────────────────────────
@@ -2308,19 +2357,33 @@ impl ChatService {
                 }
                 Raced::Turn(chat_result) => {
                     let mut asked = false;
+                    let mut used_tool = false;
                     if let Ok(Ok(outcome)) = &chat_result {
                         last_spoken = Some(outcome.text.clone());
                         asked = pond_voice::text::asks_for_an_answer(&outcome.text);
+                        used_tool = outcome.used_tool;
                     }
+                    unheard_follow_ups = match follow_up && unworded && !used_tool {
+                        true => unheard_follow_ups + 1,
+                        false => 0,
+                    };
+                    let most = match voiced_ms.is_some_and(|voiced| voiced < CLEAR_SPEECH_MS) {
+                        true => DOUBTFUL_FOLLOW_UPS,
+                        false => WORDLESS_FOLLOW_UPS,
+                    };
                     let kept = self.finalize_confirmed_turn(chat_result, &input).await;
+                    // A room keeps talking after a reply; only an asked question expects an answer,
+                    // and noise answers every "say it again?" until something stops asking.
+                    let listening = kept && asked && unheard_follow_ups < most;
                     tracing::info!(
                         target: "giap::trace",
                         kind = "voice_follow_up",
-                        listening = kept && asked,
+                        listening,
+                        asked,
+                        unheard_follow_ups,
                         "after a reply, the next listen needs the wake word unless the reply asked"
                     );
-                    // A room keeps talking after a reply; only an asked question expects an answer.
-                    first_turn = !(kept && asked);
+                    first_turn = !listening;
                 }
                 Raced::Stop(reason) => {
                     self.abandon_turn(&chat_handle);
@@ -3782,23 +3845,236 @@ mod tests {
             self.lines.listen().await
         }
 
-        fn take_heard_audio(&self) -> Option<Vec<u8>> {
-            self.wav.lock().unwrap().take()
+        fn take_heard_audio(&self) -> Option<HeardAudio> {
+            let wav = self.wav.lock().unwrap().take()?;
+            Some(HeardAudio {
+                wav,
+                voiced_ms: None,
+            })
         }
     }
 
-    /// Whether the model hears, and whether its encoder has room this turn.
-    struct Hears(bool, bool);
+    /// Whether the model hears.
+    struct Hears(bool);
 
     #[async_trait::async_trait]
     impl ModelHears for Hears {
         async fn model_hears(&self) -> bool {
             self.0
         }
+    }
 
-        async fn room_to_hear(&self) -> bool {
-            self.1
+    /// Hears one unworded recording for each length of speech scripted, then nothing more.
+    struct Unworded(std::sync::Mutex<std::collections::VecDeque<u32>>, bool);
+
+    impl Unworded {
+        /// Each recording is kept, as the ear does.
+        fn recorded(voiced_ms: &[u32]) -> Arc<Self> {
+            Arc::new(Self(
+                std::sync::Mutex::new(voiced_ms.iter().copied().collect()),
+                true,
+            ))
         }
+
+        fn lost(voiced_ms: &[u32]) -> Arc<Self> {
+            Arc::new(Self(
+                std::sync::Mutex::new(voiced_ms.iter().copied().collect()),
+                false,
+            ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VoiceInput for Unworded {
+        async fn listen(&self) -> Result<Option<String>> {
+            let more = !self.0.lock().unwrap().is_empty();
+            Ok(more.then(|| UNWORDED_SPEECH.to_string()))
+        }
+
+        fn take_heard_audio(&self) -> Option<HeardAudio> {
+            let voiced_ms = self.0.lock().unwrap().pop_front()?;
+            self.1.then(|| HeardAudio {
+                wav: b"RIFF".to_vec(),
+                voiced_ms: Some(voiced_ms),
+            })
+        }
+    }
+
+    /// Answers every turn with a question, as a model does that could not make a recording out.
+    #[derive(Default)]
+    struct AsksAgain {
+        requests: std::sync::Mutex<Vec<AgentRequest>>,
+        uses_a_tool: bool,
+    }
+
+    const SAY_IT_AGAIN: &str = "I could not make out that voice note. Could you say it again?";
+
+    #[async_trait::async_trait]
+    impl Agent for AsksAgain {
+        async fn chat(
+            &self,
+            _request: AgentRequest,
+        ) -> Result<crate::shared::domain::agent::AgentResponse> {
+            unreachable!("the voice loop streams")
+        }
+
+        async fn chat_stream(
+            &self,
+            request: AgentRequest,
+        ) -> Result<futures::stream::BoxStream<'static, Result<AgentStreamEvent>>> {
+            let done = AgentStreamEvent::Done {
+                session_id: request.session_id.clone(),
+                model_role: request.model_role.clone(),
+                usage: None,
+                stats: None,
+            };
+            self.requests.lock().unwrap().push(request);
+            let mut events = Vec::new();
+            if self.uses_a_tool {
+                events.push(AgentStreamEvent::ToolCall {
+                    id: "1".to_string(),
+                    tool: "giap-devices__turn_off".to_string(),
+                    input: None,
+                });
+            }
+            events.push(AgentStreamEvent::Text {
+                content: SAY_IT_AGAIN.to_string(),
+            });
+            events.push(done);
+            Ok(futures::stream::iter(events.into_iter().map(Ok)).boxed())
+        }
+    }
+
+    /// Runs the loop over `input` and marks each wait for the wake word and each turn. A follow-up
+    /// that hears nothing more ends on one last wait.
+    async fn unworded_marks(
+        input: Arc<Unworded>,
+        agent: Arc<AsksAgain>,
+        hears: bool,
+    ) -> (Vec<&'static str>, Vec<SessionMessage>) {
+        let storage = Arc::new(InMemorySessionStorage::new());
+        storage
+            .create_session("unworded".to_string())
+            .await
+            .unwrap();
+        let collector = EventCollector::default();
+        let svc = ChatService::new(agent, "unworded".to_string(), storage.clone())
+            .with_voice_input(input)
+            .with_voice_output(Arc::new(CapturingSpeak::default()))
+            .with_model_hearing(Arc::new(Hears(hears)))
+            .with_event_sink(collector.sink());
+        run_bounded(&svc).await.unwrap();
+        let marks = collector
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                WorkflowEvent::StateChanged {
+                    state: WorkflowState::Wait,
+                } => Some("wait"),
+                WorkflowEvent::Transcript { .. } => Some("turn"),
+                _ => None,
+            })
+            .collect();
+        (marks, storage.get_messages("unworded").await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_second_unheard_follow_up_in_a_row_needs_the_wake_word() {
+        let (marks, _) = unworded_marks(Unworded::recorded(&[300; 5]), Arc::default(), true).await;
+        assert_eq!(
+            marks,
+            ["wait", "turn", "turn", "wait", "turn", "turn", "wait", "turn", "wait"],
+            "one doubtful follow-up is taken; the next needs the wake word"
+        );
+    }
+
+    /// A television is as long as a person, and the model asks it to say that again every time.
+    #[tokio::test]
+    async fn long_speech_nothing_comes_of_cannot_keep_the_mic_open_for_ever() {
+        let (marks, _) = unworded_marks(Unworded::recorded(&[3000; 6]), Arc::default(), true).await;
+        assert_eq!(
+            marks,
+            ["wait", "turn", "turn", "turn", "turn", "wait", "turn", "turn", "wait"],
+            "three follow-ups after the wake, then the wake word"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conversation_the_model_follows_keeps_its_follow_ups() {
+        let long = Unworded::recorded(&[900, 900, 900]);
+        let (marks, _) = unworded_marks(long, Arc::default(), true).await;
+        assert_eq!(
+            marks,
+            ["wait", "turn", "turn", "turn", "wait"],
+            "clear answers are taken with no wake word between them"
+        );
+
+        let acting = Arc::new(AsksAgain {
+            uses_a_tool: true,
+            ..AsksAgain::default()
+        });
+        let mixed = Unworded::recorded(&[300, 300, 3000, 3000, 3000, 3000, 300]);
+        let (marks, _) = unworded_marks(mixed, acting, true).await;
+        assert_eq!(
+            marks,
+            ["wait", "turn", "turn", "turn", "turn", "turn", "turn", "turn", "wait"],
+            "what the model acted on was understood, a short yes too"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unworded_turn_is_its_recording_to_the_model_and_a_voice_note_in_the_history() {
+        let agent = Arc::new(AsksAgain::default());
+        let (_, rows) = unworded_marks(Unworded::recorded(&[900, 900]), agent.clone(), true).await;
+        for request in agent.requests.lock().unwrap().iter() {
+            assert_eq!(request.message, "");
+            assert_eq!(request.audio.len(), 1);
+            assert_eq!(request.audio[0].heard_as.as_deref(), Some(""));
+        }
+        let said: Vec<&str> = rows
+            .iter()
+            .filter(|m| m.message.role == Role::User)
+            .map(|m| m.message.content.as_str())
+            .collect();
+        assert_eq!(said, ["[Voice note]"; 2]);
+    }
+
+    #[tokio::test]
+    async fn speech_with_neither_words_nor_a_way_to_hear_it_is_no_turn() {
+        for (input, hears) in [
+            (Unworded::lost(&[900]), true),
+            (Unworded::recorded(&[900]), false),
+        ] {
+            let agent = Arc::new(AsksAgain::default());
+            let (marks, rows) = unworded_marks(input, agent.clone(), hears).await;
+            assert_eq!(
+                marks,
+                ["wait", "wait"],
+                "back to the wake word, with no turn"
+            );
+            assert!(agent.requests.lock().unwrap().is_empty());
+            assert!(rows.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_is_titled_by_its_first_words_not_by_a_recording() {
+        let storage = Arc::new(InMemorySessionStorage::new());
+        storage.create_session("s".to_string()).await.unwrap();
+        let svc = ChatService::new(Arc::new(MockAgent::new()), "s".to_string(), storage.clone());
+        let title = || async { storage.get_session("s").await.unwrap().title };
+        for mark in ["[Voice note]", "[spoken]"] {
+            svc.persist_user_message(mark).await.unwrap();
+            svc.ensure_session_title().await;
+            assert_eq!(title().await, None, "{mark} is no title");
+        }
+        svc.persist_user_message("water the plants on Friday")
+            .await
+            .unwrap();
+        svc.ensure_session_title().await;
+        assert_eq!(title().await.as_deref(), Some("water the plants on Friday"));
     }
 
     async fn voice_turn_request(hears: Hears, wav: &[u8]) -> AgentRequest {
@@ -3882,7 +4158,7 @@ mod tests {
         use base64::Engine as _;
         let wav = b"RIFF\x24\x00\x00\x00WAVE".to_vec();
 
-        let heard = voice_turn_request(Hears(true, true), &wav).await;
+        let heard = voice_turn_request(Hears(true), &wav).await;
         assert_eq!(heard.message, "", "the model goes by the recording");
         assert_eq!(heard.message_or_heard(), "what time is it");
         assert_eq!(heard.audio.len(), 1);
@@ -3895,18 +4171,11 @@ mod tests {
             wav
         );
 
-        let unheard = voice_turn_request(Hears(false, true), &wav).await;
+        let unheard = voice_turn_request(Hears(false), &wav).await;
         assert_eq!(unheard.message, "what time is it");
         assert!(
             unheard.audio.is_empty(),
             "a model that cannot hear gets the text alone"
-        );
-
-        let no_room = voice_turn_request(Hears(true, false), &wav).await;
-        assert_eq!(no_room.message, "what time is it");
-        assert!(
-            no_room.audio.is_empty(),
-            "a turn the encoder has no memory for goes as words"
         );
     }
 
@@ -4164,6 +4433,7 @@ mod tests {
                     usage: None,
                     stats: None,
                     total_latency_ms: 0,
+                    used_tool: false,
                     barged_in: None,
                 })),
                 "what is the answer",

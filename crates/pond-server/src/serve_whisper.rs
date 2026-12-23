@@ -162,6 +162,8 @@ impl ServeWhisper {
                 None => self.wake()?,
             };
             let out = whisper.transcribe_wav_bytes(wav);
+            // A model still held here would not be released.
+            drop(whisper);
             self.release_unheld("model_hears");
             return out;
         }

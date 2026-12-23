@@ -9,6 +9,9 @@ pub trait Hearing: Send {
     fn play(&mut self, at: usize, pcm: &[f32]);
     fn set_state(&mut self, to: State) -> Option<Event>;
     fn listen(&mut self, start: usize) -> Option<Event>;
+    /// Go on with a request that began at `start` and already holds `voiced` samples of speech;
+    /// the wait for more counts from `from`.
+    fn listen_on(&mut self, start: usize, from: usize, voiced: usize) -> Option<Event>;
     /// Echo-cancelled audio between absolute samples.
     fn audio(&self, start: usize, end: usize, out: &mut Vec<f32>);
     fn state(&self) -> State;
@@ -39,6 +42,10 @@ impl Hearing for Ear {
 
     fn listen(&mut self, start: usize) -> Option<Event> {
         Ear::listen(self, start)
+    }
+
+    fn listen_on(&mut self, start: usize, from: usize, voiced: usize) -> Option<Event> {
+        Ear::listen_on(self, start, from, voiced)
     }
 
     fn audio(&self, start: usize, end: usize, out: &mut Vec<f32>) {

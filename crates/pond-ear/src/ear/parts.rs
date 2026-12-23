@@ -60,7 +60,7 @@ pub struct WakeCnn {
     seg: Vec<f32>,
     pub threshold: f32,
     pub cooldown_s: f32,
-    cooldown_until: usize,
+    crossings: Crossings,
     pub ns: u64,
     pub calls: u64,
 }
@@ -70,6 +70,48 @@ pub struct Hop {
     pub p: f32,
     /// The wake segment (absolute samples) when this hop is a trigger.
     pub trigger: Option<(usize, usize)>,
+    /// Where the phrase ends (absolute sample) when it was said again inside the cooldown.
+    pub again: Option<usize>,
+}
+
+/// Frames before another phrase can have been said: the shortest "hey goose" is about 0.5 s.
+const PHRASE_FRAMES: usize = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crossing {
+    Wake,
+    /// The phrase again inside the cooldown, which is no second wake.
+    Again,
+}
+
+/// Which hops over the threshold are a phrase of their own: one phrase keeps the score up for
+/// several hops, so another needs the score to have fallen and time to have been said.
+#[derive(Default)]
+struct Crossings {
+    cooldown_until: usize,
+    heard_at: usize,
+    fell: bool,
+}
+
+impl Crossings {
+    /// One hop at frame count `n`.
+    fn step(&mut self, n: usize, above: bool, cooldown: usize) -> Option<Crossing> {
+        if !above {
+            self.fell = true;
+            return None;
+        }
+        let crossing = if n >= self.cooldown_until {
+            self.cooldown_until = n + cooldown;
+            Crossing::Wake
+        } else if self.fell && n >= self.heard_at + PHRASE_FRAMES {
+            Crossing::Again
+        } else {
+            return None;
+        };
+        self.heard_at = n;
+        self.fell = false;
+        Some(crossing)
+    }
 }
 
 impl WakeCnn {
@@ -88,14 +130,14 @@ impl WakeCnn {
             plan,
             threshold,
             cooldown_s: 2.0,
-            cooldown_until: 0,
+            crossings: Crossings::default(),
             ns: 0,
             calls: 0,
         })
     }
 
     pub fn reset(&mut self) {
-        self.cooldown_until = 0;
+        self.crossings = Crossings::default();
         self.ns = 0;
         self.calls = 0;
     }
@@ -150,8 +192,9 @@ impl WakeCnn {
         let p = self.score(rung);
         let end = (n - 1) * SHIFT + FRAME;
         let t = end as f64 / 16_000.0;
-        let mut trigger = None;
-        if p >= self.threshold && n >= self.cooldown_until {
+        let (mut trigger, mut again) = (None, None);
+        let cooldown = (self.cooldown_s * 100.0) as usize;
+        if let Some(crossing) = self.crossings.step(n, p >= self.threshold, cooldown) {
             let start = end.saturating_sub(WINDOW_SAMPLES);
             front.audio(start, end, &mut self.seg);
             let q = crate::dsp::quality(&self.seg);
@@ -160,13 +203,20 @@ impl WakeCnn {
             } else {
                 (start, end)
             };
-            trigger = Some((
-                s.saturating_sub(SEGMENT_PAD).max(start),
-                (e + SEGMENT_PAD).min(end),
-            ));
-            self.cooldown_until = n + (self.cooldown_s * 100.0) as usize;
+            let phrase_end = (e + SEGMENT_PAD).min(end);
+            match crossing {
+                Crossing::Wake => {
+                    trigger = Some((s.saturating_sub(SEGMENT_PAD).max(start), phrase_end));
+                }
+                Crossing::Again => again = Some(phrase_end),
+            }
         }
-        Some(Hop { t, p, trigger })
+        Some(Hop {
+            t,
+            p,
+            trigger,
+            again,
+        })
     }
 }
 
@@ -361,5 +411,51 @@ impl VadSilero {
         self.calls += 1;
         self.next = end;
         Some((end, p))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Steps 80 ms hops, `(over the threshold, hops)`, and returns each crossing with its frame.
+    fn crossings(runs: &[(bool, usize)]) -> Vec<(usize, Crossing)> {
+        let mut c = Crossings::default();
+        let (mut n, mut out) = (WINDOW_FRAMES, Vec::new());
+        for &(above, hops) in runs {
+            for _ in 0..hops {
+                out.extend(c.step(n, above, 200).map(|x| (n, x)));
+                n += HOP_FRAMES;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_phrase_said_again_in_the_cooldown_is_reported_but_never_wakes_twice() {
+        // The score stays up for five hops, falls, and comes back 1.1 s after the first phrase.
+        let twice = crossings(&[(true, 5), (false, 9), (true, 5)]);
+        assert_eq!(
+            twice,
+            [
+                (WINDOW_FRAMES, Crossing::Wake),
+                (WINDOW_FRAMES + 14 * HOP_FRAMES, Crossing::Again)
+            ]
+        );
+    }
+
+    #[test]
+    fn one_phrase_whose_score_wavers_is_said_once() {
+        let once = crossings(&[(true, 2), (false, 1), (true, 2), (false, 20)]);
+        assert_eq!(once, [(WINDOW_FRAMES, Crossing::Wake)]);
+    }
+
+    #[test]
+    fn past_the_cooldown_the_phrase_is_a_wake() {
+        let later = crossings(&[(true, 1), (false, 25), (true, 1)]);
+        assert_eq!(
+            later.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
+            [Crossing::Wake; 2]
+        );
     }
 }

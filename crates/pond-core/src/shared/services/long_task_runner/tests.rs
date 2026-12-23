@@ -625,6 +625,11 @@ fn the_brief_carries_what_was_said_before_the_ask_to_the_planner_and_every_step(
     );
     assert_eq!(conversation_brief(&[]), None);
     assert_eq!(conversation_brief(&[(Role::User, " ")]), None);
+    assert_eq!(
+        conversation_brief(&[(Role::User, "[spoken]"), (Role::User, "[Voice note]")]),
+        None,
+        "a recording says nothing a brief can carry"
+    );
 
     let long = "x".repeat(BRIEF_CHARS);
     let many = [(Role::User, "first, dropped"), (Role::User, long.as_str())];

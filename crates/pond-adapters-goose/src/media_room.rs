@@ -194,8 +194,26 @@ const PICTURE_NOT_SEEN: &str = "[A picture came with this message, but the pond 
 const VOICE_NOTE_NOT_HEARD: &str = "[A voice note came with this message, but the pond had no \
      memory free to hear it and no words were made out. Ask them to say it again in a moment.]";
 
+/// Whether this turn's media are recordings whose words are all to hand, so that waiting for
+/// memory to hear them would only keep the person waiting.
+pub(crate) fn words_in_hand(messages: &[Message]) -> bool {
+    let parts = current(messages).map_or(&[][..], |i| &messages[i].content[..]);
+    let mut media = parts.iter().filter(|part| is_media(part)).peekable();
+    media.peek().is_some()
+        && media.all(|part| match part {
+            MessageContent::Audio(audio) => held_words(&audio.data).is_some(),
+            _ => false,
+        })
+}
+
+/// The words held for a recording; an unworded turn is held with empty ones, which are none.
+fn held_words(data: &str) -> Option<String> {
+    crate::held_recordings::words_for(data).filter(|words| !words.trim().is_empty())
+}
+
 /// `messages` with this turn's recordings as their words (the client's, else a transcription)
-/// and its pictures as a note the model answers from. `None` when it carries neither.
+/// and its pictures as a note the model answers from. `None` when it carries neither. The words
+/// are kept, so the turn's next call starts from them.
 pub(crate) async fn as_words(messages: &[Message]) -> Option<Vec<Message>> {
     use base64::Engine as _;
     let index = current(messages)?;
@@ -209,7 +227,7 @@ pub(crate) async fn as_words(messages: &[Message]) -> Option<Vec<Message>> {
         parts.push(match part {
             MessageContent::Image(_) => MessageContent::text(PICTURE_NOT_SEEN),
             MessageContent::Audio(audio) => {
-                let words = match crate::held_recordings::words_for(&audio.data) {
+                let words = match held_words(&audio.data) {
                     Some(words) => Some(words),
                     None => match (
                         room.as_ref(),
@@ -221,7 +239,8 @@ pub(crate) async fn as_words(messages: &[Message]) -> Option<Vec<Message>> {
                 };
                 match words.filter(|w| !w.trim().is_empty()) {
                     Some(words) => {
-                        MessageContent::text(format!("The voice note, as words: {words}"))
+                        crate::held_recordings::settle_as_words(&audio.data, &words);
+                        crate::held_recordings::worded(&words)
                     }
                     None => MessageContent::text(VOICE_NOTE_NOT_HEARD),
                 }
@@ -231,6 +250,49 @@ pub(crate) async fn as_words(messages: &[Message]) -> Option<Vec<Message>> {
     }
     out[index].content = parts;
     Some(out)
+}
+
+/// The one [`MediaRoom`] this crate's tests install: they share the process's slot, so it goes by
+/// what each recording holds.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A recording starting with this has the rest of it as its words; any other has none.
+    const WORDED: &[u8] = b"words:";
+
+    static ASKED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+    struct Room;
+
+    #[async_trait::async_trait]
+    impl MediaRoom for Room {
+        async fn make_room(&self) -> Vec<&'static str> {
+            Vec::new()
+        }
+
+        async fn words_of(&self, wav: Vec<u8>) -> Option<String> {
+            let words = wav
+                .strip_prefix(WORDED)
+                .map(|words| String::from_utf8_lossy(words).into_owned());
+            ASKED.lock().unwrap().push(wav);
+            words
+        }
+    }
+
+    /// Installs the room and returns the base64 of a recording it hears as `words`.
+    pub(crate) fn recording_of(words: &str) -> String {
+        use base64::Engine as _;
+        set_media_room(Arc::new(Room));
+        base64::engine::general_purpose::STANDARD.encode([WORDED, words.as_bytes()].concat())
+    }
+
+    /// How often the recording [`recording_of`] made for `words` was transcribed.
+    pub(crate) fn times_worded(words: &str) -> usize {
+        let wav = [WORDED, words.as_bytes()].concat();
+        ASKED.lock().unwrap().iter().filter(|w| **w == wav).count()
+    }
 }
 
 #[cfg(test)]
@@ -318,6 +380,20 @@ mod tests {
         let text = texts(&worded[0]);
         assert!(text.contains("no memory free to look at it"), "{text}");
         assert!(text.contains("no memory free to hear it"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_recording_held_with_empty_words_is_transcribed() {
+        let data = testing::recording_of("is the gate shut");
+        crate::held_recordings::hold_heard(&data, "audio/wav", Some(""));
+        let messages = vec![Message::user().with_audio(&data, "audio/wav")];
+        assert!(!words_in_hand(&messages), "empty words are none");
+        let worded = as_words(&messages).await.expect("a recording to word");
+        assert_eq!(
+            texts(&worded[0]),
+            "The voice note, as words: is the gate shut"
+        );
+        assert!(words_in_hand(&messages), "kept for the turn's next call");
     }
 
     #[test]

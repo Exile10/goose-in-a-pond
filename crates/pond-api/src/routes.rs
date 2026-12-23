@@ -5084,7 +5084,9 @@ async fn list_sessions(
                 .ok()
                 .flatten()
                 .as_deref()
-                .map(derived_session_label)
+                .map(|text| {
+                    derived_session_label(pond_core::models::domain::audio_input::as_shown(text))
+                })
                 .filter(|t| !t.is_empty()),
         };
 
@@ -5605,11 +5607,15 @@ async fn get_session_messages(
                 Role::System => "system",
                 Role::Tool => "tool",
             };
+            let content: &str = match m.message.role {
+                Role::User => pond_core::models::domain::audio_input::as_shown(&m.message.content),
+                _ => &m.message.content,
+            };
             let mut obj = json!({
                 "id": m.id,
                 "session_id": m.session_id,
                 "role": role,
-                "content": m.message.content,
+                "content": content,
                 "created_at": m.created_at.to_rfc3339(),
                 "liked": m.liked,
             });

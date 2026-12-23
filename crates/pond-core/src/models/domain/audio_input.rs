@@ -53,6 +53,31 @@ pub const VOICE_NOTE_PLACEHOLDER: &str = "[Voice note]";
 pub const HISTORY_VOICE_NOTE_PLACEHOLDER: &str =
     "[Voice note from an earlier turn, heard and answered then]";
 
+/// What the room stored for speech nobody put into words before it used [`VOICE_NOTE_PLACEHOLDER`].
+const FORMER_VOICE_MARK: &str = "[spoken]";
+
+/// Whether a stored user row says only that somebody spoke, never what: nothing in it may be read
+/// as their words.
+pub fn is_wordless(row: &str) -> bool {
+    matches!(row.trim(), VOICE_NOTE_PLACEHOLDER | FORMER_VOICE_MARK)
+}
+
+/// A stored user row as a later prompt shows it to the model.
+pub fn as_history(row: &str) -> &str {
+    match is_wordless(row) {
+        true => HISTORY_VOICE_NOTE_PLACEHOLDER,
+        false => row,
+    }
+}
+
+/// A stored user row as a person reads it back: every wordless one the way the apps draw it.
+pub fn as_shown(row: &str) -> &str {
+    match is_wordless(row) {
+        true => VOICE_NOTE_PLACEHOLDER,
+        false => row,
+    }
+}
+
 /// The row's mark for one recording: the words a voice turn's client heard in it, else its file
 /// name when the phone sent one.
 pub fn persisted_mark(clip: &AudioAttachment) -> String {
@@ -383,12 +408,6 @@ pub enum HearingRoom {
     Unknown,
 }
 
-impl HearingRoom {
-    pub fn admits(self) -> bool {
-        !matches!(self, HearingRoom::Short { .. })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +439,19 @@ mod tests {
         out.extend_from_slice(&(data_len as u32).to_le_bytes());
         out.resize(out.len() + data_len, 0);
         out
+    }
+
+    #[test]
+    fn a_wordless_row_is_never_somebodys_words() {
+        for row in ["[Voice note]", "[spoken]", " [spoken]\n"] {
+            assert!(is_wordless(row), "{row:?}");
+            assert_eq!(as_history(row), HISTORY_VOICE_NOTE_PLACEHOLDER);
+            assert_eq!(as_shown(row), VOICE_NOTE_PLACEHOLDER);
+        }
+        for row in ["", "what is a [Voice note]?", "[Audio: song.mp3]"] {
+            assert!(!is_wordless(row), "{row:?}");
+            assert_eq!((as_history(row), as_shown(row)), (row, row));
+        }
     }
 
     #[test]

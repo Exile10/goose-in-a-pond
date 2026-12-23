@@ -19,15 +19,22 @@ pub enum Event {
     /// Voice activity turned on or off (reported outside Wait only).
     Speech { t: f64, on: bool },
     /// An utterance ended: `start..end` is what speech-to-text should read, wake phrase included.
-    Utterance { t: f64, start: usize, end: usize },
+    /// `voiced` samples of it are the request's own speech (see `endpoint::Outcome::Utterance`).
+    Utterance {
+        t: f64,
+        start: usize,
+        end: usize,
+        voiced: usize,
+    },
     /// A wake, then no command.
     Silence { t: f64 },
     /// A stretch of speech outside Listen ended, with segments on: `start..end` is for the host's
-    /// wake detector to read. `cut`: the segment cap ended it while the speech went on.
+    /// wake detector to read, `voiced` samples of it speech. `cut`: the segment cap ended it while the speech went on.
     Segment {
         t: f64,
         start: usize,
         end: usize,
+        voiced: usize,
         cut: bool,
     },
     /// While the reply plays, someone has spoken over it for the barge-in span, on the
@@ -74,13 +81,13 @@ impl Event {
             Event::Speech { t, on } => {
                 format!("{{\"event\":\"speech\",\"t\":{},\"on\":{on}}}", num(*t))
             }
-            Event::Utterance { t, start, end } => format!(
-                "{{\"event\":\"utterance\",\"t\":{},\"start\":{start},\"end\":{end}}}",
+            Event::Utterance { t, start, end, voiced } => format!(
+                "{{\"event\":\"utterance\",\"t\":{},\"start\":{start},\"end\":{end},\"voiced\":{voiced}}}",
                 num(*t)
             ),
             Event::Silence { t } => format!("{{\"event\":\"silence\",\"t\":{}}}", num(*t)),
-            Event::Segment { t, start, end, cut } => format!(
-                "{{\"event\":\"segment\",\"t\":{},\"start\":{start},\"end\":{end},\"cut\":{cut}}}",
+            Event::Segment { t, start, end, voiced, cut } => format!(
+                "{{\"event\":\"segment\",\"t\":{},\"start\":{start},\"end\":{end},\"voiced\":{voiced},\"cut\":{cut}}}",
                 num(*t)
             ),
             Event::BargeIn { t, start, end, who: w, score } => format!(
@@ -147,10 +154,11 @@ mod tests {
                 t: 3.5,
                 start: 100,
                 end: 900,
+                voiced: 640,
                 cut: false
             }
             .json(),
-            r#"{"event":"segment","t":3.5,"start":100,"end":900,"cut":false}"#
+            r#"{"event":"segment","t":3.5,"start":100,"end":900,"voiced":640,"cut":false}"#
         );
         assert_eq!(
             Event::Speech {

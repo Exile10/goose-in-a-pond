@@ -115,33 +115,6 @@ impl ModelHears for ActiveModelHears {
         .flatten()
         .is_some_and(|state| state.is_ready())
     }
-
-    async fn room_to_hear(&self) -> bool {
-        use pond_core::models::domain::audio_input::HearingRoom;
-        let Ok(settings) = self.settings.get().await else {
-            return true;
-        };
-        let agent = self.agent.clone();
-        let room = tokio::task::spawn_blocking(move || {
-            agent.hearing_room(&settings.chat_provider, &settings.chat_model)
-        })
-        .await
-        .unwrap_or(HearingRoom::Unknown);
-        if let HearingRoom::Short {
-            available_mb,
-            needed_mb,
-        } = room
-        {
-            tracing::info!(
-                target: "giap::trace",
-                kind = "voice_turn_as_words",
-                available_mb,
-                needed_mb,
-                "too little memory to load the encoder; the model gets this turn as words"
-            );
-        }
-        room.admits()
-    }
 }
 
 /// The part of the status the loop moves.
@@ -742,10 +715,9 @@ async fn run_once(
         agent: inner.deps.agent.clone(),
         settings: inner.deps.settings.clone(),
     });
-    // A model that hears takes the request as audio, so Whisper only spots the wake word and
-    // writes the rough transcript: a wake-only copy of tiny.en does that, leaving the encoder room.
-    let hears = hearing.model_hears().await;
-    if hears
+    // A model that hears takes the request as audio, so Whisper only spots the wake word: a
+    // wake-only copy of tiny.en does that, leaving the encoder room.
+    if hearing.model_hears().await
         && tokio::time::timeout(TINY_FETCH_WAIT, speech.fetch_tiny())
             .await
             .is_err()
@@ -754,12 +726,19 @@ async fn run_once(
             "room voice: tiny.en is still downloading; starting on the full model's copy"
         );
     }
-    let whisper_wake_only = hears;
+    // Asked for each request, since the chat model can be changed while the room runs. Its callers
+    // are on blocking threads.
+    let model_hears: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let hearing = hearing.clone();
+        let runtime = tokio::runtime::Handle::current();
+        Arc::new(move || runtime.block_on(hearing.model_hears()))
+    };
     let whisper = voice_rig::WhisperHandle::OnDemand {
         get: {
             let speech = speech.clone();
+            let model_hears = model_hears.clone();
             Arc::new(move || {
-                if hears {
+                if model_hears() {
                     match speech.wake() {
                         Ok(whisper) => return Ok(whisper),
                         Err(e) => tracing::warn!(
@@ -787,8 +766,9 @@ async fn run_once(
         skip_transcribe: {
             let inner = Arc::downgrade(inner);
             let speech = speech.clone();
+            let model_hears = model_hears.clone();
             Arc::new(move || {
-                if hears {
+                if model_hears() {
                     speech.release_unheld("model_hears");
                     return true;
                 }
@@ -801,6 +781,7 @@ async fn run_once(
                 skip
             })
         },
+        model_hears,
     };
     // Its row is made at the first turn: a room switched on and off leaves no empty conversation.
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -840,7 +821,6 @@ async fn run_once(
     let recognises = recognises && listening.ear.is_some();
     if let Some(ear) = &listening.ear {
         ear.set_household(voices);
-        ear.set_forward_unworded(whisper_wake_only);
         // A pause asked for while the room was starting still holds.
         if let Some((until, _)) = inner.paused_until() {
             ear.pause_until(Some(until));

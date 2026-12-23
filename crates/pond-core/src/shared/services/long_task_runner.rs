@@ -303,7 +303,9 @@ pub fn conversation_brief(earlier: &[(Role, &str)]) -> Option<String> {
                 Role::Assistant => "The assistant",
                 Role::System | Role::Tool => return None,
             };
-            (!text.is_empty()).then(|| format!("{who}: {text}"))
+            let unsaid = text.is_empty()
+                || (*role == Role::User && crate::models::domain::audio_input::is_wordless(text));
+            (!unsaid).then(|| format!("{who}: {text}"))
         })
         .collect();
     if lines.is_empty() {

@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use pond_adapters_ear::{EarConfig, EarPart, EarRig, Transcriber, WakeMode};
+use pond_adapters_ear::{EarConfig, EarPart, EarRig, Transcriber, Transcript, WakeMode};
 use pond_adapters_whisper::{
     KeywordDetectorConfig, TranscribeOpts, WhisperBackend, WhisperKeywordDetector, WhisperRsInput,
 };
@@ -33,6 +33,8 @@ pub enum WhisperHandle {
         get: Arc<dyn Fn() -> anyhow::Result<Arc<WhisperRsInput>> + Send + Sync>,
         skip_scan: Arc<dyn Fn() -> bool + Send + Sync>,
         skip_transcribe: Arc<dyn Fn() -> bool + Send + Sync>,
+        /// Whether the chat model hears recordings itself just now.
+        model_hears: Arc<dyn Fn() -> bool + Send + Sync>,
     },
 }
 
@@ -63,6 +65,13 @@ impl WhisperHandle {
             Self::OnDemand {
                 skip_transcribe, ..
             } => skip_transcribe(),
+        }
+    }
+
+    fn model_hears(&self) -> bool {
+        match self {
+            Self::Loaded(_) => false,
+            Self::OnDemand { model_hears, .. } => model_hears(),
         }
     }
 }
@@ -214,7 +223,7 @@ struct WhisperTranscriber {
 }
 
 impl WhisperTranscriber {
-    fn run(&self, pcm: &[f32], opts: TranscribeOpts) -> anyhow::Result<String> {
+    fn run(&self, pcm: &[f32], opts: TranscribeOpts) -> anyhow::Result<Transcript> {
         let prompt = self
             .prompt
             .as_ref()
@@ -223,24 +232,29 @@ impl WhisperTranscriber {
             let whisper = self.whisper.get()?;
             whisper.transcribe_pcm_with(pcm, opts, prompt.as_deref())
         })
+        .map(Transcript::Words)
     }
 }
 
 impl Transcriber for WhisperTranscriber {
     // Beam search on room audio: greedy decoding looped ("I think I think ...") or came back
     // empty on a spoken "hey goose" at the nano.
-    fn transcribe(&self, pcm: &[f32]) -> anyhow::Result<String> {
+    fn transcribe(&self, pcm: &[f32]) -> anyhow::Result<Transcript> {
         if self.whisper.should_skip_transcribe() {
-            return Ok(String::new());
+            return Ok(Transcript::NotTranscribed);
         }
         self.run(pcm, TranscribeOpts::accurate())
     }
 
-    fn scan(&self, pcm: &[f32]) -> anyhow::Result<String> {
+    fn scan(&self, pcm: &[f32]) -> anyhow::Result<Transcript> {
         if self.whisper.should_skip_scan() {
-            return Ok(String::new());
+            return Ok(Transcript::NotTranscribed);
         }
         self.run(pcm, TranscribeOpts::segment_scan())
+    }
+
+    fn model_hears(&self) -> bool {
+        self.whisper.model_hears()
     }
 }
 
@@ -337,9 +351,10 @@ async fn whisper_front(
     why: WhyNotTheEar,
 ) -> Listening {
     let settings = opts.settings;
-    let backend = opts
-        .whisper
-        .get()
+    let whisper = opts.whisper.clone();
+    let backend = tokio::task::spawn_blocking(move || whisper.get())
+        .await
+        .expect("loading Whisper panicked")
         .expect("Whisper front end requires a loadable Whisper model");
     // Set on the shared backend, so both voice input and the wake-word detector use it.
     if let Some(detector) = build_speech_detector(&settings.vad_backend, opts.data_dir).await {
@@ -436,5 +451,41 @@ pub async fn build_speech_detector(
             eprintln!("           Using the energy gate.");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The household can change the chat model while the room runs.
+    #[test]
+    fn a_request_is_left_to_the_model_only_while_it_hears() {
+        let hears = Arc::new(AtomicBool::new(true));
+        let asked = {
+            let hears = hears.clone();
+            Arc::new(move || hears.load(Ordering::SeqCst))
+        };
+        let transcriber = WhisperTranscriber {
+            whisper: WhisperHandle::OnDemand {
+                get: Arc::new(|| -> anyhow::Result<Arc<WhisperRsInput>> {
+                    anyhow::bail!("Whisper was asked for")
+                }),
+                skip_scan: Arc::new(|| false),
+                skip_transcribe: asked.clone(),
+                model_hears: asked,
+            },
+            prompt: None,
+        };
+        assert!(transcriber.model_hears());
+        assert_eq!(
+            transcriber.transcribe(&[0.0; 160]).unwrap(),
+            Transcript::NotTranscribed
+        );
+        hears.store(false, Ordering::SeqCst);
+        assert!(!transcriber.model_hears());
+        let refused = transcriber.transcribe(&[0.0; 160]).unwrap_err();
+        assert_eq!(refused.to_string(), "Whisper was asked for");
     }
 }

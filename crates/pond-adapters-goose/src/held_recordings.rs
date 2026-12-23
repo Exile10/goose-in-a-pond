@@ -23,6 +23,9 @@ struct Held {
     file: u64,
     /// The words the client heard in it, for a call that cannot take the sound in.
     words: Option<Arc<str>>,
+    /// The model was given `words` in its place, memory being too short for the sound, and is
+    /// given them from then on: asking again would only wait and transcribe again.
+    as_words: bool,
 }
 
 static HELD: Mutex<VecDeque<Held>> = Mutex::new(VecDeque::new());
@@ -63,6 +66,7 @@ pub(crate) fn hold_heard(data: &str, mime_type: &str, words: Option<&str>) -> St
         mime_type: mime_type.into(),
         file,
         words: words.map(Into::into),
+        as_words: false,
     });
     let mut bytes: usize = held.iter().map(|clip| clip.data.len()).sum();
     while bytes > MAX_HELD_BYTES && held.len() > 1 {
@@ -78,6 +82,20 @@ fn find(id: &str) -> Option<Held> {
 /// The words the client heard in the recording whose base64 is `data`, if it sent any.
 pub(crate) fn words_for(data: &str) -> Option<String> {
     find(&id_of(data).0).and_then(|clip| clip.words.map(|w| w.to_string()))
+}
+
+/// A recording as the text that stands for it.
+pub(crate) fn worded(words: &str) -> MessageContent {
+    MessageContent::text(format!("The voice note, as words: {words}"))
+}
+
+/// From now on the recording whose base64 is `data` goes to the model as `words`.
+pub(crate) fn settle_as_words(data: &str, words: &str) {
+    let (id, _) = id_of(data);
+    if let Some(clip) = held().iter_mut().find(|clip| clip.id == id) {
+        clip.words = Some(words.into());
+        clip.as_words = true;
+    }
 }
 
 fn forget(ids: &[String]) {
@@ -119,7 +137,8 @@ pub(crate) fn as_notes(messages: &[Message]) -> Option<Vec<Message>> {
 /// `messages` with each reference replaced by its recording, for the model to hear. This turn's
 /// was admitted when it arrived; the earlier ones go as sound when `hearable` says the model can
 /// take them in now, given what the engine's cache knows them by. One that cannot, or is no
-/// longer held, becomes a note and stays one, so the prompt does not flip between the two.
+/// longer held, becomes a note and stays one, so the prompt does not flip between the two; one
+/// settled as words ([`settle_as_words`]) stays words for the same reason.
 /// `None` when no message carries a reference.
 pub(crate) fn resolve(
     messages: &[Message],
@@ -140,6 +159,7 @@ pub(crate) fn resolve(
         .filter(|(index, _)| Some(*index) != current)
         .flat_map(|(_, m)| m.content.iter().filter_map(reference))
         .filter_map(find)
+        .filter(|clip| !clip.as_words)
         .collect();
     let hear_earlier =
         earlier.is_empty() || hearable(&earlier.iter().map(|clip| clip.file).collect::<Vec<_>>());
@@ -173,6 +193,11 @@ pub(crate) fn resolve(
                     .map(|part| match reference(part) {
                         None => part.clone(),
                         Some(id) => match find(id) {
+                            Some(Held {
+                                words: Some(words),
+                                as_words: true,
+                                ..
+                            }) => worded(&words),
                             Some(clip) if hear_earlier || Some(index) == current => {
                                 MessageContent::audio(&*clip.data, &*clip.mime_type)
                             }
@@ -252,6 +277,22 @@ mod tests {
         let again = resolve(&messages, |_| panic!("nothing earlier is held any more"))
             .expect("references were found");
         assert!(audio_of(&again[0]).is_empty());
+    }
+
+    #[test]
+    fn one_settled_as_words_stays_words_and_needs_no_encoder() {
+        let first = clip(6);
+        let id = hold_heard(&first, "audio/wav", Some(""));
+        settle_as_words(&first, "what time is it");
+        let words = "The voice note, as words: what time is it";
+        let this_turn = resolve(&[spoken("", &id)], |_| panic!("nothing earlier to hear"))
+            .expect("a reference was found");
+        assert!(audio_of(&this_turn[0]).is_empty());
+        assert!(this_turn[0].as_concat_text().contains(words));
+
+        let later = [spoken("", &id), Message::user().with_text("and now?")];
+        let later = resolve(&later, |_| panic!("words need no encoder")).unwrap();
+        assert!(later[0].as_concat_text().contains(words));
     }
 
     #[test]

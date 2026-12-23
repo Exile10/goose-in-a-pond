@@ -392,7 +392,14 @@ fn derive_fallback_title(text: &str) -> String {
 fn transcript_evidence(messages: &[crate::user_data::domain::session::SessionMessage]) -> String {
     let mut lines: Vec<String> = Vec::new();
 
-    if let Some(first_user) = messages.iter().find(|m| m.message.role == Role::User) {
+    let unsaid = |m: &crate::user_data::domain::session::SessionMessage| {
+        m.message.role == Role::User
+            && crate::models::domain::audio_input::is_wordless(&m.message.content)
+    };
+    if let Some(first_user) = messages
+        .iter()
+        .find(|m| m.message.role == Role::User && !unsaid(m))
+    {
         lines.push(format!(
             "Opened with: {}",
             truncate(&first_user.message.content, EVIDENCE_CHARS_PER_MESSAGE)
@@ -400,7 +407,7 @@ fn transcript_evidence(messages: &[crate::user_data::domain::session::SessionMes
     }
 
     let tail_start = messages.len().saturating_sub(EVIDENCE_MESSAGES);
-    for m in &messages[tail_start..] {
+    for m in messages[tail_start..].iter().filter(|m| !unsaid(m)) {
         let who = match m.message.role {
             Role::User => "User",
             Role::Assistant => "Assistant",
@@ -680,6 +687,27 @@ mod tests {
         let cut = truncate(&long, 10);
         assert!(cut.ends_with('…'));
         assert_eq!(cut.chars().count(), 11);
+    }
+
+    #[test]
+    fn a_recording_is_no_evidence_of_what_was_asked() {
+        use crate::user_data::domain::session::SessionMessage;
+        let rows: Vec<SessionMessage> = [
+            ChatMessage::user("[spoken]"),
+            ChatMessage::assistant("Nine degrees and rain."),
+            ChatMessage::user("[Voice note]"),
+            ChatMessage::assistant("Tomorrow is dry."),
+            ChatMessage::user("and on Sunday?"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| SessionMessage::new(format!("m{i}"), "s".to_string(), m))
+        .collect();
+        assert_eq!(
+            transcript_evidence(&rows),
+            "Opened with: and on Sunday?\nAssistant: Nine degrees and rain.\n\
+             Assistant: Tomorrow is dry.\nUser: and on Sunday?"
+        );
     }
 
     // ── the service, end to end ─────────────────────────────────────────────

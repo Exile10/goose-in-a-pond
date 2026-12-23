@@ -1009,6 +1009,12 @@ impl BatchExtractionService {
             .iter()
             .filter_map(|m| {
                 let role = match m.message.role {
+                    // A recording nobody worded tells nothing about what the person said.
+                    Role::User
+                        if crate::models::domain::audio_input::is_wordless(&m.message.content) =>
+                    {
+                        return None
+                    }
                     Role::User => "user",
                     Role::Assistant => "assistant",
                     // System messages are plumbing, not something anybody said.
@@ -3791,6 +3797,61 @@ mod batch_tests {
                 "{segment:?} renders as {label:?}, which is outside the catalogue"
             );
         }
+    }
+
+    /// Keeps what each window said the person said.
+    #[derive(Default)]
+    struct UserWordsExtractor(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl ConversationExtractor for UserWordsExtractor {
+        async fn extract_window(
+            &self,
+            window: ExtractionWindow<'_>,
+        ) -> std::result::Result<WindowExtraction, ExtractionError> {
+            self.0.lock().unwrap().extend(
+                window
+                    .messages
+                    .iter()
+                    .filter(|m| m.is_user())
+                    .map(|m| m.content.clone()),
+            );
+            Ok(WindowExtraction::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recording_nobody_worded_is_never_something_the_person_said() {
+        let storage = InMemorySessionStorage::new();
+        storage.create_session("sess-1".to_string()).await.unwrap();
+        let said = ["[spoken]", "I keep bees", "[Voice note]", "and two goats"];
+        for (i, text) in said.iter().enumerate() {
+            for (n, message) in [ChatMessage::user(*text), ChatMessage::assistant("Noted.")]
+                .into_iter()
+                .enumerate()
+            {
+                let row = SessionMessage::new(format!("m{i}-{n}"), "sess-1".to_string(), message);
+                storage
+                    .add_message("sess-1".to_string(), row)
+                    .await
+                    .unwrap();
+            }
+        }
+        let extractor = UserWordsExtractor::default();
+        let report = service()
+            .run_pass(
+                &storage,
+                &MockMemoryRepository::new(),
+                &extractor,
+                &config(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(report.windows_examined, 1);
+        assert_eq!(
+            *extractor.0.lock().unwrap(),
+            ["I keep bees", "and two goats"]
+        );
     }
 
     #[tokio::test]

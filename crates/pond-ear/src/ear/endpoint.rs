@@ -2,6 +2,7 @@
 //! energy gates, kept apart from the models so it can be tested on any probability stream.
 
 use super::front::RATE;
+use crate::engine::silero::CHUNK;
 
 /// Silero's own hysteresis (speech at >= 0.5, over below 0.35, as the official
 /// `get_speech_timestamps`), then a quiet stretch.
@@ -47,13 +48,23 @@ impl Default for Endpoint {
 /// Speech this far past the wake segment without a pause is the command said in one breath
 /// ("hey goose what time is it").
 pub const RUN_ON_MS: usize = 300;
+/// About what a wake phrase takes to say, taken off speech nobody can place the phrase in.
+pub const WAKE_PHRASE_MS: usize = 1_000;
 /// The official 30 ms speech pad after the last voiced chunk.
 pub const SPEECH_PAD_MS: usize = 30;
+/// Playback this close to the end of the last chunk continues it.
+const PLAY_GAP_MS: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// `start..end` (absolute samples) is the whole utterance, wake phrase included.
-    Utterance { start: usize, end: usize },
+    /// `start..end` (absolute samples) is the whole utterance, wake phrase included. `voiced` is
+    /// how many samples of speech the request itself holds: neither the wake phrase's end nor what
+    /// was heard over sound the pond began to play during the turn counts.
+    Utterance {
+        start: usize,
+        end: usize,
+        voiced: usize,
+    },
     /// A wake, then no command.
     Silence,
 }
@@ -74,6 +85,16 @@ struct Turn {
     wake_done: bool,
     heard_command: bool,
     last_voice: usize,
+    voiced: usize,
+    /// What the pond began to play during the turn, as the wake ping: its echo is not the person.
+    played: Option<(usize, usize)>,
+}
+
+impl Turn {
+    fn over_playback(&self, end: usize) -> bool {
+        self.played
+            .is_some_and(|(from, to)| end > from && end.saturating_sub(CHUNK) < to)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +103,8 @@ pub struct Endpointer {
     speaking: bool,
     turn: Option<Turn>,
     noise_floor: f32,
+    /// Where the latest playback ends on the microphone's clock.
+    played_to: usize,
 }
 
 impl Endpointer {
@@ -91,6 +114,7 @@ impl Endpointer {
             speaking: false,
             turn: None,
             noise_floor: 0.03,
+            played_to: 0,
         }
     }
 
@@ -98,6 +122,7 @@ impl Endpointer {
         self.speaking = false;
         self.turn = None;
         self.noise_floor = 0.03;
+        self.played_to = 0;
     }
 
     pub fn speaking(&self) -> bool {
@@ -116,18 +141,55 @@ impl Endpointer {
             wake_done: false,
             heard_command: false,
             last_voice: wake_end,
+            voiced: 0,
+            played: None,
         });
+    }
+
+    /// The wake phrase said again, ending at `wake_end`, before its request was over: the phrase
+    /// is no request, so its speech is taken back off and the wait starts over.
+    pub fn wake_again(&mut self, wake_end: usize) {
+        let Some(turn) = self.turn.as_mut().filter(|t| wake_end > t.wake_end) else {
+            return;
+        };
+        turn.voiced = turn.voiced.saturating_sub(RATE * WAKE_PHRASE_MS / 1000);
+        turn.heard_command = turn.voiced > 0;
+        turn.wake_end = wake_end;
+        turn.wake_done = false;
     }
 
     /// Listen from `start` with no wake phrase to wait out: push-to-talk, or after a barge-in.
     pub fn listen(&mut self, start: usize) {
+        self.listen_on(start, start, 0);
+    }
+
+    /// Go on with an utterance that began at `start` and already holds `voiced` samples of speech
+    /// (0 when nothing has been asked yet): the wait for more counts from `from`.
+    pub fn listen_on(&mut self, start: usize, from: usize, voiced: usize) {
         self.turn = Some(Turn {
             start,
-            wake_end: start,
+            wake_end: from,
             wake_done: true,
-            heard_command: false,
-            last_voice: start,
+            heard_command: voiced > 0,
+            last_voice: from,
+            voiced,
+            played: None,
         });
+    }
+
+    /// The pond plays absolute samples `start..end`, told before the voice activity over them.
+    /// Sound already playing when the turn began, as music does, is not held against the person.
+    pub fn playing(&mut self, start: usize, end: usize) {
+        let began = start > self.played_to + RATE * PLAY_GAP_MS / 1000;
+        self.played_to = self.played_to.max(end);
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        match turn.played.as_mut() {
+            Some(played) if !began => played.1 = played.1.max(end),
+            _ if began => turn.played = Some((start, end)),
+            _ => {}
+        }
     }
 
     pub fn cancel(&mut self) {
@@ -164,6 +226,10 @@ impl Endpointer {
         let Some(turn) = self.turn.as_mut() else {
             return step;
         };
+        // A listen can be asked to begin a little ahead, once the pond's last sound has died away.
+        if turn.wake_done && end <= turn.wake_end {
+            return step;
+        }
         let ms = |samples: usize| (samples as u64 * 1000 / RATE as u64) as u32;
         // The command is speech after the wake phrase has finished, or speech that runs on past
         // it; a pause between the two is normal.
@@ -171,6 +237,9 @@ impl Endpointer {
             turn.last_voice = end;
             if turn.wake_done || end > turn.wake_end + RATE * RUN_ON_MS / 1000 {
                 turn.heard_command = true;
+                if !turn.over_playback(end) {
+                    turn.voiced += CHUNK;
+                }
             }
         } else {
             turn.wake_done = true;
@@ -184,6 +253,7 @@ impl Endpointer {
             step.outcome = Some(Outcome::Utterance {
                 start: turn.start,
                 end: (turn.last_voice + pad).min(end),
+                voiced: turn.voiced,
             });
             self.turn = None;
         } else if !turn.heard_command
@@ -205,6 +275,17 @@ pub const SEGMENT_MAX_MS: u32 = 8_000;
 /// Less voiced time than this is a click or a cough, and Whisper invents words for it (the official
 /// `min_speech_duration_ms`).
 pub const SEGMENT_MIN_SPEECH_MS: usize = 250;
+
+/// A finished stretch of speech outside a turn, in absolute samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub start: usize,
+    pub end: usize,
+    /// How many of its samples are speech.
+    pub voiced: usize,
+    /// The segment cap ended it with speech going on.
+    pub cut: bool,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Open {
@@ -239,14 +320,8 @@ impl Segmenter {
     }
 
     /// One voice-activity step ending at absolute sample `end`, `speaking` after the endpointer's
-    /// hysteresis; returns a finished segment `(start, end)` in absolute samples, and whether the cap
-    /// cut it with speech going on.
-    pub fn step(
-        &mut self,
-        cfg: &Endpoint,
-        end: usize,
-        speaking: bool,
-    ) -> Option<(usize, usize, bool)> {
+    /// hysteresis; returns a segment once it has finished.
+    pub fn step(&mut self, cfg: &Endpoint, end: usize, speaking: bool) -> Option<Segment> {
         let chunk = end.saturating_sub(self.last_end);
         self.last_end = end;
         let ms = |samples: usize| samples * 1000 / RATE;
@@ -278,7 +353,12 @@ impl Segmenter {
             return None;
         }
         let pad = RATE * SPEECH_PAD_MS / 1000;
-        Some((open.start, (open.last_voice + pad).min(end), !quiet))
+        Some(Segment {
+            start: open.start,
+            end: (open.last_voice + pad).min(end),
+            voiced: open.voiced,
+            cut: !quiet,
+        })
     }
 }
 
@@ -316,7 +396,7 @@ mod tests {
         );
         let last_voice = 16_000 + 80 * CHUNK;
         assert_eq!(out.len(), 1, "{out:?}");
-        let (fired, Outcome::Utterance { start, end }) = out[0] else {
+        let (fired, Outcome::Utterance { start, end, .. }) = out[0] else {
             panic!("{out:?}")
         };
         assert_eq!(start, 8_000);
@@ -397,8 +477,8 @@ mod tests {
             for _ in 0..n {
                 at += CHUNK;
                 e.vad(at, p);
-                if let Some((start, end, _)) = s.step(&cfg, at, e.speaking()) {
-                    out.push((at, start, end));
+                if let Some(seg) = s.step(&cfg, at, e.speaking()) {
+                    out.push((at, seg.start, seg.end));
                 }
             }
         }
@@ -463,8 +543,8 @@ mod tests {
             for _ in 0..n {
                 at += CHUNK;
                 e.vad(at, p);
-                if let Some((_, _, cut)) = s.step(&cfg, at, e.speaking()) {
-                    cuts.push(cut);
+                if let Some(seg) = s.step(&cfg, at, e.speaking()) {
+                    cuts.push(seg.cut);
                 }
             }
         }
@@ -481,10 +561,130 @@ mod tests {
         let mut at = 0;
         e.listen(0);
         let out = run(&mut e, &mut at, &[(0.1, 5), (0.9, 10), (0.1, 30)]);
-        let [(_, Outcome::Utterance { start: 0, end })] = out.as_slice() else {
+        let [(_, Outcome::Utterance { start: 0, end, .. })] = out.as_slice() else {
             panic!("{out:?}")
         };
         assert_eq!(*end, 15 * CHUNK + 480);
+    }
+
+    fn voiced_of(out: &[(usize, Outcome)]) -> usize {
+        match out {
+            [(_, Outcome::Utterance { voiced, .. })] => *voiced,
+            other => panic!("not one utterance: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_speech_after_the_wake_phrase_counts_as_the_request() {
+        // The phrase's end, then quiet: a blip after it is all the request there is.
+        let mut e = Endpointer::new(Endpoint::default());
+        let mut at = 16_000;
+        e.wake(8_000, at);
+        let out = run(&mut e, &mut at, &[(0.9, 5), (0.1, 6), (0.9, 2), (0.1, 30)]);
+        assert_eq!(voiced_of(&out), 2 * CHUNK);
+
+        // One breath: what runs on past the phrase by RUN_ON_MS.
+        let mut e = Endpointer::new(Endpoint::default());
+        let mut at = 16_000;
+        e.wake(8_000, at);
+        let out = run(&mut e, &mut at, &[(0.9, 40), (0.1, 30)]);
+        assert_eq!(voiced_of(&out), 31 * CHUNK);
+    }
+
+    /// "Hey goose... hey goose", half a second apart, then `after`.
+    fn said_twice(after: &[(f32, usize)]) -> Vec<(usize, Outcome)> {
+        let mut e = Endpointer::new(Endpoint::default());
+        let mut at = 16_000;
+        e.wake(8_000, at);
+        assert!(run(&mut e, &mut at, &[(0.1, 15), (0.9, 19), (0.1, 2)]).is_empty());
+        e.wake_again(at - CHUNK);
+        run(&mut e, &mut at, after)
+    }
+
+    #[test]
+    fn the_wake_phrase_said_twice_is_no_request() {
+        let out = said_twice(&[(0.1, 200)]);
+        assert!(matches!(out[..], [(_, Outcome::Silence)]), "{out:?}");
+
+        let out = said_twice(&[(0.1, 60), (0.9, 20), (0.1, 30)]);
+        assert_eq!(voiced_of(&out), 20 * CHUNK, "only the request counts");
+    }
+
+    #[test]
+    fn a_request_already_said_outlives_the_wake_phrase_after_it() {
+        let mut e = Endpointer::new(Endpoint::default());
+        let mut at = 16_000;
+        e.wake(8_000, at);
+        run(&mut e, &mut at, &[(0.1, 2), (0.9, 50)]);
+        e.wake_again(at);
+        let out = run(&mut e, &mut at, &[(0.1, 30)]);
+        assert_eq!(voiced_of(&out), 50 * CHUNK - RATE * WAKE_PHRASE_MS / 1000);
+    }
+
+    #[test]
+    fn the_pings_echo_is_not_the_person_but_music_already_playing_is_no_bar() {
+        let request = [(0.1, 2), (0.9, 20), (0.1, 30)];
+        let ping = |e: &mut Endpointer| e.playing(16_000 + 4 * CHUNK, 16_000 + 9 * CHUNK);
+
+        let mut e = Endpointer::new(Endpoint::default());
+        let mut at = 16_000;
+        e.wake(8_000, at);
+        ping(&mut e);
+        assert_eq!(voiced_of(&run(&mut e, &mut at, &request)), 15 * CHUNK);
+
+        let mut e = Endpointer::new(Endpoint::default());
+        let mut at = 16_000;
+        e.playing(0, 16_000 + 4 * CHUNK);
+        e.wake(8_000, at);
+        ping(&mut e);
+        assert_eq!(voiced_of(&run(&mut e, &mut at, &request)), 20 * CHUNK);
+    }
+
+    #[test]
+    fn listening_on_keeps_the_start_and_waits_from_now() {
+        let mut e = Endpointer::new(Endpoint::default());
+        let mut at = 64_000;
+        e.listen_on(8_000, at, 0);
+        // Four seconds of quiet, though the wake is seven back by then.
+        let out = run(&mut e, &mut at, &[(0.1, 125), (0.9, 10), (0.1, 30)]);
+        let [(_, Outcome::Utterance { start, voiced, .. })] = out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!((start, voiced), (8_000, 10 * CHUNK));
+
+        let mut at = 64_000;
+        e.listen_on(8_000, at, 0);
+        let out = run(&mut e, &mut at, &[(0.1, 200)]);
+        assert!(matches!(out[..], [(_, Outcome::Silence)]), "{out:?}");
+    }
+
+    #[test]
+    fn a_request_already_heard_ends_on_quiet_with_nothing_more_said() {
+        let mut e = Endpointer::new(Endpoint::default());
+        let mut at = 64_000;
+        e.listen_on(8_000, at, 5 * CHUNK);
+        assert_eq!(
+            voiced_of(&run(&mut e, &mut at, &[(0.1, 40)])),
+            5 * CHUNK,
+            "the wake's cut segment held the request"
+        );
+    }
+
+    #[test]
+    fn a_listen_asked_to_begin_ahead_hears_nothing_before_it() {
+        let mut e = Endpointer::new(Endpoint::default());
+        let mut at = 16_000;
+        e.listen(at + 6 * CHUNK);
+        let out = run(
+            &mut e,
+            &mut at,
+            &[(0.9, 4), (0.1, 60), (0.9, 10), (0.1, 30)],
+        );
+        assert_eq!(
+            voiced_of(&out),
+            10 * CHUNK,
+            "the reply's tail is not speech"
+        );
     }
 
     #[test]

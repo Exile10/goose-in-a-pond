@@ -1190,7 +1190,14 @@ impl GooseAdapter {
             if m.message.content.trim().is_empty() {
                 continue;
             }
-            rows.push((role, m.message.content));
+            let content = match role {
+                TrimRole::User => {
+                    pond_core::models::domain::audio_input::as_history(&m.message.content)
+                        .to_string()
+                }
+                _ => m.message.content,
+            };
+            rows.push((role, content));
             ids.push(m.id);
         }
         while matches!(rows.last(), Some((TrimRole::User, _))) {
