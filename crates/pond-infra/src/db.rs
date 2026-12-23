@@ -112,6 +112,7 @@ impl Database {
         // Its one row is seeded again below, so the old main member and recovery PIN go.
         "pairing_lock",
         "pairing_requests",
+        "phone_presence_links",
         "profile_interviews",
         "profiles",
         // `0074_member_prompt_extras` let a row be one member's own (`profile_id` set), not just
