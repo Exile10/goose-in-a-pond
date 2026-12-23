@@ -349,7 +349,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
 | POST | /profiles | wizard | | Create a household member |
-| PATCH | /profiles/{id} | wizard | | Merge preference keys |
+| PATCH | /profiles/{id} | wizard | | Merge preference keys; an empty value removes its key. Answers with the keys sent |
 | GET | /profiles | token +onb | | All members |
 | GET | /profiles/{id} | token +onb | | One member |
 | DELETE | /profiles/{id} | token +onb | owner | Remove a member, report what went with them |
@@ -1228,7 +1228,7 @@ nothing.
 | Route | Request | Response |
 |---|---|---|
 | `POST /profiles` | `CreateProfileRequest {display_name, avatar_emoji?}` | `201` with the profile |
-| `PATCH /profiles/{id}` | `{preferences: {key: value}}`, merged | `{id, display_name, preferences, updated_at}` |
+| `PATCH /profiles/{id}` | `{preferences: {key: value}}`, merged; an empty value removes its key | `{id, display_name, preferences, updated_at}`, `preferences` holding only the keys sent |
 | `GET /profiles` | | `{profiles: [...]}` |
 | `GET /profiles/{id}` | | the profile, or `404` |
 | `DELETE /profiles/{id}` | | `{profile_id, display_name, deleted: {memories, face_embeddings, uber_accounts}, released: {sessions}, cleared_primary_profile}`; `403` unless the caller is the owner; `409` for the owner, who hands the seat on first |

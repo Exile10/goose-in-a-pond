@@ -4,10 +4,10 @@ import { useState, useCallback } from "react";
 import { api } from "../../../api/PondApiClient";
 import type { OnboardingDraft } from "../onboarding.types";
 import type { Settings } from "../../../api/types";
-import { FE_STEP_TO_BE } from "../onboarding.constants";
+import { FE_STEP_TO_BE, SETUP_LANGUAGE_KEY } from "../onboarding.constants";
 
 /** Persists a step: Settings fields via PUT /api/v1/settings, member prefs (name, birthday,
- *  accessibility) via PATCH /api/v1/profiles/{id}, creating a primary profile if needed. Settings
+ *  accessibility, language) via PATCH /api/v1/profiles/{id}, creating a primary profile if needed. Settings
  *  fields are sent only if `touched` names them — the backend marks every key in a settings PUT
  *  as user-chosen, so a step the user clicked through without changing anything must send nothing,
  *  or it permanently opts that setting out of ever adopting a future factory-default change. */
@@ -32,10 +32,13 @@ export function useOnboardingPersist() {
       }
 
       if (profilePatch && Object.keys(profilePatch).length > 0) {
-        const profileId = await ensurePrimaryProfile(draft.userName);
+        // A language left as it was shown is saved, but is not a reason to make a member.
+        const create = stepId !== "locale" || touched.has("language");
+        const profileId = await primaryProfile(draft.userName, create);
         if (profileId) {
           await api.updateProfilePrefs(profileId, profilePatch);
         }
+        if (profilePatch.language) localStorage.setItem(SETUP_LANGUAGE_KEY, profilePatch.language);
       }
 
       // Record progress so a quit resumes here; non-fatal, it must never block advancing.
@@ -132,45 +135,57 @@ export const PROFILE_PREF_KEYS = {
 } as const;
 
 /** String values (`profiles.preferences` is HashMap<String, String>; flags compare to "true").
- *  Gated by `touched` like `buildSettingsPatch` — avatar and the accessibility flags default to
+ *  About you is gated by `touched` like `buildSettingsPatch` — avatar and the accessibility flags default to
  *  non-empty values (the duck avatar, "false"), so leaving them ungated would send them even when
- *  the user never touched this step. Empty values are also omitted: the prompt builder would
- *  render them blank. */
+ *  the user never touched this step. The pond merges what it is sent, and an empty value removes
+ *  the key, so a field the user cleared is sent empty. */
 export function buildProfilePatch(
   stepId: string,
   draft: OnboardingDraft,
   touched: ReadonlySet<keyof OnboardingDraft>,
 ): Record<string, string> | null {
-  if (stepId !== "about-you") return null;
+  switch (stepId) {
+    case "about-you":
+      return {
+        ...(touched.has("preferredName")
+          ? { [PROFILE_PREF_KEYS.preferredName]: (draft.preferredName ?? "").trim() }
+          : {}),
+        ...(touched.has("birthday")
+          ? { [PROFILE_PREF_KEYS.birthday]: (draft.birthday ?? "").trim() }
+          : {}),
+        ...(touched.has("avatar") ? { [PROFILE_PREF_KEYS.avatar]: draft.avatar ?? "" } : {}),
+        ...(touched.has("atypicalSpeech")
+          ? { [PROFILE_PREF_KEYS.atypicalSpeech]: draft.atypicalSpeech ? "true" : "false" }
+          : {}),
+        ...(touched.has("slowSpeech")
+          ? { [PROFILE_PREF_KEYS.slowSpeech]: draft.slowSpeech ? "true" : "false" }
+          : {}),
+        ...(touched.has("highContrast")
+          ? { [PROFILE_PREF_KEYS.highContrast]: draft.highContrast ? "true" : "false" }
+          : {}),
+        ...(touched.has("reduceMotion")
+          ? { [PROFILE_PREF_KEYS.reduceMotion]: draft.reduceMotion ? "true" : "false" }
+          : {}),
+      };
 
-  const raw: Record<string, string> = {
-    ...(touched.has("preferredName")
-      ? { [PROFILE_PREF_KEYS.preferredName]: (draft.preferredName ?? "").trim() }
-      : {}),
-    ...(touched.has("birthday") ? { [PROFILE_PREF_KEYS.birthday]: (draft.birthday ?? "").trim() } : {}),
-    ...(touched.has("avatar") ? { [PROFILE_PREF_KEYS.avatar]: draft.avatar ?? "" } : {}),
-    ...(touched.has("atypicalSpeech")
-      ? { [PROFILE_PREF_KEYS.atypicalSpeech]: draft.atypicalSpeech ? "true" : "false" }
-      : {}),
-    ...(touched.has("slowSpeech")
-      ? { [PROFILE_PREF_KEYS.slowSpeech]: draft.slowSpeech ? "true" : "false" }
-      : {}),
-    ...(touched.has("highContrast")
-      ? { [PROFILE_PREF_KEYS.highContrast]: draft.highContrast ? "true" : "false" }
-      : {}),
-    ...(touched.has("reduceMotion")
-      ? { [PROFILE_PREF_KEYS.reduceMotion]: draft.reduceMotion ? "true" : "false" }
-      : {}),
-  };
-  return Object.fromEntries(Object.entries(raw).filter(([, v]) => v !== ""));
+    // Not gated: setup cannot read the stored language back, so in another browser it shows English
+    // whatever was chosen before, and continuing past it must mean English.
+    case "locale":
+      return { [PROFILE_PREF_KEYS.language]: draft.language };
+
+    default:
+      return null;
+  }
 }
 
-/** Primary profile id, created if the pond has none; null on failure so onboarding never blocks. */
-async function ensurePrimaryProfile(userName: string): Promise<string | null> {
+/** Primary profile id; with `create`, one is made if the pond has none. Null on failure so
+ *  onboarding never blocks. */
+async function primaryProfile(userName: string, create: boolean): Promise<string | null> {
   try {
     const settings = await api.getSettings();
     const existing = settings.primary_profile_id;
     if (existing) return existing;
+    if (!create) return null;
 
     const name = (userName ?? "").trim() || "Me";
     const created = await api.createProfile(name);

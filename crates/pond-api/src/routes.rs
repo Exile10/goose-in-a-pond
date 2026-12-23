@@ -10481,6 +10481,10 @@ struct UpdatePrefsRequest {
     preferences: std::collections::HashMap<String, String>,
 }
 
+/// `PATCH /api/v1/profiles/{id}`: merges, so a key left out keeps its value and an empty one is
+/// removed. Setup writes a member's preferences a step at a time and cannot read them back yet, and
+/// other settings, such as spoken watch alerts, live in the same map. The answer holds only the keys
+/// that were sent: setup calls this with no token, where the rest may not be read.
 async fn update_profile_prefs(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -10492,9 +10496,25 @@ async fn update_profile_prefs(
             Json(json!({"error": format!("Invalid request: {}", e)})),
         )
     })?;
-    let profile = state
+    let member = state.profile_repo.get(&id).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+    })?;
+    let Some(member) = member else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "profile not found"})),
+        ));
+    };
+    // Names only: a value can be a birthday.
+    let mut keys: Vec<String> = req.preferences.keys().cloned().collect();
+    keys.sort_unstable();
+    tracing::info!(profile_id = %id, keys = %keys.join(","), "a member's preferences changed");
+    let mut profile = state
         .profile_repo
-        .update_preferences(&id, req.preferences)
+        .update_preferences(&id, merge_preferences(member.preferences, req.preferences))
         .await
         .map_err(|e| {
             let status = if e.to_string().contains("not found") {
@@ -10504,12 +10524,29 @@ async fn update_profile_prefs(
             };
             (status, Json(json!({"error": e.to_string()})))
         })?;
+    profile.preferences.retain(|key, _| keys.contains(key));
     Ok(Json(json!({
         "id":           profile.id,
         "display_name": profile.display_name,
         "preferences":  profile.preferences,
         "updated_at":   profile.updated_at.to_rfc3339(),
     })))
+}
+
+/// `stored` with `changes` laid over it; an empty change removes its key, since the prompt builder
+/// would render a blank one.
+fn merge_preferences(
+    mut stored: std::collections::HashMap<String, String>,
+    changes: std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    for (key, value) in changes {
+        if value.trim().is_empty() {
+            stored.remove(&key);
+        } else {
+            stored.insert(key, value);
+        }
+    }
+    stored
 }
 
 /// `DELETE /api/v1/profiles/{id}` — owner-only, since it erases the member's data; the owner
@@ -22969,7 +23006,8 @@ fn device_attribution(
 }
 
 /// The speaking member's prompt particulars; `Household` uses the primary profile, `Guest` none.
-/// Name, birthday and language are Owner-scoped; `atypical_speech` is not.
+/// Name and birthday are Owner-scoped, and so is language, which a home of one follows as well;
+/// `atypical_speech` is not.
 async fn profile_context_for(
     state: &Arc<AppState>,
     scope: &ProfileScope,
@@ -22989,10 +23027,12 @@ async fn profile_context_for(
 
     let profile = state.profile_repo.get(&profile_id).await.ok().flatten()?;
     let mut context = particulars_for(attributed, &profile.display_name, &profile.preferences);
-    // A member's notes are theirs; in a household of one, an unattributed turn can only be them.
-    let notes_are_theirs = attributed
+    // A member's language and notes are theirs; in a household of one, an unattributed turn can
+    // only be them.
+    let theirs = attributed
         || crate::member_notes::sole_member(state).await.as_deref() == Some(profile_id.as_str());
-    if notes_are_theirs {
+    if theirs {
+        context.language = profile.preferences.get("language").cloned();
         if let Some(repo) = &state.prompt_extra_repo {
             match repo.list_for_profile(&profile_id).await {
                 Ok(notes) => context.member_notes = notes,
@@ -24848,6 +24888,19 @@ mod tests {
              disclosure and dropping it makes the pond less patient with the household it was \
              configured for"
         );
+    }
+
+    #[test]
+    fn a_change_to_one_preference_keeps_the_rest_and_an_empty_one_is_removed() {
+        let change = [("language", "fr"), ("birthday", " ")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let merged = merge_preferences(full_prefs(), change);
+        assert_eq!(merged["language"], "fr");
+        assert_eq!(merged["preferred_name"], "Cap");
+        assert_eq!(merged["accessibility_atypical_speech"], "true");
+        assert!(!merged.contains_key("birthday"));
     }
 
     /// Absent, not `Some("")`: the prompt builder would render "The user's birthday is ."

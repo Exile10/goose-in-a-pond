@@ -410,6 +410,30 @@ def section_deletion(jerry, liz):
     # Jerry, the first member, is the owner; only the owner removes a member.
     global OWNER_TOKEN
     OWNER_TOKEN = member_token(jerry, "live-owner-phone")
+    # Setup saves a member's preferences a step at a time: the second must not undo the first.
+    for step in ({"birthday": "1990-04-02"}, {"language": "sw"}):
+        code, body = call(
+            "PATCH", "/api/v1/profiles/" + liz, {"preferences": step}, token=OWNER_TOKEN
+        )
+    expect(
+        "PATCH /profiles/{id} answers with what it was sent",
+        code,
+        200,
+        body,
+        ("and nothing else", body and body.get("preferences") == {"language": "sw"}),
+    )
+    code, body = call("GET", "/api/v1/profiles/" + liz, token=OWNER_TOKEN)
+    expect(
+        "and keeps the preferences it was not sent",
+        code,
+        200,
+        body,
+        (
+            "both are kept",
+            body and body.get("preferences") == {"birthday": "1990-04-02", "language": "sw"},
+        ),
+    )
+
     code, body = call("DELETE", "/api/v1/profiles/" + liz, token=OWNER_TOKEN)
     ok = expect(
         "DELETE /profiles/{id} succeeds with a live session bound",

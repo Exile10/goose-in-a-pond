@@ -68,6 +68,7 @@ struct Pond {
     agent: Arc<pond_core::shared::mocks::mock_agent::MockAgent>,
     extras: Arc<SqlitePromptExtraRepository>,
     interviews: InterviewService,
+    state: Arc<pond_api::AppState>,
     _dir: tempfile::TempDir,
 }
 
@@ -80,6 +81,9 @@ async fn pond() -> Pond {
     state.skip_onboarding = true;
     let extras = Arc::new(SqlitePromptExtraRepository::new(pool.clone()));
     state.prompt_extra_repo = Some(extras.clone());
+    state.settings_repo = Arc::new(pond_infra::sqlite_settings::SqliteSettingsRepository::new(
+        pool.clone(),
+    ));
 
     let mut members = Vec::new();
     for name in ["Amina", "Otieno"] {
@@ -137,16 +141,15 @@ async fn pond() -> Pond {
         state.session_storage.clone(),
         state.profile_repo.clone(),
     );
+    let state = Arc::new(state);
     Pond {
-        router: build_router(
-            Arc::new(state),
-            std::path::PathBuf::from("pond-desktop/dist"),
-        ),
+        router: build_router(state.clone(), std::path::PathBuf::from("pond-desktop/dist")),
         amina,
         otieno,
         agent,
         extras,
         interviews,
+        state,
         _dir: built.dir,
     }
 }
@@ -340,6 +343,84 @@ async fn a_turn_names_the_member_whose_phone_it_came_from_and_nobody_else() {
         None,
         "a phone paired to nobody was told it is a member"
     );
+}
+
+/// Setup writes About you, then the language, and has nothing to read back in between.
+#[tokio::test]
+async fn setting_one_preference_keeps_the_others_and_an_empty_one_is_removed() {
+    let p = pond().await;
+    let mine = format!("/api/v1/profiles/{}", p.amina);
+    for step in [
+        json!({"preferred_name": "Mama Amina", "birthday": "1990-04-02"}),
+        json!({"language": "sw"}),
+        json!({"birthday": ""}),
+    ] {
+        let sent = step.clone();
+        let (status, body) = call(
+            &p,
+            "amina-token",
+            Method::PATCH,
+            &mine,
+            Some(json!({ "preferences": step })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Setup calls this with no token, so it says nothing about what it was not sent.
+        for key in body["preferences"].as_object().unwrap().keys() {
+            assert!(sent.get(key).is_some(), "{key} was not sent");
+        }
+    }
+    let stored = p.state.profile_repo.get(&p.amina).await.unwrap().unwrap();
+    assert_eq!(
+        json!(stored.preferences),
+        json!({"preferred_name": "Mama Amina", "language": "sw"})
+    );
+}
+
+/// The language a turn from `token` is told to answer in.
+async fn answered_in(p: &Pond, token: &str) -> Option<String> {
+    let (status, _) = call(
+        p,
+        token,
+        Method::POST,
+        "/api/v1/chat/stream",
+        Some(json!({"message": "Hello"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let context = p.agent.last_request().unwrap().profile_context;
+    context.and_then(|c| c.language)
+}
+
+/// On a pond of two only the member's own turn follows their language. In a home of one a screen
+/// linked to nobody can only be theirs, and it is still not told their name.
+#[tokio::test]
+async fn a_reply_follows_the_language_of_the_member_it_can_only_be_for() {
+    let p = pond().await;
+    let (status, body) = call(
+        &p,
+        "amina-token",
+        Method::PATCH,
+        &format!("/api/v1/profiles/{}", p.amina),
+        Some(json!({"preferences": {"language": "sw"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut settings = p.state.settings_repo.get().await.unwrap();
+    settings.primary_profile_id = Some(p.amina.clone());
+    p.state.settings_repo.update(&settings).await.unwrap();
+
+    assert_eq!(answered_in(&p, "amina-token").await.as_deref(), Some("sw"));
+    assert_eq!(answered_in(&p, "otieno-token").await, None);
+    assert_eq!(answered_in(&p, "visitor-token").await, None);
+
+    p.state.profile_repo.delete(&p.otieno).await.unwrap();
+    assert_eq!(
+        answered_in(&p, "visitor-token").await.as_deref(),
+        Some("sw")
+    );
+    let context = p.agent.last_request().unwrap().profile_context.unwrap();
+    assert_eq!(context.speaker_name, None);
 }
 
 #[tokio::test]

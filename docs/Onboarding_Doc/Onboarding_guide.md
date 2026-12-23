@@ -80,7 +80,7 @@ list is `PUBLIC_ROUTES`.
 |---|---|---|
 | Welcome | `Welcome` | Nothing |
 | About you | `Basics` | `user_name`; preferred name, birthday, avatar and accessibility flags as profile preferences (creating the primary profile if needed) |
-| Language and location | `Location` | `timezone`, `weather_location_name`, `weather_enabled`, coordinates |
+| Language and location | `Location` | `timezone`, `weather_location_name`, `weather_enabled`, coordinates; language as a profile preference (creating the primary profile if one was picked and there is none) |
 | Personality and identity | `GooseIdentity` | `prompt_style`, `assistant_personality`, `assistant_name`, `voice_tts_voice`, `voice_tts_speed` |
 | Wake word | `WakeWord` | `voice_wake_word` |
 | All set | `Extensions` | `agent_memory_inject` |
