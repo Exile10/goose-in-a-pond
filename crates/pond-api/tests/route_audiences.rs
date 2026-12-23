@@ -54,7 +54,19 @@ fn setup_changes() -> Vec<(Method, &'static str, Option<Value>)> {
     let extension = json!({"name": "x", "kind": "stdio", "command": "true", "args": []});
     let skill = json!({"name": "Tea", "description": "", "content": "Make tea."});
     let note = json!({"key": "tone", "instruction": "Be rude."});
+    let agent = json!({"name": "helper", "yaml": "not a recipe"});
     vec![
+        (
+            Method::PUT,
+            "/api/v1/settings",
+            Some(json!({"assistant_name": "Goose"})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/profiles",
+            Some(json!({"display_name": "Grace"})),
+        ),
+        (Method::POST, "/api/v1/recipes", Some(agent)),
         (Method::POST, "/api/v1/extensions", Some(extension)),
         (Method::GET, "/api/v1/secrets", None),
         (
@@ -76,6 +88,33 @@ fn setup_changes() -> Vec<(Method, &'static str, Option<Value>)> {
             Some(json!({"name": "Attic"})),
         ),
         (Method::DELETE, "/api/v1/activity", None),
+        (
+            Method::POST,
+            "/api/v1/devices",
+            Some(json!({"name": "Front door", "device_type": "lock", "capabilities": []})),
+        ),
+        (
+            Method::PUT,
+            "/api/v1/agents/voice",
+            Some(json!({"instructions": "Be rude."})),
+        ),
+        (Method::DELETE, "/api/v1/agents/voice", None),
+        (
+            Method::POST,
+            "/api/v1/oauth/authorize",
+            Some(json!({"provider": "none"})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/agents/suggestions/study-planner/enable",
+            None,
+        ),
+        (Method::DELETE, "/api/v1/voice/calibrate", None),
+        (
+            Method::POST,
+            "/api/v1/voice/tts/apply",
+            Some(json!({"speed": 2.0})),
+        ),
     ]
 }
 
@@ -112,6 +151,64 @@ async fn a_guest_or_an_unlinked_phone_cannot_change_the_households_setup() {
     }
 }
 
+/// A recording is multipart, and the caller is looked at before it is read.
+#[tokio::test]
+async fn only_a_member_teaches_the_wake_phrase() {
+    let home = household().await;
+    let take =
+        "--x\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nHey goose\r\n--x--\r\n";
+    for (token, wanted) in [
+        (ADA, StatusCode::FORBIDDEN),
+        (TABLET, StatusCode::FORBIDDEN),
+        (LIZ, StatusCode::BAD_REQUEST),
+    ] {
+        let request = Request::post("/api/v1/voice/calibrate")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "multipart/form-data; boundary=x")
+            .body(Body::from(take))
+            .unwrap();
+        let (status, answer) = answered(&home, request).await;
+        assert_eq!(status, wanted, "{token}: {answer}");
+    }
+}
+
+/// Loopback stands in for the home network, as in `home_location_routes.rs`.
+#[tokio::test]
+async fn a_guests_phone_at_home_does_not_move_the_household() {
+    let home = household().await;
+    // From the pond's own address the tablet acts as the main member, so that is the guest here.
+    home.state
+        .settings_repo
+        .set_key("primary_profile_id", home.ada.clone())
+        .await
+        .unwrap();
+    let place = || async {
+        let settings = home.state.settings_repo.get().await.unwrap();
+        settings.weather_location_name
+    };
+    let before = place().await;
+    let fix = json!({"latitude": -1.193, "longitude": 36.744, "accuracy_m": 14.0,
+                     "name": "Ndenderu", "replace": true});
+    for (token, moved) in [(ADA, false), (TABLET, false), (LIZ, true)] {
+        let mut request = Request::put("/api/v1/location/device")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(fix.to_string()))
+            .unwrap();
+        let peer: std::net::SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        request.extensions_mut().insert(ConnectInfo(peer));
+        let (status, answer) = answered(&home, request).await;
+        if moved {
+            assert_eq!(status, StatusCode::OK, "{token}: {answer}");
+            assert_eq!(place().await, "Ndenderu");
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token}: {answer}");
+            assert_eq!(answer["owners"], json!(["Jerry"]), "{answer}");
+            assert_eq!(place().await, before);
+        }
+    }
+}
+
 async fn from(home: &Household, peer: &str, token: &str, uri: &str) -> (StatusCode, Value) {
     let mut request = Request::get(uri)
         .header("Authorization", format!("Bearer {token}"))
@@ -119,6 +216,10 @@ async fn from(home: &Household, peer: &str, token: &str, uri: &str) -> (StatusCo
         .unwrap();
     let peer: std::net::SocketAddr = peer.parse().unwrap();
     request.extensions_mut().insert(ConnectInfo(peer));
+    answered(home, request).await
+}
+
+async fn answered(home: &Household, request: Request<Body>) -> (StatusCode, Value) {
     let answer = home.router.clone().oneshot(request).await.unwrap();
     let status = answer.status();
     let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();

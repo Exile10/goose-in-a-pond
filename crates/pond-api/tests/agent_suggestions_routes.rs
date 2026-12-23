@@ -211,6 +211,20 @@ async fn nobody_identified_is_offered_nothing_and_may_change_nothing() {
 }
 
 #[tokio::test]
+async fn a_guest_is_offered_none_since_they_may_turn_none_on() {
+    use pond_core::user_data::domain::profile::Role;
+    let pond = pond(true, false).await;
+    pond.profiles
+        .set_role(&pond.member, Role::Guest, None)
+        .await
+        .unwrap();
+    assert!(offered(&pond, false).await.is_empty());
+    let enable = "/api/v1/agents/suggestions/document-reader/enable";
+    let (status, _) = send(&pond, call(Method::POST, enable, None, false)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn turning_one_on_copies_it_once_for_that_member() {
     let pond = pond(true, false).await;
     let enable = "/api/v1/agents/suggestions/document-reader/enable";

@@ -2428,8 +2428,10 @@ struct ApplyTtsRequest {
 /// Omitted fields fall back to the saved settings.
 async fn apply_tts_settings(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     body: Option<Json<ApplyTtsRequest>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_household_setup(&state, &caller, "POST /voice/tts/apply").await?;
     let Some(control) = state.tts_control.clone() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -6685,16 +6687,17 @@ where
 }
 
 /// `PUT /api/v1/devices/{id}`, the Devices UI's "Configure" save. A phone's own row is that
-/// phone's or the host's to change; omitted fields keep their values (`device_edit`).
+/// phone's or the host's to change, and a shared one any member's; omitted fields keep their
+/// values (`device_edit`).
 async fn update_device(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     credential: Option<axum::Extension<crate::host_guard::HostCredential>>,
     headers: axum::http::HeaderMap,
     body: Result<Json<UpdateDeviceBody>, JsonRejection>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    use pond_core::user_data::services::device_edit::{self, DeviceEdit};
+    use pond_core::user_data::services::device_edit::{self, DeviceEdit, EditRefused};
 
     let Json(req) = body.map_err(|e| {
         (
@@ -6719,23 +6722,30 @@ async fn update_device(
             )
         })?;
 
-    let caller = proven_device(principal.as_ref());
     let host = crate::host_guard::presents_credential(
         credential.as_ref().map(|axum::Extension(c)| c),
         &headers,
     );
-    if !device_edit::may_edit(&current, caller.id(), host) {
+    let role = crate::member_access::caller_role(&state, &caller).await;
+    if let Err(refused) = device_edit::may_edit(&current, caller.device(), host, role) {
         tracing::warn!(
             kind = "device_edit_denied",
             device = %id,
             device_type = %current.device_type,
-            caller = caller.id().unwrap_or("none"),
-            "refused to change another paired device's row; only that device or the host may"
+            caller = caller.device().unwrap_or("none"),
+            ?refused,
+            "refused to change a device's row"
         );
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "device_not_yours"})),
-        ));
+        return Err(match refused {
+            EditRefused::AnothersClient => (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "device_not_yours"})),
+            ),
+            EditRefused::NotTheHousehold {
+                reason,
+                grantable_by,
+            } => permission_denied(&state, reason, grantable_by).await,
+        });
     }
 
     let edit = DeviceEdit {
@@ -7609,11 +7619,52 @@ fn wizard_caller(
     }
 }
 
-/// Only the owner changes the household's primary member. A pond that names nobody yet, in
-/// settings or in the main member's seat, takes its first from whoever sets it up.
+/// Refuses a caller who may not change how the household is set up, unless they are setting the
+/// pond up. For the routes setup uses, which [`crate::audience`] cannot refuse in front.
+pub(crate) async fn require_household_setup(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+    route: &'static str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    use pond_core::user_data::services::household_permission::{
+        may_change_household, PermissionDecision,
+    };
+    let PermissionDecision::Denied {
+        reason,
+        grantable_by,
+    } = may_change_household(crate::member_access::caller_role(state, caller).await)
+    else {
+        return Ok(());
+    };
+    if is_the_setup_wizard(state, caller.principal()).await {
+        return Ok(());
+    }
+    tracing::warn!(
+        kind = "route_refused",
+        route,
+        device = caller.device().unwrap_or("none"),
+        reason,
+        "a caller asked for a route that is not for them"
+    );
+    Err(permission_denied(state, reason, grantable_by).await)
+}
+
+/// Whether a member holds the owner role. A failed read says one does: the gate stays shut.
+async fn a_member_is_the_owner(state: &Arc<AppState>) -> bool {
+    match state.profile_repo.list().await {
+        Ok(members) => members.iter().any(|member| member.role == Role::Owner),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read whether the household has an owner");
+            true
+        }
+    }
+}
+
+/// Only the owner changes the household's primary member. A pond with no owner that names nobody
+/// yet, in settings or in the main member's seat, takes its first from whoever sets it up.
 async fn refuse_primary_profile_change_by_a_non_owner(
     state: &Arc<AppState>,
-    principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: &crate::member_access::Caller,
     patch: &Value,
     current: &Settings,
     setup_wizard: bool,
@@ -7636,10 +7687,16 @@ async fn refuse_primary_profile_change_by_a_non_owner(
         state.handshake.pairing_lock().await,
         Ok(lock) if lock.owner_profile_id.is_none()
     );
-    if named.is_empty() && seat_empty {
+    let unnamed = named.is_empty() && seat_empty;
+    if unnamed && !a_member_is_the_owner(state).await {
         return Ok(());
     }
-    let role = resolve_role_from_principal(state, principal).await;
+    // With nobody named, the pond's own screen keeps the owner's say, or it could name nobody.
+    let role = if unnamed {
+        crate::member_access::caller_role(state, caller).await
+    } else {
+        resolve_role_from_principal(state, caller.principal()).await
+    };
     if let PermissionDecision::Denied {
         reason,
         grantable_by,
@@ -7655,11 +7712,14 @@ async fn refuse_primary_profile_change_by_a_non_owner(
     Ok(())
 }
 
+/// `PUT /api/v1/settings` — merge a patch into the household's settings. For any member and
+/// whoever is setting the pond up; the model and the main member are the owner's.
 pub(crate) async fn update_settings(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_household_setup(&state, &caller, "PUT /settings").await?;
     let Json(mut patch) = body.map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -7667,7 +7727,7 @@ pub(crate) async fn update_settings(
         )
     })?;
 
-    let setup_wizard = is_the_setup_wizard(&state, principal.as_ref()).await;
+    let setup_wizard = is_the_setup_wizard(&state, caller.principal()).await;
 
     // Only the model fields are owner-gated; the rest of this patch may touch unrelated settings
     // (voice, appearance, retention, ...) that any household member may already freely change.
@@ -7676,7 +7736,7 @@ pub(crate) async fn update_settings(
         use pond_core::user_data::services::household_permission::{
             may_change_model, PermissionDecision,
         };
-        let role = resolve_role_from_principal(&state, principal.as_ref()).await;
+        let role = resolve_role_from_principal(&state, caller.principal()).await;
         if let PermissionDecision::Denied {
             reason,
             grantable_by,
@@ -7720,14 +7780,8 @@ pub(crate) async fn update_settings(
     }
 
     refuse_primary_profile_that_is_not_a_member(&state, &patch).await?;
-    refuse_primary_profile_change_by_a_non_owner(
-        &state,
-        principal.as_ref(),
-        &patch,
-        &current,
-        setup_wizard,
-    )
-    .await?;
+    refuse_primary_profile_change_by_a_non_owner(&state, &caller, &patch, &current, setup_wizard)
+        .await?;
 
     let mut base =
         serde_json::to_value(&current).unwrap_or(serde_json::Value::Object(Default::default()));
@@ -10546,10 +10600,13 @@ async fn list_profiles(
     Ok(Json(json!({ "profiles": list })))
 }
 
+/// `POST /api/v1/profiles` — add a member. For any member and whoever is setting the pond up.
 async fn create_profile(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     body: Result<Json<CreateProfileRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    require_household_setup(&state, &caller, "POST /profiles").await?;
     let Json(req) = body.map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -10562,6 +10619,12 @@ async fn create_profile(
             Json(json!({"error": e.to_string()})),
         )
     })?;
+    tracing::info!(
+        kind = "member_added",
+        profile_id = %profile.id,
+        device = caller.device().unwrap_or("none"),
+        "a member was added to the household"
+    );
     Ok((StatusCode::CREATED, Json(profile_json(&profile))))
 }
 
@@ -11718,8 +11781,10 @@ async fn transcribe(
 /// ```
 async fn calibrate_wake_word(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_household_setup(&state, &caller, "POST /voice/calibrate").await?;
     const TARGET_SAMPLES: usize = 5;
 
     // ── Read audio and prompt fields ─────────────────────────────────────────
@@ -11898,8 +11963,10 @@ struct CalibrationRemoval {
 /// Without it every variant is cleared.
 async fn reset_wake_word_calibration(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Query(removal): Query<CalibrationRemoval>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_household_setup(&state, &caller, "DELETE /voice/calibrate").await?;
     let mut settings = state.settings_repo.get().await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -13207,9 +13274,13 @@ async fn delete_schedule(
 }
 
 /// Schedules as `reader` may see them: anyone else's private reminder keeps its time but neither
-/// what it says nor its label, which is drawn from what it says.
+/// what it says nor its label, which is drawn from what it says. A timer names no maker: an app
+/// reads `made_by` as who may change it, and anyone in the household stops a timer.
 fn shown_to(reader: Option<&str>, mut tasks: Vec<Schedule>) -> Vec<Schedule> {
     for task in &mut tasks {
+        if task.is_timer() {
+            task.made_by = None;
+        }
         if let TaskKind::MemberReminder { profile_id, prompt } = &mut task.kind {
             if reader != Some(profile_id.as_str()) {
                 prompt.clear();
@@ -13320,7 +13391,7 @@ async fn refuse_anothers_schedule(
             may_change_household(crate::member_access::caller_role(state, caller).await)
         }
         ScheduleUse::Change => may_change_schedule(
-            task.made_by.as_deref(),
+            task.keeper(),
             crate::member_access::member_of(state, caller)
                 .await
                 .as_deref(),
@@ -20205,24 +20276,23 @@ async fn rebuild_all_prefills(
 }
 
 /// `GET /api/v1/agents/suggestions` -- the shipped agents this pond can run for the caller, less
-/// those they declined or already have. Nobody identified is offered nothing.
+/// those they declined or already have. Nobody identified is offered nothing, nor is a guest, who
+/// may turn none on.
 async fn agent_suggestions(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
-    peer: Result<
-        axum::extract::ConnectInfo<std::net::SocketAddr>,
-        axum::extract::rejection::ExtensionRejection,
-    >,
-    insecure: Option<axum::Extension<crate::insecure_dev::InsecureDevTransport>>,
-    tailnet: Option<axum::Extension<pond_core::security::ports::remote_access::TailnetMachine>>,
+    caller: crate::member_access::Caller,
 ) -> impl axum::response::IntoResponse {
     use pond_core::shared::services::agent_templates::{enabled_templates, suggestions};
     use pond_core::user_data::ports::agent_suggestion::AgentSuggestionLedger as _;
+    use pond_core::user_data::services::household_permission::may_change_household;
 
-    let on_host = on_this_host(peer.ok(), insecure.is_some(), tailnet.is_some());
-    let Some(member) = acting_member(&state, principal.as_ref(), on_host).await else {
+    let Some(member) = acting_member(&state, caller.principal(), caller.on_host()).await else {
         return Json(json!([])).into_response();
     };
+    let role = crate::member_access::caller_role(&state, &caller).await;
+    if !may_change_household(role).is_allowed() {
+        return Json(json!([])).into_response();
+    }
     // Unreadable, every card would come back, the declined ones included: show none instead.
     let dismissed = match agent_suggestion_ledger(&state).dismissed(&member).await {
         Ok(dismissed) => dismissed,

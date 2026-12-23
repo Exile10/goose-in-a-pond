@@ -638,6 +638,19 @@ def section_what_each_phone_may_do(liz_token):
         ("GET", "/logs", None, 200, ASK, ASK, ASK),
         ("PUT", "/developer/debug", {"enabled": False}, 409, ASK, ASK, ASK),
         ("PUT", "/settings", {"chat_model": 5}, 422, ASK, ASK, ASK),
+        # An empty patch saves nothing, and is still a change to the home for whoever may not.
+        ("PUT", "/settings", {}, 200, 200, ASK, ASK),
+        ("POST", "/profiles", {}, 400, 400, ASK, ASK),
+        ("POST", "/recipes", {}, 400, 400, ASK, ASK),
+        ("PUT", "/devices/%s" % made.get("lamp"), {}, 200, 200, ASK, ASK),
+        ("POST", "/devices", {}, 400, 400, ASK, ASK),
+        ("PUT", "/location/device", {"latitude": 0, "longitude": 0, "accuracy_m": 9e6},
+         422, 422, ASK, ASK),
+        ("PUT", "/agents/voice", [], 422, 422, ASK, ASK),
+        ("POST", "/agents/suggestions/%s/enable" % none, None, 404, 404, ASK, ASK),
+        ("POST", "/oauth/authorize", {"provider": "none"}, 400, 400, ASK, ASK),
+        ("DELETE", "/voice/calibrate?variant=" + none, None, 200, 200, ASK, ASK),
+        ("POST", "/me/connectors/web_search/connect", {}, 422, 422, ASK, 409),
         ("POST", "/models/none/none/activate", {"role": "chat"}, 400, ASK, ASK, ASK),
         ("DELETE", "/devices/" + none, None, 204, ASK, ASK, ASK),
         ("DELETE", "/profiles/" + none, None, 404, ASK, ASK, ASK),
@@ -1482,14 +1495,21 @@ def section_lane_clock_after_restart():
         isinstance(age, int) and 570 <= age <= 900,
         f"expected about 600s, got {age!r}",
     )
-    # The control. Every other job's clock is genuinely empty on this pond, so
-    # if the check above were passing because the route reports an age for
-    # everything, this fails.
-    others = [j for j in jobs if j.get("job") != "titling"]
+    # The control: if the check above were passing because the route reports an age
+    # for everything, this fails. The first server may have run a job of its own
+    # (a long-task step needs only two quiet seconds), so "never ran" is asked of the
+    # database, after the route: a job that runs in between is then not counted.
+    con = db()
+    try:
+        ran = {job for (job,) in con.execute("SELECT job FROM lane_job_runs")}
+    finally:
+        con.close()
+    never = [j for j in jobs if j.get("job") not in ran]
     check(
         "a job that never ran still says so",
-        all(j.get("since_last_run_secs") is None for j in others),
-        f"{[(j.get('job'), j.get('since_last_run_secs')) for j in others]}",
+        bool(never) and all(j.get("since_last_run_secs") is None for j in never),
+        f"ran: {sorted(ran)}; never: "
+        f"{[(j.get('job'), j.get('since_last_run_secs')) for j in never]}",
     )
 
 

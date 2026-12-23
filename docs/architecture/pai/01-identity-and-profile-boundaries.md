@@ -11,8 +11,8 @@ Verified against code 2026-08-03.
 > outside the phase list: `language` is collected at onboarding but never written to
 > `profiles.preferences` (section 4b), and what sections 4f and 4g still list. The conversation list
 > and the chat routes were closed 2026-11-05 (section 4f); what one member may change of another's,
-> 2026-12-22 (sections 4g and 4h). **2026-12-23:** sections 4i to 4k are done here, 4l and 4m are on
-> branches of their own, and what needs a decision is in one list, section 4n.
+> 2026-12-22 (sections 4g and 4h). **2026-12-23:** sections 4i to 4k and 4o are done here, 4l and 4m
+> are on branches of their own, and what needs a decision is in one list, section 4n.
 > Programme summary: [checklist section 0](./00-checklist.md).
 
 ---
@@ -1251,30 +1251,33 @@ passes the check; a member's and an unlinked one do not. Recovery still checks n
 ## 4n. Open, and each needs a decision (2026-12-23)
 
 Each was read in the code on 2026-12-23. Five were also reproduced that day on a scratch pond on the
-Mac, and say so. The rest were only read.
+Mac, and say so. The rest were only read. Six were closed later that day and say so; the other five
+are open.
 
 - **A guest's timer acts for the household.** `set_timer` asks who is speaking only for a private
   one, and `create_schedule` refuses only a guest the pond can name, not a voice or phone it does
   not recognise. Both make a household prompt (`prompt_kind`), and `DeviceControlMcpServer::caller` gives
   a schedule's run the owner's say over devices. So a guest refused a device can ask for it in a
-  minute's time.
+  minute's time. **2026-12-23:** closed for a guest the pond knows (4o). A voice or phone it does not
+  recognise still does this.
 - **Device names reach guests.** `list_registered_devices` narrows only for a speaker nobody
   recognises; an invited guest has a profile, so sees every device. The "No device matches" reply
   names them all to any guest (reproduced), and `GET /devices` is open to every paired device.
+  **2026-12-23:** closed in chat (4o). `GET /devices` is unchanged.
 - **A guest can move a device into a room guests may use.** `PUT /devices/{id}` sets the room of
   anything that is not a paired phone or dashboard, for any paired device (`device_edit::may_edit`).
   A phone linked to nobody may use what is in those rooms, so it can give itself a device. Reproduced:
-  refused a lamp, it moved the lamp and was no longer refused.
+  refused a lamp, it moved the lamp and was no longer refused. **2026-12-23:** closed (4o).
 - **`POST /profiles` and `POST /recipes` check no role.** Any paired device adds a member
   (reproduced) or an agent. `create_recipe` looks at the caller only to record whose it is. A second
-  member also ends an unlinked device's standing as the owner.
+  member also ends an unlinked device's standing as the owner. **2026-12-23:** closed (4o).
 - **`PUT /settings` is open to guests**, apart from `chat_model` and `chat_provider`. That leaves them
   `security_policy_mode`, `network_mode` and `mic_enabled`. Reproduced for a guest's phone and one
-  linked to nobody.
+  linked to nobody. **2026-12-23:** closed (4o).
 - **A guest can name themself main member while the pond has none.**
   `refuse_primary_profile_change_by_a_non_owner` allows anyone until one is set, even when a member is
   already the owner. The pond's own screen then acts as that guest and is refused `GET /logs`.
-  Reproduced.
+  Reproduced. **2026-12-23:** closed (4o).
 - **A member may roll the model back but not choose one.** `POST /models/rollback` is any member's;
   `activate_model` is the owner's.
 - **A shared memory can be reworded or re-tiered by any member**, and by a guest with a profile:
@@ -1285,6 +1288,71 @@ Mac, and say so. The rest were only read.
 - **Recovering remote access checks no role.** `recovery::request` asks for the home network, a valid
   token and an enrollment to replace. The approval, at the pond or by the recovery PIN, is the only
   check on who it is.
+
+## 4o. A guest does not set up the home (2026-12-23)
+
+### What the pond did
+
+Six of the points in 4n. A guest's phone, or one linked to nobody, could change the home's settings,
+add members and agents, move a device into a room guests may use, and name itself main member. A
+guest could set a timer to do what they were refused. Chat named every device to a guest.
+
+### What changed
+
+- `PUT /settings`, `POST /profiles` and `POST /recipes` are any member's (`may_change_household`). For
+  settings that is the whole patch; the model and the main member stay the owner's.
+- So is all else that changes the home: its location from a phone (`PUT /location/device`), the wake
+  phrase, the running voice, the Voice agent, a suggested agent and a registered device. A connector
+  the whole home shares (a setting, a sign-in, the web search key, a marketplace extension) is
+  connected and disconnected through the same check; an account of one's own is not. A sign-in is
+  refused at `POST /oauth/authorize` too, since each one is kept for the whole home.
+- `GET /agents/suggestions` offers a guest none, as they may turn none on.
+- In chat, a known guest changes neither the camera settings (`configure_vision_bus`) nor the
+  microphone and speaker (`set_audio_device`). They may still ask what those are.
+- **First-run setup is unchanged.** Three rules carry it, each older than this section. With no member
+  or one, a phone linked to nobody counts as the owner. The pond's own screen acts as the main member,
+  or keeps the owner's say while there is none. And `is_the_setup_wizard` lets the phone that claimed
+  the pond, or the pond's own screen where none has, go on until setup is over, in a home that already
+  holds several.
+- A phone's own row stays its own to change, whoever holds it. A shared row is any member's
+  (`device_edit::may_edit`), since its room decides which guests may use it.
+- Once a member is the owner, only the owner names the first main member. Setup never meets this: its
+  first member is made the owner, and the phone setting up counts as the owner.
+- **A run does no more than the guest who set it.** A timer now records who set it. When a schedule's
+  maker is a guest now, its run's device commands are checked as that guest's
+  (`DeviceControlMcpServer::scheduled_caller`), and only those: it still runs with nobody's memories
+  (4i). A run is held as a guest's, too, when its schedule cannot be read, when it is no longer there,
+  and when it is a timer whose maker has been removed.
+- **What a run sets is its maker's** (`asker.rs`). A timer set by a guest's run is that guest's, and so
+  is held as the first was; the run makes no schedule, rewords none of the household's and starts
+  none. A run whose maker cannot be told sets nothing.
+- "Undo that" asks again whether the member may use the device, who may have become a guest since.
+- A timer stays nobody's to keep (`Schedule::keeper`): anyone who hears it stops it, any member
+  changes it, and no route says who set it. A guest rewords no timer but their own, or its run would
+  say the guest's words with a member's say.
+- `DeviceReach` is what a caller may use. The command, `list_registered_devices`, and the replies for a
+  name that matches nothing or several things all ask it.
+- A command for a device that does not exist is an error, as a refusal is, for everyone.
+- A refusal's reason and who to ask are two sentences.
+
+### Tests
+
+`pond-api` `device_routes_before_onboarding.rs` walks both apps' setup in the order they send it, alone
+and with members added part way, and refuses a second phone that is not the one setting up;
+`household_access.rs`, `route_audiences.rs` and `schedule_owners.rs`. `pond-mcp-server`
+`device_control.rs`, `device.rs`, `vision.rs` and `private_reminder_tests`. Not yet run on hardware.
+
+### Still open
+
+- A timer or schedule set by a voice or phone the pond does not recognise records nobody, so its run
+  has the household's say over devices. Such a speaker may also reword one, and change the camera
+  settings, the microphone and the speaker. A decision is needed: it may be a member the pond failed
+  to recognise.
+- A household schedule made by a guest who has since been removed runs with the household's say, as any
+  removed member's does. Nothing keeps what they were.
+- A routine or rule that switches a device itself, without asking the model, is not checked against its
+  maker. A guest can make none; one who became a guest later keeps those they made.
+- A dashboard on another computer, linked to nobody in a home of several, no longer saves settings.
 
 ---
 
@@ -1410,6 +1478,17 @@ On the Mac, on the code of section 4k:
 * `section_what_each_phone_may_do` in `scripts/live_checks.py`, added on top: an owner's, a member's, a
   guest's and an unlinked phone each ask 42 routes from the network, not from the pond's own address.
   With it the first pass is 329 checks, none failed. The pass after the restart was not run with it.
+
+On the Mac, on the code of section 4o:
+
+* `pond-core`, `pond-mcp-server` and `pond-api`: 5,231 tests in 121 programs, none failed.
+  `pond-adapters-goose`: 373, none failed. The changes in 4o were taken out, a few at a time, and the
+  tests written for them failed.
+* `scripts/live-test.sh`: 342 checks, then 49 after the restart, none failed. The role section now asks 53
+  routes, eleven of them 4o's. The part without the loopback bypass was run on its own, with the Kokoro
+  model copied in, and passed; inside the script it still gives up waiting for that download on a slow link.
+* The first pass with the role section is long enough for the pond to run a long-task step of its own,
+  which failed "a job that never ran still says so". That check now asks the database which jobs ran.
 
 **Not proved.** No run yet on the Orin with two linked phones and a guest. Until then these sections
 rest on tests and on a scratch pond on the Mac. 4l and 4m are on other branches and are not covered.

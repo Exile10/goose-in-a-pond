@@ -4,7 +4,7 @@
 use pond_core::security::ports::draft_authority::DraftAuthority;
 use pond_core::shared::services::child_sessions::ChildSessionRegistry;
 use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
-use pond_core::user_data::domain::profile::ProfileScope;
+use pond_core::user_data::domain::profile::{ProfileScope, Role};
 use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::services::identity_resolution::scope_without_evidence;
 use rmcp::model::RequestMetaObject;
@@ -74,6 +74,38 @@ pub async fn caller_scope(
         "no turn resolves this call's caller; reading it as an unidentified speaker"
     );
     scope
+}
+
+/// The caller's household role: carried by a direct dispatch, else their profile's. `Household`
+/// (one member, or a household-wide turn) is trusted as the owner; `Guest` has no profile and so
+/// no role, and nor has a member whose profile cannot be read.
+pub async fn caller_role(
+    ctx: &RequestContext<RoleServer>,
+    scope: &ProfileScope,
+    profiles: &(dyn ProfileRepository + Send + Sync),
+) -> Option<Role> {
+    if let Some(role) = ctx.extensions.get::<Role>() {
+        return Some(*role);
+    }
+    role_of(scope, profiles).await
+}
+
+/// The household role `scope` holds now, as [`caller_role`] reads it for a turn.
+pub(crate) async fn role_of(
+    scope: &ProfileScope,
+    profiles: &(dyn ProfileRepository + Send + Sync),
+) -> Option<Role> {
+    match scope {
+        ProfileScope::Owner(id) => match profiles.get(id).await {
+            Ok(found) => found.map(|member| member.role),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the caller's role; holding them as a guest");
+                None
+            }
+        },
+        ProfileScope::Household => Some(Role::Owner),
+        ProfileScope::Guest => None,
+    }
 }
 
 /// The household member speaking in this call, or why there is none. An unidentified

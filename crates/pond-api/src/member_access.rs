@@ -31,6 +31,7 @@ use crate::AppState;
 type Refusal = (StatusCode, Json<Value>);
 
 /// Who sent a request: the device its token proves, and whether it came from this machine.
+#[derive(Clone)]
 pub(crate) struct Caller {
     principal: Option<Extension<Principal>>,
     on_host: bool,
@@ -56,6 +57,10 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
 impl Caller {
     pub(crate) fn principal(&self) -> Option<&Extension<Principal>> {
         self.principal.as_ref()
+    }
+
+    pub(crate) fn on_host(&self) -> bool {
+        self.on_host
     }
 
     pub(crate) fn device(&self) -> Option<&str> {

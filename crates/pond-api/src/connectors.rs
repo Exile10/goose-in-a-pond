@@ -238,18 +238,39 @@ fn missing(names: &[&str]) -> Failure {
 /// Switches settings through the settings route, so its checks and side effects all run.
 async fn switch(
     state: &Arc<AppState>,
-    principal: &Caller,
+    caller: &crate::member_access::Caller,
     names: &[String],
     on: bool,
 ) -> Result<(), Failure> {
     let patch: Map<String, Value> = names.iter().map(|n| (n.clone(), json!(on))).collect();
     crate::routes::update_settings(
         State(state.clone()),
-        principal.clone(),
+        caller.clone(),
         Ok(Json(Value::Object(patch))),
     )
     .await
     .map(|_| ())
+}
+
+/// Refuses a guest a connector the whole home shares. [`crate::audience`] keeps the routes behind
+/// these from a guest, and calling their handlers from here passes it by. [`switch`] checks a
+/// setting; an account of one's own and a webhook are the member's.
+async fn refuse_a_guest_the_homes(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+    via: &ConnectVia,
+    route: &'static str,
+) -> Result<(), Failure> {
+    match via {
+        ConnectVia::Oauth { .. } | ConnectVia::WebSearchKey | ConnectVia::Marketplace { .. } => {
+            crate::routes::require_household_setup(state, caller, route).await
+        }
+        ConnectVia::Setting { .. }
+        | ConnectVia::Matter { .. }
+        | ConnectVia::ContextSource { .. }
+        | ConnectVia::Webhook
+        | ConnectVia::Uber => Ok(()),
+    }
 }
 
 /// `POST /me/connectors/{id}/connect` `{"fields": {...}}` → Connector. A sign-in that needs a
@@ -269,6 +290,7 @@ async fn connect(
     let Some((via, instance)) = via_of(&id) else {
         return Err(failure(StatusCode::NOT_FOUND, "no such connector"));
     };
+    refuse_a_guest_the_homes(&state, &caller, &via, "POST /me/connectors/{id}/connect").await?;
     let mut oauth = None;
     let shown_id = match (via, instance) {
         // An account or a webhook that already exists is connected already.
@@ -280,11 +302,11 @@ async fn connect(
             _,
         ) => {
             also.insert(0, setting);
-            switch(&state, &principal, &also, true).await?;
+            switch(&state, &caller, &also, true).await?;
             id.clone()
         }
         (ConnectVia::Matter { setting }, _) => {
-            switch(&state, &principal, &[setting], true).await?;
+            switch(&state, &caller, &[setting], true).await?;
             id.clone()
         }
         (ConnectVia::ContextSource { source_kind }, None) => {
@@ -416,15 +438,17 @@ async fn connect(
 async fn disconnect(
     State(state): State<Arc<AppState>>,
     principal: Caller,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Failure> {
     let member = caller_member(&state, principal.as_ref()).await?;
     let Some((via, instance)) = via_of(&id) else {
         return Err(failure(StatusCode::NOT_FOUND, "no such connector"));
     };
+    refuse_a_guest_the_homes(&state, &caller, &via, "POST /me/connectors/{id}/disconnect").await?;
     let shown_id = match (via, instance) {
         (ConnectVia::Setting { setting, .. }, _) | (ConnectVia::Matter { setting }, _) => {
-            switch(&state, &principal, &[setting], false).await?;
+            switch(&state, &caller, &[setting], false).await?;
             id.clone()
         }
         (ConnectVia::ContextSource { source_kind }, Some(source)) => {

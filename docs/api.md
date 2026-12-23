@@ -201,7 +201,7 @@ and a test fails for a route in none of the lists.
 | GET | /warmup | wizard | | Prefix warm-up state for the boot banner |
 | GET | /time/zones | open | | Every IANA zone with today's offset |
 | POST | /location/detect | wizard | | Where this pond is, cheapest source first |
-| PUT | /location/device | token | LAN only | A household phone's fix replaces the Pond's guessed location |
+| PUT | /location/device | token | LAN only; not a guest, unless setting the pond up | A household phone's fix replaces the Pond's guessed location |
 | GET | /test | host | | Probe whisper, llamafile, Ollama and the chat model |
 | POST | /test/speak | host | cred | Speak text on the host's speaker |
 | GET | /dev/goose | token +onb | | Goose agent status and loaded extensions |
@@ -273,7 +273,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
 | GET | /settings | token | | The whole `Settings` record |
-| PUT | /settings | wizard | owner, to change `primary_profile_id` | Partial update; answers with the merged record |
+| PUT | /settings | wizard | not a guest, unless setting the pond up; owner, to change `primary_profile_id`, `chat_model` or `chat_provider` | Partial update; answers with the merged record |
 
 ### Chat and runs
 
@@ -308,13 +308,13 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
 | POST | /tts | host | cred if tokenless | Synthesise WAV |
-| POST | /voice/tts/apply | wizard | | Apply voice settings to the live engine, downloading what is missing |
+| POST | /voice/tts/apply | wizard | not a guest, unless setting the pond up | Apply voice settings to the live engine, downloading what is missing |
 | POST | /voice/sample | token | | Hear an installed voice on the pond's speaker |
 | GET | /voice/tts/status | token +onb | | Whether the speech engine is available and loaded |
 | POST | /voice/tts/prewarm | token +onb | | Load the speech engine |
 | POST | /voice/tts/unload | token +onb | | Unload the speech engine |
-| POST | /voice/calibrate | wizard | | Add a wake-phrase calibration sample |
-| DELETE | /voice/calibrate | wizard | | Clear wake-phrase calibration, or with `?variant=` forget one variant |
+| POST | /voice/calibrate | wizard | not a guest, unless setting the pond up | Add a wake-phrase calibration sample |
+| DELETE | /voice/calibrate | wizard | not a guest, unless setting the pond up | Clear wake-phrase calibration, or with `?variant=` forget one variant |
 | POST | /voice/takes | token +onb | self or owner | Teach Voice Match from one recorded take |
 | GET | /voice/prints | token +onb | | Every member's Voice Match state |
 | DELETE | /voice/prints/{profile_id} | token +onb | self or owner | Forget a member's voice; their face stays |
@@ -361,7 +361,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
-| POST | /profiles | wizard | | Create a household member |
+| POST | /profiles | wizard | not a guest, unless setting the pond up | Create a household member |
 | PATCH | /profiles/{id} | wizard | self or owner | Merge preference keys |
 | GET | /profiles | token +onb | | All members |
 | GET | /profiles/{id} | token +onb | | One member |
@@ -392,8 +392,8 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | GET | /notifications/history | token | paired device | The household notices the caller may read, with its read state |
 | POST | /notifications/history/read | token | paired device | Mark history notices read for the caller |
 | GET | /devices | token +onb | | All registered devices |
-| POST | /devices | token +onb | | Register a device |
-| PUT | /devices/{id} | token +onb | own row or cred | Rename, set hostname or room |
+| POST | /devices | token +onb | not a guest | Register a device |
+| PUT | /devices/{id} | token +onb | own row or cred; not a guest, for a shared row | Rename, set hostname or room |
 | DELETE | /devices/{id} | token +onb | | Unregister; revokes remote access first |
 | POST | /devices/{id}/heartbeat | token +onb | | Refresh `last_seen` |
 | POST | /devices/{id}/offline | token +onb | | Mark a device off |
@@ -515,8 +515,10 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | GET | /web-search | token +onb | | Web search provider and key status |
 | PUT | /web-search/key | token +onb | not a guest | Check and store a Brave key |
 | DELETE | /web-search/key | token +onb | not a guest | Remove the key |
+| POST | /me/connectors/{id}/connect | token +onb | not a guest, for one the whole home shares | Connect a service; an account or webhook of one's own is any member's |
+| POST | /me/connectors/{id}/disconnect | token +onb | not a guest, for one the whole home shares | Disconnect it |
 | GET | /oauth/providers | token +onb | | Supported sign-in providers |
-| POST | /oauth/authorize | token +onb | | Start a PKCE sign-in |
+| POST | /oauth/authorize | token +onb | not a guest | Start a PKCE sign-in, kept for the whole home |
 | GET | /oauth/callback | open +onb | | The provider's redirect target |
 | GET | /oauth/status/{state} | token +onb | | How a sign-in ended |
 | POST | /oauth/refresh | open +onb | internal | Refresh a provider's access token |
@@ -542,9 +544,12 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | PUT | /skills/{id} | token +onb | not a guest | Update a skill |
 | DELETE | /skills/{id} | token +onb | not a guest | Delete a skill |
 | GET | /recipes | token +onb | | Recipes |
-| POST | /recipes | token +onb | | Create a recipe |
+| POST | /recipes | token +onb | not a guest | Create a recipe |
 | PUT | /recipes/{id} | token +onb | not a guest | Update a recipe |
 | DELETE | /recipes/{id} | token +onb | not a guest | Delete a recipe |
+| POST | /agents/suggestions/{template}/enable | token +onb | not a guest | Copy a shipped agent into the household's |
+| PUT | /agents/voice | token +onb | not a guest | Edit the household's Voice agent |
+| DELETE | /agents/voice | token +onb | not a guest | Go back to the shipped Voice agent |
 | POST | /agents/prefills/rebuild | token +onb | not a guest | Rebuild every agent's saved prompt cache |
 | POST | /agents/{name}/prefill/rebuild | token +onb | not a guest | Rebuild one agent's |
 | POST | /recipes/{name}/run | token +onb | own chat | Run a recipe (SSE) |
@@ -713,7 +718,7 @@ carries `tls_spki_sha256`.
 | `GET /test` | | `{whisper, llamafile, ollama, llm}`; each has `status` (`ok`, `error`, `unavailable` or `not_configured`) |
 | `POST /test/speak` | optional `{text}` | `{status, text, latency_ms}` |
 | `GET /dev/goose` | | `{goose_active, extension_count, extensions: [{name, kind, tools}], tool_count}`, or `{goose_active: false, message}` |
-| `PUT /location/device` | `{latitude, longitude, accuracy_m, name?, replace?}` | `{applied, reason?, name, latitude, longitude}`; `403 not_on_home_network`, `422 invalid_coordinates` or `too_imprecise` |
+| `PUT /location/device` | `{latitude, longitude, accuracy_m, name?, replace?}` | `{applied, reason?, name, latitude, longitude}`; `403 not_on_home_network`, `403` naming the owner for a guest's phone or one linked to nobody in a home of several, `422 invalid_coordinates` or `too_imprecise` |
 | `GET /weather` | | `{enabled: false}` when switched off or with no location, else the current conditions and `forecast`: the seven days after today, each `{d, i, t}` (short weekday, icon key, rounded high), fewer if the provider returns fewer |
 | `GET /usage/summary` | | `{total_prompt_tokens, total_completion_tokens, total_reasoning_tokens, counted_reasoning_turns, total_tokens, session_count, cloud_input_price_per_million, cloud_output_price_per_million}` |
 | `GET /lane` | | The lane's jobs: per job `title`, `enabled`, `since_last_run_secs`, `blocked_by`, refusal counters, plus `running` and `observed_secs_ago` |
@@ -1017,7 +1022,7 @@ Matter controller, and the warmed prompt prefix is re-warmed in the background.
 | 422 | `{"error": "...", "field": "matter_ws_url"}` for an unusable Matter URL |
 | 422 | `{"error": "...", "fields": [{"field": "primary_profile_id", ...}]}` when `primary_profile_id` is neither `null`, `""`, nor a member's `id` from `GET /profiles`. Nothing in the patch is saved |
 | 500 | The household members could not be read to check `primary_profile_id`; nothing is saved |
-| 403 | `{"error", "who_can_grant": "owner", "owners"}` when `primary_profile_id` changes and the caller is not the owner; a pond that names nobody yet, in settings or as its main member, takes its first from anyone. Nothing in the patch is saved |
+| 403 | `{"error", "who_can_grant": "owner", "owners"}` when the caller is a guest, or linked to nobody in a home of several; when `primary_profile_id` changes and the caller is not the owner; and when `chat_model` or `chat_provider` does. While the pond is being set up, the phone that claimed it, or the pond's own screen where none has, is refused none of these. A pond with no owner that names nobody yet, in settings or as its main member, takes its first from any member. Nothing in the patch is saved |
 
 Naming `primary_profile_id` names no owner: the owner is the main member (see below).
 
@@ -1252,7 +1257,7 @@ nothing.
 
 | Route | Request | Response |
 |---|---|---|
-| `POST /profiles` | `CreateProfileRequest {display_name, avatar_emoji?}` | `201` with the profile |
+| `POST /profiles` | `CreateProfileRequest {display_name, avatar_emoji?}` | `201` with the profile; `403` for a guest, and for a caller linked to nobody in a home of several unless it is setting the pond up |
 | `PATCH /profiles/{id}` | `{preferences: {key: value}}`, merged | `{id, display_name, preferences, updated_at}` |
 | `GET /profiles` | | `{profiles: [...]}` |
 | `GET /profiles/{id}` | | the profile, or `404` |
@@ -1322,7 +1327,7 @@ itself must keep calling the heartbeat.
 | `DELETE /devices/{id}/push-token` | | `{ok}` |
 | `GET /devices` | | `{devices: [...]}` |
 | `POST /devices` | `RegisterDeviceRequest {id?, name, device_type, hostname?, capabilities, room?}` | `201` with the device |
-| `PUT /devices/{id}` | `{name?, hostname?, room?}`; left out keeps, `null` clears | the device; `400 name_required`, `403 device_not_yours`, `404 device_not_found` |
+| `PUT /devices/{id}` | `{name?, hostname?, room?}`; left out keeps, `null` clears | the device; `400 name_required`, `403 device_not_yours` for another phone's row, `403` naming the owner for a shared row and a guest, `404 device_not_found` |
 | `DELETE /devices/{id}` | | `204`; `409` with `hub_id` for an endpoint bridged by a Matter hub; `502` if the device could not leave the Matter fabric; `503 revocation_unavailable` |
 | `POST /devices/{id}/heartbeat`, `/offline` | | `{status}` |
 | `POST /devices/commission` | `{code, name?}` | `201 {id, name, node_id}` |
@@ -1343,7 +1348,8 @@ never repeat across restarts. Devices added or removed are not sent yet.
 
 `PUT /devices/{id}` on a paired client's own row (`device_type` `gotg`, `desktop` or `cli`) is
 that device's or the host's to change; a shared row (a Matter device, a sensor, another pond) is
-any authenticated caller's (`pond_core::user_data::services::device_edit`).
+any member's but a guest's, since its room decides which guests may use it
+(`pond_core::user_data::services::device_edit`).
 
 How a notice reaches a phone, what the Pond notifies about, and how often, is in
 [architecture/notifications.md](architecture/notifications.md). The five routes below take a paired
@@ -1502,7 +1508,8 @@ start. A task is `Schedule {id, label, cron, fire_at, timezone, kind, paused, cu
 
 `made_by` is the profile id of the member who made it, taken from the caller and never from the
 body, or `null` when nobody is known to have: older schedules, timers, and what an unidentified
-voice asked for. Its maker or the owner changes, pauses, resumes or deletes it. One with no maker is
+voice asked for. A timer's maker is kept but not shown, since anyone in the household may stop one.
+Its maker or the owner changes, pauses, resumes or deletes it. One with no maker is
 the household's, so any member's. Any member runs it or answers its missed run. A guest, and a device
 linked to nobody in a home of several, does none of this. The `403` names the owner, as every role
 refusal does. `made_by` does not make a schedule run with that member's memories: its result is
@@ -1644,7 +1651,9 @@ Secret keys starting with `UBER_` are reserved for the Uber routes: the generic 
 Both run the tool as the caller its paired device proves, as a chat turn would: a member's phone
 as that member, an invited guest's phone as that guest, and a device that belongs to nobody, in a
 household of more than one, as an unidentified guest. `set_device_state` then holds a guest to the
-rooms open to guests or the devices they were given.
+rooms open to guests or the devices they were given, and `list_registered_devices` and every reply
+name no others. A command for a device that does not exist answers `success: false`, as a refused
+one does.
 | `GET /mcp/resources` | `?uri=` | `{contents: [{uri, text, ...}]}` |
 | `GET /agent/extras` | | `[PromptExtra {key, instruction, active, sort_order}]` |
 | `POST /agent/extras` | `UpsertExtraRequest {key, instruction, active? (true), sort_order? (0)}` | `{key, status: "ok"}` |
@@ -1659,7 +1668,7 @@ rooms open to guests or the devices they were given.
 | `PUT /skills/{id}` | `{name?, description?, icon?, content?, active?}` | the skill |
 | `DELETE /skills/{id}` | | `204` |
 | `GET /recipes` | | `[AgentRecipe {id, name, description, yaml, active, created_at} + title, parameters, extensions, activities]` |
-| `POST /recipes` | `{name, description?, yaml}` | `201` |
+| `POST /recipes` | `{name, description?, yaml}` | `201`; `403` for a guest, and for a caller linked to nobody in a home of several |
 | `PUT /recipes/{id}` | `{description?, yaml?, active?}` | the recipe |
 | `DELETE /recipes/{id}` | | `204` |
 

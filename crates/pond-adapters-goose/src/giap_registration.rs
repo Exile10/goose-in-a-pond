@@ -83,8 +83,8 @@ pub fn register_giap_extensions(
     }
 
     if settings.ext_schedule_enabled {
-        if let Some(sched) = scheduler {
-            pond_mcp_server::init_schedule_deps(sched, settings_repo.clone());
+        if let Some(sched) = &scheduler {
+            pond_mcp_server::init_schedule_deps(sched.clone(), settings_repo.clone());
             register_builtin_extension("giap-schedule", pond_mcp_server::spawn_schedule_server);
             registered.push("giap-schedule".into());
         }
@@ -113,6 +113,7 @@ pub fn register_giap_extensions(
             device_registry.clone(),
             room_registry,
             guest_room_access.clone(),
+            guest_device_access.clone(),
             settings_repo.clone(),
             skill_repo,
             profile_repo.clone(),
@@ -128,6 +129,7 @@ pub fn register_giap_extensions(
             guest_device_access,
             profile_repo,
             last_action,
+            scheduler,
         );
         register_builtin_extension(
             "giap-device-control",

@@ -4394,17 +4394,19 @@ PAI milestone).** Design and decisions: [small-model-tools.md §8.11](../small-m
 - **What is built** (six commits up to `356051d8f`): a member's data is changed by them or the owner
   (4g); every route names who it is for (4h); a schedule is its maker's and the owner's (4i); a
   conversation never says who is asking for it (4j); a phone reads the role its requests are checked
-  against, and a refused device command is an error (4k).
+  against, and a refused device command is an error (4k). Added the same day: a guest does not set up
+  the home (4o).
 - **Not in this branch.** `fix/language-reaches-the-profile` saves the language chosen at setup (4l).
   `fix/remote-access-owner-lookup` lets the owner's phone enroll in a home of several (4m).
 - **PAI-2.** The refusals added in 4g to 4j are logged by kind. The older owner-only ones (remove a
   device, change a role, delete a member, choose a model, room and guest device access) are not
-  logged. The policy mode is still `audit`, and `PUT /settings` lets a
-  guest's phone change it.
-- **PAI-7.** A household schedule still runs without personal memories. A guest's timer runs with the
-  owner's say over devices.
-- **Open.** Eleven points need a decision (4n). The first two to settle are the guest's timer and the
-  guest who can move a device into a room guests may use.
+  logged. The policy mode is still `audit`, and since 4o a guest's phone cannot change it.
+- **PAI-7.** A household schedule still runs without personal memories. The run of a
+  schedule or timer whose maker is a guest now may use only the devices that guest may (4o).
+- **Open.** Eleven points needed a decision (4n). Six were closed on 2026-12-23 (4o), the guest's timer
+  and the guest who could move a device into a room guests may use among them. Five are open: rolling
+  the model back, rewording a shared memory, reading `GET /activity`, a removed member's phones, and
+  recovering remote access. 4o adds what an unrecognised voice may set and change.
 - **Verified on the Mac**: PAI-1 section 7.
 - **NOT VERIFIED on the Orin** with two linked phones and a guest. PAI-1 section 7 has the place for
   that result.

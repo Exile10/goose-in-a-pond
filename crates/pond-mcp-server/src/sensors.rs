@@ -219,7 +219,7 @@ impl SensorsMcpServer {
     async fn resolved_device(&self, reference: &str) -> String {
         match self.device_registry.list_devices().await {
             Ok(devices) => match crate::device_control::resolve_device(reference, &devices) {
-                crate::device_control::DeviceResolution::Resolved(id) => id,
+                crate::device_control::DeviceResolution::Resolved(device) => device.id.clone(),
                 _ => reference.to_string(),
             },
             Err(e) => {

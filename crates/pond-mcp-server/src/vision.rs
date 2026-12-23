@@ -313,6 +313,8 @@ fn pick_evenly_spaced(len: usize, count: usize) -> Vec<usize> {
 pub struct VisionMcpServer {
     camera_storage: Arc<dyn CameraStorage + Send + Sync>,
     settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
+    /// Who is asking to change a setting or an automation of the home.
+    asker: crate::asker::Asker,
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
 }
@@ -416,6 +418,7 @@ impl VisionMcpServer {
         Self {
             camera_storage,
             settings_repo,
+            asker: crate::asker::Asker::installed(),
             tool_router: Self::tool_router(),
         }
     }
@@ -843,7 +846,7 @@ face recognition, enabled event types, FPS, and motion threshold). Changes are s
 settings. Never for an image attached to the message.")]
     async fn configure_vision_bus(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<ConfigureVisionBusParams>,
     ) -> Result<CallToolResult, rmcp::model::ErrorData> {
         let p = params.0;
@@ -890,6 +893,13 @@ settings. Never for an image attached to the message.")]
 
         let mut saved_note = "";
         if !touched.is_empty() {
+            let refused = self
+                .asker
+                .why_not_a_setting(&ctx.meta, "configure_vision_bus")
+                .await;
+            if let Some(why) = refused {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(why)]));
+            }
             if let Err(e) = self.settings_repo.update_fields(&s, Some(&touched)).await {
                 tracing::warn!(error = %e, "vision: saving the bus configuration failed");
                 return Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -964,15 +974,13 @@ face:<profile_id>). Never for an image attached to the message.")]
             )]));
         };
 
-        if let Some(why) = crate::schedule::why_not_a_guest(
-            crate::speaker_authority(),
-            crate::memory::installed_members(),
-            &ctx.meta,
-        )
-        .await
-        {
+        if let Some(why) = crate::schedule::why_not_a_guest(&self.asker, &ctx.meta).await {
             return Ok(CallToolResult::success(vec![ContentBlock::text(why)]));
         }
+        let made_by = match self.asker.maker(&ctx.meta).await {
+            Ok(made_by) => made_by,
+            Err(why) => return Ok(CallToolResult::success(vec![ContentBlock::text(why)])),
+        };
 
         let p = params.0;
         let camera_id = match p.camera_id.as_deref().map(str::trim) {
@@ -1092,7 +1100,7 @@ face:<profile_id>). Never for an image attached to the message.")]
             once: false,
             timezone,
             kind: TaskKind::SensorTrigger(spec),
-            made_by: crate::schedule::maker(crate::speaker_authority(), &ctx.meta).await,
+            made_by,
         };
 
         match scheduler.create_task(req).await {
@@ -1192,13 +1200,7 @@ image attached to the message.")]
             }
         };
         if let Some(rule) = rule {
-            let refusal = crate::schedule::why_not_theirs(
-                crate::speaker_authority(),
-                crate::memory::installed_members(),
-                &ctx.meta,
-                &rule,
-            )
-            .await;
+            let refusal = crate::schedule::why_not_theirs(&self.asker, &ctx.meta, &rule).await;
             if let Some(why) = refusal {
                 return Ok(CallToolResult::success(vec![ContentBlock::text(why)]));
             }
@@ -1335,6 +1337,39 @@ mod tests {
         };
         settings.update(&s).await.unwrap();
         VisionMcpServer::new(Arc::new(StubStorage(vec![])), Arc::new(settings))
+    }
+
+    #[tokio::test]
+    async fn a_guest_reads_the_camera_settings_and_changes_none() {
+        use pond_core::user_data::domain::profile::Role;
+        use rmcp::model::RequestId;
+        for (role, saved) in [(Role::Guest, false), (Role::Member, true)] {
+            let mut server = server(true).await;
+            server.asker = crate::asker::fakes::asked_by(role).await;
+            let (_client, stream) = tokio::io::duplex(64);
+            let running = rmcp::service::serve_directly(server.clone(), stream, None);
+            let mut ctx = RequestContext::new(RequestId::Number(0), running.peer().clone());
+            ctx.meta = crate::session_meta::fakes::meta();
+            let shown = server
+                .configure_vision_bus(ctx.clone(), Parameters(Default::default()))
+                .await
+                .unwrap();
+            assert!(text_of(&shown).starts_with("Vision bus configuration"));
+
+            let before = server.settings_repo.get().await.unwrap();
+            let change = ConfigureVisionBusParams {
+                min_event_interval_secs: Some(before.vision_event_cooldown_secs + 1),
+                ..Default::default()
+            };
+            let answer = server
+                .configure_vision_bus(ctx, Parameters(change))
+                .await
+                .unwrap();
+            let after = server.settings_repo.get().await.unwrap();
+            let changed = after.vision_event_cooldown_secs != before.vision_event_cooldown_secs;
+            assert_eq!(changed, saved, "{}", text_of(&answer));
+            assert_eq!(text_of(&answer).contains("guests can't"), !saved);
+        }
     }
 
     #[tokio::test]

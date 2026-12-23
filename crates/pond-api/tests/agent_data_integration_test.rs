@@ -2058,15 +2058,17 @@ async fn profile_context_follows_the_identified_member_not_the_primary() {
     storage.create_session("sess-1".to_string()).await.unwrap();
 
     let jerry = seed_profile(&app, "Jerry").await;
-    let liz = seed_profile(&app, "Liz").await;
     // Jerry is primary, so the pond's own screen acts as him and sets up both members.
-    app.clone()
+    let named = app
+        .clone()
         .oneshot(put(
             "/api/v1/settings",
             serde_json::json!({ "primary_profile_id": jerry }),
         ))
         .await
         .unwrap();
+    assert_eq!(named.status(), StatusCode::OK, "naming Jerry failed");
+    let liz = seed_profile(&app, "Liz").await;
     for (id, name) in [(&jerry, "Jay"), (&liz, "Lizzie")] {
         let resp = app
             .clone()

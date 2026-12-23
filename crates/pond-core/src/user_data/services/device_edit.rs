@@ -1,6 +1,8 @@
 //! Who may change a device row, and how a partial edit lands on it.
 
+use crate::user_data::domain::profile::Role;
 use crate::user_data::ports::device_registry::{Device, UpdateDeviceRequest};
+use crate::user_data::services::household_permission::{may_change_household, PermissionDecision};
 
 /// The client types a pairing records as a row's `device_type`: such a row is that client's own.
 pub const PAIRED_CLIENT_TYPES: [&str; 3] = ["gotg", "desktop", "cli"];
@@ -9,13 +11,43 @@ pub fn is_paired_client(device_type: &str) -> bool {
     PAIRED_CLIENT_TYPES.contains(&device_type)
 }
 
+/// Why a device row is not the caller's to change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditRefused {
+    /// It is another paired client's own row.
+    AnothersClient,
+    /// It is a shared row, and the caller may not change how the household is set up.
+    NotTheHousehold {
+        reason: &'static str,
+        grantable_by: Role,
+    },
+}
+
 /// A paired client's row is changed only by that client or the host, so one phone cannot rename
-/// another member's. A shared row (a light, a hub) is the household's: any authenticated caller.
-pub fn may_edit(row: &Device, caller_device: Option<&str>, caller_is_host: bool) -> bool {
-    if caller_is_host || !is_paired_client(&row.device_type) {
-        return true;
+/// another member's. A shared row (a light, a lock) is the household's: its room decides which
+/// guests may use it, so a guest does not change it.
+pub fn may_edit(
+    row: &Device,
+    caller_device: Option<&str>,
+    caller_is_host: bool,
+    caller_role: Option<Role>,
+) -> Result<(), EditRefused> {
+    if caller_is_host || caller_device == Some(row.id.as_str()) {
+        return Ok(());
     }
-    caller_device == Some(row.id.as_str())
+    if is_paired_client(&row.device_type) {
+        return Err(EditRefused::AnothersClient);
+    }
+    match may_change_household(caller_role) {
+        PermissionDecision::Allowed => Ok(()),
+        PermissionDecision::Denied {
+            reason,
+            grantable_by,
+        } => Err(EditRefused::NotTheHousehold {
+            reason,
+            grantable_by,
+        }),
+    }
 }
 
 /// A partial edit. `None` keeps the stored value; for hostname and room, `Some(None)` or a blank
@@ -74,30 +106,43 @@ mod tests {
     #[test]
     fn a_phone_edits_its_own_row_and_not_another_phones() {
         let amina = row("install-amina", "gotg");
-        assert!(may_edit(&amina, Some("install-amina"), false));
-        assert!(!may_edit(&amina, Some("install-liz"), false));
-        assert!(!may_edit(&amina, None, false));
+        for role in [Some(Role::Member), Some(Role::Guest), None] {
+            assert_eq!(may_edit(&amina, Some("install-amina"), false, role), Ok(()));
+        }
+        for (caller, role) in [
+            (Some("install-liz"), Some(Role::Owner)),
+            (None, Some(Role::Owner)),
+            (Some("install-ada"), Some(Role::Guest)),
+        ] {
+            assert_eq!(
+                may_edit(&amina, caller, false, role),
+                Err(EditRefused::AnothersClient)
+            );
+        }
     }
 
     #[test]
     fn the_host_edits_any_row() {
-        assert!(may_edit(&row("install-amina", "gotg"), None, true));
-        assert!(may_edit(
-            &row("desktop-1", "desktop"),
-            Some("install-liz"),
-            true
-        ));
+        for device_type in ["gotg", "desktop", "matter_light"] {
+            let row = row("device-1", device_type);
+            assert_eq!(may_edit(&row, Some("install-liz"), true, None), Ok(()));
+        }
     }
 
     #[test]
-    fn a_shared_row_is_any_callers_to_edit() {
+    fn a_shared_row_is_any_members_to_edit_and_no_guests() {
         for device_type in ["matter_light", "sensor", "pond", "smart_speaker"] {
-            assert!(may_edit(
-                &row("matter-7", device_type),
-                Some("install-liz"),
-                false
-            ));
-            assert!(may_edit(&row("matter-7", device_type), None, false));
+            let shared = row("matter-7", device_type);
+            let edited_by = |role| may_edit(&shared, Some("install-1"), false, role);
+            for role in [Role::Owner, Role::Member, Role::Developer] {
+                assert_eq!(edited_by(Some(role)), Ok(()));
+            }
+            for role in [Some(Role::Guest), None] {
+                assert!(matches!(
+                    edited_by(role),
+                    Err(EditRefused::NotTheHousehold { .. })
+                ));
+            }
         }
     }
 

@@ -433,10 +433,14 @@ pub struct Schedule {
     pub missed_run: Option<MissedRun>,
     /// The member who made it: they and the owner may change it. `None` is the household's, as
     /// is every schedule from before this was kept. It does not decide whose memories a run
-    /// reads; only [`TaskKind::MemberReminder`] runs as someone.
+    /// reads; only [`TaskKind::MemberReminder`] runs as someone. A guest's run may command only
+    /// the devices that guest may use.
     #[serde(default)]
     pub made_by: Option<String>,
 }
+
+/// What the id of a timer set in chat starts with.
+pub const TIMER_ID_PREFIX: &str = "timer-";
 
 /// Why a missed run did not happen, as its `Skipped` run's result says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,6 +487,17 @@ pub struct MissedRun {
 }
 
 impl Schedule {
+    /// Whether this is a countdown set in chat, which anyone who hears it may stop.
+    pub fn is_timer(&self) -> bool {
+        self.is_one_shot() && self.id.starts_with(TIMER_ID_PREFIX)
+    }
+
+    /// The member it takes, or the owner, to change this. A timer is nobody's to keep, though
+    /// `made_by` says who set it, which decides what its run may do.
+    pub fn keeper(&self) -> Option<&str> {
+        self.made_by.as_deref().filter(|_| !self.is_timer())
+    }
+
     /// Fires once, then deletes itself. Not a `TaskKind` variant: what and when are orthogonal.
     pub fn is_one_shot(&self) -> bool {
         self.fire_at.is_some()

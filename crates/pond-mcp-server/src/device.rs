@@ -5,8 +5,8 @@ use pond_core::models::domain::audio_device::{
 };
 use pond_core::shared::services::child_sessions::{process_child_sessions, ChildSessionRegistry};
 use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
-use pond_core::user_data::domain::profile::ProfileScope;
 use pond_core::user_data::ports::device_registry::{device_type_label, DeviceRegistry};
+use pond_core::user_data::ports::guest_device_access::GuestDeviceAccess;
 use pond_core::user_data::ports::guest_room_access::GuestRoomAccess;
 use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::ports::room_registry::RoomRegistry;
@@ -24,6 +24,9 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::sync::Arc;
+
+use crate::asker::Asker;
+use crate::guest_devices::DeviceReach;
 
 // ── Parameter structs ──────────────────────────────────────────────────────
 
@@ -54,13 +57,16 @@ pub struct DeviceMcpServer {
     device_registry: Arc<dyn DeviceRegistry + Send + Sync>,
     room_registry: Arc<dyn RoomRegistry + Send + Sync>,
     guest_room_access: Arc<dyn GuestRoomAccess + Send + Sync>,
+    guest_device_access: Arc<dyn GuestDeviceAccess + Send + Sync>,
     settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
     skill_repo: Arc<dyn UserSkillRepository + Send + Sync>,
-    /// Counts the household, for a caller no live turn resolves.
+    /// The caller's role, and the household's size for a caller no live turn resolves.
     profile_repo: Arc<dyn ProfileRepository + Send + Sync>,
     /// Live turns by engine session; `None` reads the registry installed with the orchestrator.
     turns: Option<Arc<TurnAuthorityRegistry>>,
     children: Arc<ChildSessionRegistry>,
+    /// Who is asking to change a setting of the home.
+    asker: Asker,
     #[allow(dead_code)] // accessed by rmcp's generated tool_handler code
     tool_router: ToolRouter<Self>,
 }
@@ -76,6 +82,7 @@ impl DeviceMcpServer {
         device_registry: Arc<dyn DeviceRegistry + Send + Sync>,
         room_registry: Arc<dyn RoomRegistry + Send + Sync>,
         guest_room_access: Arc<dyn GuestRoomAccess + Send + Sync>,
+        guest_device_access: Arc<dyn GuestDeviceAccess + Send + Sync>,
         settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
         skill_repo: Arc<dyn UserSkillRepository + Send + Sync>,
         profile_repo: Arc<dyn ProfileRepository + Send + Sync>,
@@ -84,11 +91,13 @@ impl DeviceMcpServer {
             device_registry,
             room_registry,
             guest_room_access,
+            guest_device_access,
             settings_repo,
             skill_repo,
             profile_repo,
             turns: None,
             children: process_child_sessions(),
+            asker: Asker::installed(),
             tool_router: Self::tool_router(),
         }
     }
@@ -117,8 +126,7 @@ impl DeviceMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         match self.device_registry.list_devices().await {
             Ok(devices) => {
-                // A guest only ever sees what it may also control; a device with no room is
-                // off-limits by default since there's nothing to check it against.
+                // A guest only ever sees what it may also control.
                 let scope = crate::session_meta::caller_scope(
                     &ctx,
                     self.turns.clone(),
@@ -126,23 +134,20 @@ impl DeviceMcpServer {
                     self.profile_repo.as_ref(),
                 )
                 .await;
-                let devices = if matches!(scope, ProfileScope::Guest) {
-                    let accessible = self
-                        .guest_room_access
-                        .accessible_room_ids()
-                        .await
-                        .unwrap_or_default();
-                    devices
-                        .into_iter()
-                        .filter(|d| {
-                            d.room_id
-                                .as_deref()
-                                .is_some_and(|id| accessible.contains(id))
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    devices
-                };
+                let profiles = self.profile_repo.as_ref();
+                let role = crate::session_meta::caller_role(&ctx, &scope, profiles).await;
+                let reach = DeviceReach::of(
+                    &scope,
+                    role,
+                    self.guest_room_access.as_ref(),
+                    self.guest_device_access.as_ref(),
+                    profiles,
+                )
+                .await;
+                let devices: Vec<_> = devices
+                    .into_iter()
+                    .filter(|d| reach.may_use(d).is_ok())
+                    .collect();
 
                 // The model answers in room names, so it is never handed an id to read out.
                 let rooms: std::collections::HashMap<String, String> = match self
@@ -160,7 +165,7 @@ impl DeviceMcpServer {
                     room_name(d.room_id.as_deref(), &rooms)
                 };
                 let text = if devices.is_empty() {
-                    if matches!(scope, ProfileScope::Guest) {
+                    if reach.is_held() {
                         "No devices are available to a guest here.".to_string()
                     } else {
                         "No devices registered.".to_string()
@@ -220,7 +225,7 @@ impl DeviceMcpServer {
     )]
     async fn set_audio_device(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<AudioDeviceParams>,
     ) -> Result<CallToolResult, ErrorData> {
         use crate::audio::{self, Pick};
@@ -268,6 +273,13 @@ impl DeviceMcpServer {
                 ));
             }
         };
+        let refused = self
+            .asker
+            .why_not_a_setting(&ctx.meta, "set_audio_device")
+            .await;
+        if let Some(why) = refused {
+            return text(why.into());
+        }
         let key = audio::pin_key(direction);
         let saved = async {
             self.settings_repo.set_key(key, pin).await?;
@@ -412,6 +424,7 @@ struct DeviceDeps {
     device_registry: Arc<dyn DeviceRegistry + Send + Sync>,
     room_registry: Arc<dyn RoomRegistry + Send + Sync>,
     guest_room_access: Arc<dyn GuestRoomAccess + Send + Sync>,
+    guest_device_access: Arc<dyn GuestDeviceAccess + Send + Sync>,
     settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
     skill_repo: Arc<dyn UserSkillRepository + Send + Sync>,
     profile_repo: Arc<dyn ProfileRepository + Send + Sync>,
@@ -437,6 +450,7 @@ pub fn init_device_deps(
     device_registry: Arc<dyn DeviceRegistry + Send + Sync>,
     room_registry: Arc<dyn RoomRegistry + Send + Sync>,
     guest_room_access: Arc<dyn GuestRoomAccess + Send + Sync>,
+    guest_device_access: Arc<dyn GuestDeviceAccess + Send + Sync>,
     settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
     skill_repo: Arc<dyn UserSkillRepository + Send + Sync>,
     profile_repo: Arc<dyn ProfileRepository + Send + Sync>,
@@ -445,6 +459,7 @@ pub fn init_device_deps(
         device_registry,
         room_registry,
         guest_room_access,
+        guest_device_access,
         settings_repo,
         skill_repo,
         profile_repo,
@@ -464,6 +479,7 @@ pub fn spawn_device_server(reader: DuplexStream, writer: DuplexStream) {
         deps.device_registry.clone(),
         deps.room_registry.clone(),
         deps.guest_room_access.clone(),
+        deps.guest_device_access.clone(),
         deps.settings_repo.clone(),
         deps.skill_repo.clone(),
         deps.profile_repo.clone(),
@@ -491,6 +507,7 @@ mod tests {
         );
     }
     use async_trait::async_trait;
+    use pond_core::user_data::domain::profile::{ProfileScope, Role};
     use pond_core::user_data::domain::settings::Settings;
     use pond_core::user_data::domain::skill::UserSkill;
     use pond_core::user_data::ports::device_registry::{Device, RegisterDeviceRequest};
@@ -565,6 +582,7 @@ mod tests {
             Arc::new(StubDeviceRegistry),
             Arc::new(MockRoomRegistry),
             Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+            Arc::new(pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess),
             Arc::new(StubSettings),
             Arc::new(StubSkills),
             Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),
@@ -619,6 +637,7 @@ mod tests {
             Arc::new(StubDeviceRegistry),
             Arc::new(MockRoomRegistry),
             Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+            Arc::new(pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess),
             Arc::new(StubSettings),
             Arc::new(StubSkillsWithData),
             Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),
@@ -737,6 +756,7 @@ mod tests {
             Arc::new(StubDeviceRegistry),
             Arc::new(MockRoomRegistry),
             Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+            Arc::new(pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess),
             settings.clone(),
             Arc::new(StubSkills),
             Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),
@@ -763,6 +783,18 @@ mod tests {
             listed,
             "Speakers: Built-in speakers (in use), USB PnP Audio Device. Chosen automatically."
         );
+        let mut a_guests = server.clone();
+        a_guests.asker = crate::asker::fakes::asked_by(Role::Guest).await;
+        let mut ctx = make_ctx(a_guests.clone()).await;
+        ctx.meta = crate::session_meta::fakes::meta();
+        let params = AudioDeviceParams {
+            which: "speaker".into(),
+            device: Some("the USB speaker".into()),
+        };
+        let refused = a_guests.set_audio_device(ctx, Parameters(params)).await;
+        let refused = tool_text(&refused.unwrap());
+        assert!(refused.contains("guests can't"), "{refused}");
+        assert!(settings.set.lock().unwrap().is_empty());
         let switched = ask("speaker", Some("the USB speaker")).await;
         assert!(
             switched.starts_with("The speaker is now USB PnP Audio Device (pinned"),
@@ -898,6 +930,7 @@ mod tests {
             Arc::new(OneDeviceInKitchen),
             Arc::new(OneRoomNamedKitchen),
             Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+            Arc::new(pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess),
             Arc::new(StubSettings),
             Arc::new(StubSkills),
             Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),
@@ -919,6 +952,7 @@ mod tests {
             Arc::new(OneDeviceInKitchen),
             Arc::new(OneRoomNamedKitchen),
             Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+            Arc::new(pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess),
             Arc::new(StubSettings),
             Arc::new(StubSkills),
             Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),
@@ -942,6 +976,62 @@ mod tests {
         let text = tool_text(&server.list_registered_devices(ctx).await.unwrap());
 
         assert_eq!(text, "No devices are available to a guest here.");
+    }
+
+    /// An invited guest has a profile, and is told of the devices they were given and no others.
+    #[tokio::test]
+    async fn an_invited_guest_is_told_only_of_the_devices_they_were_given() {
+        use pond_core::user_data::domain::profile::CreateProfileRequest;
+
+        struct Given(std::collections::HashSet<String>);
+        #[async_trait]
+        impl GuestDeviceAccess for Given {
+            async fn allow(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn revoke(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn allowed_devices(
+                &self,
+                _: &str,
+            ) -> anyhow::Result<std::collections::HashSet<String>> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let profiles =
+            Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new());
+        let mut ids = Vec::new();
+        for name in ["Jerry", "Ada"] {
+            let member = CreateProfileRequest {
+                display_name: name.into(),
+                avatar_emoji: "duck".into(),
+            };
+            ids.push(profiles.create(member).await.unwrap().id);
+        }
+        profiles.set_role(&ids[1], Role::Guest, None).await.unwrap();
+        let device = OneDeviceInKitchen.list_devices().await.unwrap().remove(0);
+
+        for (member, given, told) in [
+            (&ids[0], None, true),
+            (&ids[1], None, false),
+            (&ids[1], Some(device.id.clone()), true),
+        ] {
+            let server = DeviceMcpServer::new(
+                Arc::new(OneDeviceInKitchen),
+                Arc::new(OneRoomNamedKitchen),
+                Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+                Arc::new(Given(given.into_iter().collect())),
+                Arc::new(StubSettings),
+                Arc::new(StubSkills),
+                profiles.clone(),
+            );
+            let mut ctx = make_ctx(server.clone()).await;
+            ctx.extensions.insert(ProfileScope::Owner(member.clone()));
+            let text = tool_text(&server.list_registered_devices(ctx).await.unwrap());
+            assert_eq!(text.contains(&device.name), told, "{text}");
+        }
     }
 
     struct PairedPhoneRegistry;
@@ -981,6 +1071,7 @@ mod tests {
             Arc::new(PairedPhoneRegistry),
             Arc::new(OneRoomNamedKitchen),
             Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+            Arc::new(pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess),
             Arc::new(StubSettings),
             Arc::new(StubSkills),
             Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),

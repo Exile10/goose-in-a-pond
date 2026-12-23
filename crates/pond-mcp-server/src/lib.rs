@@ -1,9 +1,11 @@
 // ── Modular MCP servers ─────────────────────────────────────────────────────
+mod asker;
 pub mod audio;
 pub mod context;
 pub mod device;
 pub mod device_control;
 pub mod dispatcher;
+mod guest_devices;
 pub mod interview;
 pub mod knowledge;
 pub mod long_task;

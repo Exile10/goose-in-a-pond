@@ -283,6 +283,39 @@ async fn deleting_a_member_takes_their_private_reminders_and_leaves_the_rest() {
     assert_eq!(status, StatusCode::OK, "{answer}");
 }
 
+/// A timer says who set it only so its run goes by what they may do.
+#[tokio::test]
+async fn a_timer_is_any_members_to_stop_and_names_nobody() {
+    let (home, scheduler, _dir) = home().await;
+    scheduler
+        .create_task(CreateScheduleRequest {
+            id: "timer-1".into(),
+            label: "Eggs".into(),
+            cron: "@once".into(),
+            fire_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            once: false,
+            timezone: "UTC".into(),
+            kind: TaskKind::AgentPrompt {
+                prompt: "The eggs are done".into(),
+            },
+            ask_if_missed: false,
+            made_by: Some(home.jerry.clone()),
+        })
+        .await
+        .unwrap();
+    for uri in ["/api/v1/schedules", "/api/v1/schedules/upcoming"] {
+        let (status, listed) = home.send(Method::GET, uri, LIZ, None).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert!(listed.to_string().contains("Eggs"), "{uri}: {listed}");
+        assert!(!listed.to_string().contains(&home.jerry), "{uri}: {listed}");
+    }
+    let uri = "/api/v1/schedules/timer-1";
+    for (token, wanted) in [(ADA, StatusCode::FORBIDDEN), (LIZ, StatusCode::OK)] {
+        let (status, answer) = home.send(Method::DELETE, uri, token, None).await;
+        assert_eq!(status, wanted, "{token}: {answer}");
+    }
+}
+
 /// Ada made these while she was a member, or asked for them in chat.
 #[tokio::test]
 async fn a_guest_changes_no_household_schedule_not_even_one_they_made() {

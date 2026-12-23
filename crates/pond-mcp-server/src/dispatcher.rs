@@ -143,6 +143,7 @@ impl McpToolDispatcher {
             device_registry.clone(),
             room_registry,
             guest_room_access.clone(),
+            guest_device_access.clone(),
             settings_repo.clone(),
             skill_repo,
             profile_repo.clone(),
