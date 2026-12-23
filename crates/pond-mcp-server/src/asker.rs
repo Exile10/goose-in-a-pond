@@ -5,116 +5,112 @@
 use std::sync::Arc;
 
 use pond_core::security::ports::draft_authority::DraftAuthority;
+use pond_core::shared::services::child_sessions::ChildSessionRegistry;
 use pond_core::shared::services::long_task_runner::LONG_TASK_SESSION_PREFIX;
 use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
-use pond_core::user_data::domain::profile::{Profile, Role};
+use pond_core::user_data::domain::profile::{Profile, ProfileScope, Role};
 use pond_core::user_data::domain::schedule::Schedule;
 use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::ports::scheduler::SchedulerPort;
 use pond_core::user_data::services::proactive_review::REVIEW_SESSION_PREFIX;
+use pond_core::user_data::services::run_say::{say_of, RunSay};
 use rmcp::model::RequestMetaObject;
+use rmcp::service::RequestContext;
+use rmcp::RoleServer;
 
+use crate::session_meta::SCHEDULE_SESSION_PREFIX;
 use crate::Dep;
 
-/// The pond session prefix of a schedule's run (`schedule_executors.rs`).
-pub(crate) const SCHEDULE_SESSION_PREFIX: &str = "sched-";
+/// Whom a run acts as over devices, and their household role.
+fn acts_as(say: RunSay) -> (ProfileScope, Option<Role>) {
+    match say {
+        RunSay::Household { .. } => (ProfileScope::Household, Some(Role::Owner)),
+        RunSay::Guests {
+            made_by: Some(maker),
+            role,
+        } => (ProfileScope::Owner(maker), role),
+        RunSay::Guests { made_by: None, .. } => (ProfileScope::Guest, None),
+    }
+}
 
-/// Whose say a schedule's run has.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum RunSay {
-    /// The household's, which set it up.
-    Household { made_by: Option<String> },
-    /// No more than a guest's: its maker is one now, or it cannot be told apart from a guest's.
-    Guests {
-        made_by: Option<String>,
-        role: Option<Role>,
-    },
+/// Whom a call acts as over devices, and their household role: carried by a direct dispatch, else
+/// read from the turn behind the call. A schedule's run has nobody present, so it has the say of
+/// whoever made it, in a home of one too: what a guest left there is not the household's.
+pub(crate) async fn device_caller(
+    ctx: &RequestContext<RoleServer>,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+    children: &ChildSessionRegistry,
+    members: &(dyn ProfileRepository + Send + Sync),
+    scheduler: Option<&dyn SchedulerPort>,
+) -> (ProfileScope, Option<Role>) {
+    if let Some(run) = crate::session_meta::scheduled_run(&ctx.meta, turns.clone()) {
+        let nobodys = crate::session_meta::turn_is_nobodys(&ctx.meta, turns);
+        return acts_as(run_say(&run, nobodys, scheduler, Some(members)).await);
+    }
+    let scope = crate::session_meta::caller_scope(ctx, turns, children, members).await;
+    let role = crate::session_meta::caller_role(ctx, &scope, members).await;
+    (scope, role)
 }
 
 /// Whose say the run in session `run` has: the household's, which set it up, unless who made it is
-/// a guest now, whose run may do no more than they may.
-pub(crate) async fn run_say(
+/// a guest now, whose run may do no more than they may. `nobodys` is whether its turn is held
+/// as nobody's, which decides for a schedule removed since: the run keeps the household's say in a
+/// home of one, and is held as a guest's in a home of several, where every run's turn is nobody's.
+async fn run_say(
     run: &str,
+    nobodys: bool,
     scheduler: Option<&dyn SchedulerPort>,
     members: Option<&(dyn ProfileRepository + Send + Sync)>,
 ) -> RunSay {
-    if [LONG_TASK_SESSION_PREFIX, REVIEW_SESSION_PREFIX]
-        .iter()
-        .any(|own_work| run.starts_with(own_work))
-    {
-        return RunSay::Household { made_by: None };
-    }
-    let Some(schedule) = schedule_of(run, scheduler).await else {
-        return RunSay::Guests {
-            made_by: None,
-            role: None,
-        };
+    let nobody_known = RunSay::Guests {
+        made_by: None,
+        role: None,
     };
-    let Some(maker) = schedule.made_by.clone() else {
-        return RunSay::Household { made_by: None };
-    };
-    let found = match members {
-        Some(members) => members.get(&maker).await,
-        None => Err(anyhow::anyhow!("no member store is installed")),
-    };
-    let role = match found {
-        Ok(Some(member)) if member.role != Role::Guest => {
-            return RunSay::Household {
-                made_by: Some(maker),
-            }
+    match schedule_of(run, scheduler).await {
+        Ok(Some(schedule)) => say_of(&schedule, members).await,
+        // The pond's own work has no schedule behind it. One somebody named like it has.
+        Ok(None)
+            if [LONG_TASK_SESSION_PREFIX, REVIEW_SESSION_PREFIX]
+                .iter()
+                .any(|own_work| run.starts_with(own_work)) =>
+        {
+            RunSay::Household { made_by: None }
         }
-        // The household's own outlives the member who made it. A timer has no other keeper,
-        // and may have been a guest's.
-        Ok(None) if !schedule.is_timer() => {
-            return RunSay::Household {
-                made_by: Some(maker),
-            }
+        Ok(None) if !nobodys => {
+            tracing::info!(
+                run,
+                "this run's schedule was removed as it ran; it keeps the household's say"
+            );
+            RunSay::Household { made_by: None }
         }
-        Ok(found) => found.map(|member| member.role),
-        Err(e) => {
-            tracing::warn!(error = %e, run, "could not read who made this schedule");
-            None
-        }
-    };
-    tracing::info!(
-        kind = "schedule_held_to_its_maker",
-        run,
-        made_by = %maker,
-        ?role,
-        "a schedule's run may do only what its maker may"
-    );
-    RunSay::Guests {
-        made_by: Some(maker),
-        role,
-    }
-}
-
-/// The schedule behind the run session `sched-{id}-{when}`.
-async fn schedule_of(run: &str, scheduler: Option<&dyn SchedulerPort>) -> Option<Schedule> {
-    let schedules = match scheduler {
-        Some(scheduler) => scheduler.list_tasks().await,
-        None => Ok(Vec::new()),
-    };
-    let found = schedules.map(|all| {
-        all.into_iter()
-            .filter(|s| run.starts_with(&format!("{SCHEDULE_SESSION_PREFIX}{}-", s.id)))
-            // One id may start another; the longest is the one that ran.
-            .max_by_key(|s| s.id.len())
-    });
-    match found {
-        Ok(Some(schedule)) => Some(schedule),
         Ok(None) => {
             tracing::warn!(
                 run,
                 "no schedule is behind this run; holding it as a guest's"
             );
-            None
+            nobody_known
         }
         Err(e) => {
             tracing::warn!(error = %e, run, "schedules unreadable; holding this run as a guest's");
-            None
+            nobody_known
         }
     }
+}
+
+/// The schedule behind the run session `sched-{id}-{when}`.
+async fn schedule_of(
+    run: &str,
+    scheduler: Option<&dyn SchedulerPort>,
+) -> anyhow::Result<Option<Schedule>> {
+    let Some(scheduler) = scheduler else {
+        return Ok(None);
+    };
+    let schedules = scheduler.list_tasks().await?;
+    Ok(schedules
+        .into_iter()
+        .filter(|s| run.starts_with(&format!("{SCHEDULE_SESSION_PREFIX}{}-", s.id)))
+        // One id may start another; the longest is the one that ran.
+        .max_by_key(|s| s.id.len()))
 }
 
 /// What tells who a chat call is for.
@@ -141,29 +137,25 @@ impl Asker {
 
     /// The member speaking, or why there is none.
     pub(crate) async fn speaker(&self, meta: &RequestMetaObject) -> Result<String, &'static str> {
-        crate::session_meta::speaking_member(self.authority.get(), meta).await
+        crate::session_meta::speaking_member(self.authority.get(), self.turns.clone(), meta).await
     }
 
     /// The run this call belongs to, or `None` when it is no schedule's.
     async fn run(&self, meta: &RequestMetaObject) -> Option<RunSay> {
-        let run = crate::session_meta::turn_session(meta, self.turns.clone())
-            .filter(|session| session.starts_with(SCHEDULE_SESSION_PREFIX))?;
+        let run = crate::session_meta::scheduled_run(meta, self.turns.clone())?;
+        let nobodys = crate::session_meta::turn_is_nobodys(meta, self.turns.clone());
         let (scheduler, members) = (self.scheduler.get(), self.members.get());
-        Some(run_say(&run, scheduler.as_deref(), members.as_deref()).await)
+        Some(run_say(&run, nobodys, scheduler.as_deref(), members.as_deref()).await)
     }
 
-    /// Who is recorded as having made what this call makes: the member speaking, else the maker of
-    /// the schedule whose run it is. `None` when nobody is identified: it is then the household's,
+    /// Who is recorded as having made what this call makes: the maker of the schedule whose run it
+    /// is, else the member speaking. `None` when nobody is identified: it is then the household's,
     /// as anyone in the room may have asked for it. `Err` is the reply for a run whose maker cannot
     /// be told, or what it made would have more say than the run does.
     pub(crate) async fn maker(
         &self,
         meta: &RequestMetaObject,
     ) -> Result<Option<String>, &'static str> {
-        let why = match self.speaker(meta).await {
-            Ok(member) => return Ok(Some(member)),
-            Err(why) => why,
-        };
         match self.run(meta).await {
             Some(RunSay::Guests { made_by: None, .. }) => {
                 tracing::info!(
@@ -173,22 +165,28 @@ impl Asker {
                 Err("Nothing was set: the Pond could not tell who set up the task that asked.")
             }
             Some(RunSay::Guests { made_by, .. } | RunSay::Household { made_by }) => Ok(made_by),
-            None => {
-                tracing::debug!(why, "a schedule made in chat is the household's");
-                Ok(None)
-            }
+            None => match self.speaker(meta).await {
+                Ok(member) => Ok(Some(member)),
+                Err(why) => {
+                    tracing::debug!(why, "a schedule made in chat is the household's");
+                    Ok(None)
+                }
+            },
         }
     }
 
     /// Whether this is known to be a guest's call: one speaking, or a run held as a guest's. A
     /// voice or phone nobody recognises is not one: it may be any member.
     pub(crate) async fn is_a_guest(&self, meta: &RequestMetaObject) -> bool {
+        if let Some(say) = self.run(meta).await {
+            return matches!(say, RunSay::Guests { .. });
+        }
         match self.speaker(meta).await {
             Ok(speaker) => self
                 .member(Some(&speaker))
                 .await
                 .is_some_and(|member| member.role == Role::Guest),
-            Err(_) => matches!(self.run(meta).await, Some(RunSay::Guests { .. })),
+            Err(_) => false,
         }
     }
 

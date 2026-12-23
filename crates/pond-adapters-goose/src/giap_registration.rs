@@ -82,6 +82,10 @@ pub fn register_giap_extensions(
         registered.push("giap-memory".into());
     }
 
+    if let Some(scheduler) = &scheduler {
+        pond_mcp_server::install_scheduler(scheduler.clone());
+    }
+
     if settings.ext_schedule_enabled {
         if let Some(sched) = &scheduler {
             pond_mcp_server::init_schedule_deps(sched.clone(), settings_repo.clone());

@@ -14,7 +14,6 @@ use pond_core::shared::domain::when_said::due_from_words;
 use pond_core::shared::ports::todo::TodoRepository;
 use pond_core::shared::services::todo_add::{add_once, AddedTodo};
 use pond_core::user_data::domain::message_note::Receipt;
-use pond_core::user_data::domain::profile::ProfileScope;
 use pond_core::user_data::ports::prompt_template::PromptTemplateRepository;
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -263,12 +262,9 @@ pub(crate) async fn speaker(meta: &RequestMetaObject) -> Option<String> {
     if owner.is_some() {
         return owner;
     }
-    let authority = crate::speaker_authority()?;
-    match authority.actor_for_engine_session(&session).await {
-        Some((ProfileScope::Owner(id), _)) => Some(id),
-        Some((ProfileScope::Household, _)) => authority.sole_member().await,
-        _ => None,
-    }
+    crate::session_meta::speaking_member(crate::speaker_authority(), None, meta)
+        .await
+        .ok()
 }
 
 pub(crate) async fn household_zone() -> Tz {

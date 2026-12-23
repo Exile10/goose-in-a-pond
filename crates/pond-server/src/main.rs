@@ -3435,24 +3435,25 @@ async fn run_server(
 
     // ── Fill the deferred schedule executor now that the agent exists ─────────
     {
-        let real_executor = Arc::new(
-            AgentScheduleExecutor::new(
-                agent.clone(),
-                session_storage.clone(),
-                Some(device_control.clone()),
-                settings.schedule_max_concurrent,
-                tts.clone(),
-                Some(settings_repo.clone()),
-            )
-            .with_profiles(Arc::new(SqliteProfileRepository::new(db.system.clone())))
-            .with_device_registry(device_registry.clone())
-            .with_member_delivery(pond_mcp_server::member_notifier),
-        );
+        let mut real_executor = AgentScheduleExecutor::new(
+            agent.clone(),
+            session_storage.clone(),
+            Some(device_control.clone()),
+            settings.schedule_max_concurrent,
+            tts.clone(),
+            Some(settings_repo.clone()),
+        )
+        .with_profiles(Arc::new(SqliteProfileRepository::new(db.system.clone())))
+        .with_device_registry(device_registry.clone())
+        .with_member_delivery(pond_mcp_server::member_notifier);
+        if let Some(scheduler) = &scheduler {
+            real_executor = real_executor.with_schedules(scheduler.clone());
+        }
         deferred_executor
-            .init(
-                real_executor
-                    as Arc<dyn pond_core::user_data::ports::schedule_execution::ScheduleExecutor>,
-            )
+            .init(Arc::new(real_executor)
+                as Arc<
+                    dyn pond_core::user_data::ports::schedule_execution::ScheduleExecutor,
+                >)
             .await;
         tracing::info!("schedule executor initialized — agent-prompt schedules are now active");
     }

@@ -63,7 +63,7 @@ the rest (`crates/pond-api/src/host_guard.rs`, layered outermost on the dashboar
 | `POST /tts` | a valid bearer token, or the credential |
 | `POST /test/speak` | the credential, token or not |
 | `PUT /devices/{id}` on a paired client's row (`gotg`, `desktop`, `cli`) | that device's own token, or the credential (`device_edit::may_edit`) |
-| `/connections` writes | the credential, or the claimant's or a household member's device ([connections](architecture/pond-connections.md)) |
+| `/connections` writes | the credential, the claimant's device while the pond is being set up, or the device of a member who is not a guest ([connections](architecture/pond-connections.md)) |
 
 Where a route admits "a token or the credential" the handler checks the bearer itself
 (`routes.rs::bearer_or_host_credential`), because the middleware skips the token for a loopback

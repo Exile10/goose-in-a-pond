@@ -25,7 +25,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use std::sync::Arc;
 
-use crate::asker::Asker;
+use crate::asker::{device_caller, Asker};
 use crate::guest_devices::DeviceReach;
 
 // ── Parameter structs ──────────────────────────────────────────────────────
@@ -127,15 +127,16 @@ impl DeviceMcpServer {
         match self.device_registry.list_devices().await {
             Ok(devices) => {
                 // A guest only ever sees what it may also control.
-                let scope = crate::session_meta::caller_scope(
+                let profiles = self.profile_repo.as_ref();
+                let scheduler = self.asker.scheduler.get();
+                let (scope, role) = device_caller(
                     &ctx,
                     self.turns.clone(),
                     &self.children,
-                    self.profile_repo.as_ref(),
+                    profiles,
+                    scheduler.as_deref(),
                 )
                 .await;
-                let profiles = self.profile_repo.as_ref();
-                let role = crate::session_meta::caller_role(&ctx, &scope, profiles).await;
                 let reach = DeviceReach::of(
                     &scope,
                     role,
@@ -976,6 +977,54 @@ mod tests {
         let text = tool_text(&server.list_registered_devices(ctx).await.unwrap());
 
         assert_eq!(text, "No devices are available to a guest here.");
+    }
+
+    /// Jerry lives alone; "gone" was a guest whose timer is still set.
+    #[tokio::test]
+    async fn a_run_is_told_only_of_the_devices_its_maker_may_use() {
+        use crate::device_control::tests::schedule;
+        use crate::schedule::private_reminder_tests::Stored;
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        for (id, maker, told) in [
+            ("lights", None, true),
+            ("lights", Some("gone"), true),
+            ("timer-5f1c", None, true),
+            ("timer-5f1c", Some("gone"), false),
+        ] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let mut server = DeviceMcpServer::new(
+                Arc::new(OneDeviceInKitchen),
+                Arc::new(OneRoomNamedKitchen),
+                Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+                Arc::new(
+                    pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess,
+                ),
+                Arc::new(StubSettings),
+                Arc::new(StubSkills),
+                Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),
+            )
+            .with_registries(turns.clone(), Arc::new(ChildSessionRegistry::new()));
+            let stored = Stored(std::sync::Mutex::new(vec![schedule(id, maker)]));
+            server.asker.scheduler = crate::Dep::Fixed(Some(Arc::new(stored)));
+            let _lease = turns.publish(
+                "engine-run",
+                DelegationAuthority::for_turn(
+                    format!("sched-{id}-1794700000"),
+                    ProfileScope::Household,
+                    ["giap-device__list_registered_devices"],
+                ),
+                Default::default(),
+            );
+            let mut ctx = make_ctx(server.clone()).await;
+            ctx.meta.0.insert(
+                crate::session_meta::SESSION_ID_META_KEY.to_string(),
+                serde_json::json!("engine-run"),
+            );
+
+            let text = tool_text(&server.list_registered_devices(ctx).await.unwrap());
+
+            assert_eq!(text.contains("Kitchen"), told, "{id} {maker:?}: {text}");
+        }
     }
 
     /// An invited guest has a profile, and is told of the devices they were given and no others.

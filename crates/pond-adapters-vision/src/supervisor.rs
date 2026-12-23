@@ -197,17 +197,151 @@ pub fn capture_change(running: &CaptureSpec, desired: &DesiredCapture) -> Option
     }
 }
 
-/// `rtsp://user:pass@host/x` becomes `rtsp://***@host/x`; anything without credentials is kept.
+/// What a stream address's settings may be called and still be shown; any other may be a login.
+const SHOWN_PARAMS: [&str; 8] = [
+    "ch",
+    "channel",
+    "stream",
+    "subtype",
+    "resolution",
+    "width",
+    "height",
+    "fps",
+];
+
+/// Whether `param` may be shown as it is: a stream's own setting, with a value too plain to hold
+/// another one.
+fn is_shown(param: &str) -> bool {
+    param.split_once('=').is_some_and(|(name, value)| {
+        SHOWN_PARAMS.contains(&name.to_ascii_lowercase().as_str())
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    })
+}
+
+/// What `param` holds after its name, or `None` when it has no name: base64 ends in `=` too.
+fn value_of(param: &str) -> Option<(&str, &str)> {
+    param
+        .split_once('=')
+        .filter(|(_, value)| value.chars().any(|c| c != '='))
+}
+
+/// `name=value` with the value hidden, unless it [`is_shown`]; hidden whole when nothing names it.
+fn redact_param(param: &str) -> String {
+    match value_of(param) {
+        _ if param.is_empty() || is_shown(param) => param.to_string(),
+        Some((name, _)) => format!("{name}=***"),
+        None => "***".to_string(),
+    }
+}
+
+/// `source` as its scheme with the slashes after it, however many were typed, and the rest. `None`
+/// for a device or a file, which has no login.
+fn address_parts(source: &str) -> Option<(&str, &str)> {
+    let is_scheme = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    };
+    let slashes = match source.find(":/") {
+        Some(at) if is_scheme(&source[..at]) => at + 1,
+        // Typed without its scheme, which the camera refuses and which is stored all the same.
+        _ if source.starts_with('/') && !source.starts_with("//") => return None,
+        _ => 0,
+    };
+    let rest = source[slashes..].trim_start_matches('/');
+    Some((&source[..source.len() - rest.len()], rest))
+}
+
+/// Where the login at the start of `rest` ends, at its `@`. A login may hold `/`, `?` and `#`
+/// unescaped, so it ends at the last `@` when there could be one at all. What follows a `:` may be
+/// a port or the start of a password, and is taken for the password.
+fn login_ends(rest: &str) -> Option<usize> {
+    let at = rest.rfind('@')?;
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let has_login = authority.contains('@') || (!rest.starts_with('[') && rest[..at].contains(':'));
+    has_login.then_some(at)
+}
+
+/// Whether `source` holds a login that [`redact_source`] hid, so it is no whole address. A
+/// password with stars in it is one.
+pub fn hides_a_login(source: &str) -> bool {
+    source
+        .split(['/', '?', '#', '&', '=', '@', ':'])
+        .any(|part| part == "***")
+}
+
+/// A camera's address without its login: `rtsp://user:pass@host/x` becomes `rtsp://***@host/x`, and
+/// a login among the settings after `?`, or in a part of the path that holds settings, is hidden. An
+/// address with nothing to hide is kept, and one whose login cannot be told from its settings is
+/// hidden whole. A login that is a plain part of the path cannot be told from the stream's name, and
+/// stays.
 pub fn redact_source(source: &str) -> String {
-    let Some((scheme, rest)) = source.split_once("://") else {
+    let Some((scheme, rest)) = address_parts(source) else {
         return source.to_string();
     };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    match authority.rfind('@') {
-        Some(at) => format!("{scheme}://***@{}{tail}", &authority[at + 1..]),
-        None => source.to_string(),
+    let (login, rest) = match login_ends(rest) {
+        // The last `@` may be a setting's own, and what follows it the end of a password.
+        Some(at) if rest[..at].contains('=') => return format!("{scheme}***"),
+        Some(at) => ("***@", &rest[at + 1..]),
+        None => ("", rest),
+    };
+    let query_at = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (path, query) = rest.split_at(query_at);
+    let path: Vec<String> = path
+        .split('/')
+        .map(|part| match part.contains('=') {
+            true => part
+                .split('&')
+                .map(redact_param)
+                .collect::<Vec<_>>()
+                .join("&"),
+            false => part.to_string(),
+        })
+        .collect();
+    let mut shown = format!("{scheme}{login}{}", path.join("/"));
+    if let Some(mark) = query.get(..1) {
+        let params: Vec<String> = query[1..].split('&').map(redact_param).collect();
+        shown.push_str(mark);
+        shown.push_str(&params.join("&"));
     }
+    shown
+}
+
+/// Everything [`redact_source`] hides in `source`, which a tool may repeat in its own words;
+/// longest first, so that hiding one leaves no end of another.
+pub(crate) fn secrets_in(source: &str) -> Vec<String> {
+    let Some((_, rest)) = address_parts(source) else {
+        return Vec::new();
+    };
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    // Where the login ends to a tool that takes its marks as they stand, and where it was meant to.
+    let ends = [authority.rfind('@'), login_ends(rest)];
+    let logins = ends.into_iter().flatten().map(|at| &rest[..at]);
+    // A shorter one would blank out ordinary words in the message.
+    let long_enough = |value: &&str| value.len() >= 3;
+    let (path, query) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    // A part of the path that names nothing is shown.
+    let in_path = path.split(['/', '&']).filter(|part| part.contains('='));
+    let mut secrets: Vec<String> = logins
+        .flat_map(|login| {
+            let password = login.split_once(':').map(|(_, password)| password);
+            [Some(login), password.filter(long_enough)]
+        })
+        .flatten()
+        .chain(
+            in_path
+                .chain(query.split(['?', '#', '&']))
+                .filter(|param| !is_shown(param))
+                .map(|param| value_of(param).map_or(param, |(_, value)| value))
+                .filter(long_enough),
+        )
+        .map(str::to_string)
+        .collect();
+    secrets.retain(|s| !s.is_empty());
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    secrets
 }
 
 pub struct VisionSupervisor {
@@ -689,6 +823,66 @@ mod tests {
             "an @ in the path is not a credential"
         );
         assert_eq!(redact_source("/dev/video0"), "/dev/video0");
+        for (address, shown) in [
+            // Marks a login should have escaped.
+            ("rtsp://ann:a/b?c#d@cam/live", "rtsp://***@cam/live"),
+            ("rtsp://ann:a@b/c@cam/live", "rtsp://***@cam/live"),
+            // Logins carried as settings.
+            (
+                "http://cam:80/video.cgi?usr=amina&pwd=duck&channel=2",
+                "http://cam:80/video.cgi?usr=***&pwd=***&channel=2",
+            ),
+            ("http://cam/snap?duck", "http://cam/snap?***"),
+            (
+                "rtsp://cam:554/user=amina&password=duck&channel=1&stream=0.sdp",
+                "rtsp://cam:554/user=***&password=***&channel=1&stream=0.sdp",
+            ),
+            (
+                "rtsp://cam/user=amina_password=duck_channel=1",
+                "rtsp://cam/user=***",
+            ),
+            ("rtsp://cam:554/h264/ch1", "rtsp://cam:554/h264/ch1"),
+            // An @ that ends no login.
+            ("rtsp://[fe80::1]/live@1", "rtsp://[fe80::1]/live@1"),
+            // A port, or a password that starts with digits.
+            ("rtsp://cam:554/live@1", "rtsp://***@1"),
+            ("rtsp://ann:123/duck@cam/live", "rtsp://***@cam/live"),
+            ("rtsp://ann/b:duck@cam/live", "rtsp://***@cam/live"),
+            ("rtsp://ann:123#duck@cam/live", "rtsp://***@cam/live"),
+            // Too few slashes, too many, and no scheme before them.
+            ("rtsp:/ann:duck@cam/live", "rtsp:/***@cam/live"),
+            ("rtsp:///ann:duck@cam/live", "rtsp:///***@cam/live"),
+            ("//ann:duck@cam/live", "//***@cam/live"),
+            (
+                "cam/live?pwd=duck&from=rtsp://x",
+                "cam/live?pwd=***&from=***",
+            ),
+            // A login in base64.
+            ("http://cam/snap?YW5uOmR1Y2s=", "http://cam/snap?***"),
+            (
+                "http://cam:80/video.cgi?usr=ann&pwd=duck@pond",
+                "http://***",
+            ),
+            ("rtsp://ann:duck@cam/x?password=duck@pond", "rtsp://***"),
+            // A setting that is shown, with a login joined to it.
+            (
+                "rtsp://cam/channel=1_password=duck",
+                "rtsp://cam/channel=***",
+            ),
+            (
+                "http://cam/v?channel=1;pwd=duck",
+                "http://cam/v?channel=***",
+            ),
+            ("http://cam/v?ch=1#pwd=duck", "http://cam/v?ch=***"),
+            // Typed without its scheme.
+            ("ann:duck@cam:554/live", "***@cam:554/live"),
+        ] {
+            assert_eq!(redact_source(address), shown);
+            assert_eq!(hides_a_login(shown), address != shown, "{shown}");
+            for secret in secrets_in(address) {
+                assert!(!shown.contains(&secret), "{secret} in {shown}");
+            }
+        }
     }
 
     /// A source that yields a frame every few milliseconds until dropped.

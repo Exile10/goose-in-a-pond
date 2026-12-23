@@ -21,6 +21,7 @@ use pond_core::network::services::connection_changes::{
 use pond_core::network::services::wifi_connections::WifiConnections;
 use pond_core::security::domain::proven_device::{DeviceRung, ProvenDevice};
 use pond_core::security::ports::policy::Principal;
+use pond_core::user_data::domain::profile::ProfileScope;
 use pond_core::user_data::ports::device_attribution::DeviceAttribution;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -73,46 +74,42 @@ fn wired(connections: Option<Extension<Arc<Connections>>>) -> Result<Arc<Connect
         .ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE, UNSUPPORTED))
 }
 
-/// Whether this caller may use the write routes. The attribution store is read only when neither
-/// the host credential nor the claim already answers.
+/// Whether this caller may use the write routes.
 async fn change_access(
-    state: &AppState,
+    state: &Arc<AppState>,
     principal: Option<&Principal>,
     credential: Option<&HostCredential>,
     headers: &HeaderMap,
 ) -> Result<(), ChangeRefusal> {
     if crate::host_guard::presents_credential(credential, headers) {
-        return may_change_connections(true, None, None, &DeviceRung::NoDevice);
+        return may_change_connections(true, None, false, &DeviceRung::NoDevice, None);
     }
     let device = principal.map_or_else(ProvenDevice::none, ProvenDevice::from_principal);
-    let claimant = match (&state.setup_claims, device.id()) {
-        (Some(claims), Some(_)) => claims.claimed_by().await.unwrap_or_else(|error| {
-            tracing::warn!(%error, "connections: the claim is unreadable; nobody counts as its claimant");
-            None
-        }),
-        _ => None,
-    };
+    let caller = principal.cloned().map(Extension);
+    let setting_up = crate::routes::is_the_setup_wizard(state, caller.as_ref()).await;
     let attribution = match device.id() {
-        Some(id) if claimant.as_deref() != Some(id) => {
+        Some(id) => {
             pond_infra::sqlite_device_attribution::SqliteDeviceAttribution::new(
                 state.db.system.clone(),
             )
             .device_profile(id)
             .await
         }
-        _ => Ok(None),
+        None => Ok(None),
     };
-    may_change_connections(
-        false,
-        device.id(),
-        claimant.as_deref(),
-        &device.rung(attribution),
-    )
+    let rung = device.rung(attribution);
+    let role = match &rung {
+        DeviceRung::Member(id) => {
+            crate::routes::resolve_role(state, &ProfileScope::Owner(id.clone())).await
+        }
+        _ => None,
+    };
+    may_change_connections(false, device.id(), setting_up, &rung, role)
 }
 
 /// The write routes' gate: `403 not_allowed`, logged with who asked and why not.
 async fn require_changer(
-    state: &AppState,
+    state: &Arc<AppState>,
     principal: Option<&Principal>,
     credential: Option<&HostCredential>,
     headers: &HeaderMap,

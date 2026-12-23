@@ -21,6 +21,7 @@ use pond_core::user_data::ports::scheduler::SchedulerPort;
 use pond_core::user_data::ports::session_storage::SessionStorage;
 use pond_core::user_data::ports::settings::SettingsRepository;
 use pond_core::user_data::services::identity_resolution;
+use pond_core::user_data::services::run_say::{say_of, RunSay};
 use std::sync::Arc;
 use tokio::sync::{OnceCell, Semaphore};
 
@@ -114,6 +115,8 @@ pub struct AgentScheduleExecutor {
     /// Counted each run: a household schedule has no owner, so its scope is a turn nobody
     /// identifies. Also names the member a reminder is for, when it is said aloud.
     profiles: Option<Arc<dyn ProfileRepository + Send + Sync>>,
+    /// Read each run for who made it, whose run may do no more than they may.
+    schedules: Option<Arc<dyn SchedulerPort>>,
     /// Read when a reminder fires: delivery is installed after the scheduler starts.
     member_notifier: fn() -> Option<Arc<dyn MemberNotifier>>,
 }
@@ -137,6 +140,7 @@ impl AgentScheduleExecutor {
             announcer: voice_output.map(Announcer::new),
             settings_repo,
             profiles: None,
+            schedules: None,
             member_notifier: || None,
         }
     }
@@ -144,6 +148,38 @@ impl AgentScheduleExecutor {
     pub fn with_profiles(mut self, profiles: Arc<dyn ProfileRepository + Send + Sync>) -> Self {
         self.profiles = Some(profiles);
         self
+    }
+
+    pub fn with_schedules(mut self, schedules: Arc<dyn SchedulerPort>) -> Self {
+        self.schedules = Some(schedules);
+        self
+    }
+
+    /// A household schedule has no owner: on a pond of two members a run must not read either's
+    /// memories. In a home of one nobody else is there to be told apart from, which would hand its
+    /// member's own things to a run a guest left behind.
+    async fn run_scope(&self, task_id: &str) -> ProfileScope {
+        let members = self.profiles.as_deref();
+        if let Some(schedules) = &self.schedules {
+            match schedules.list_tasks().await {
+                Ok(tasks) => match tasks.iter().find(|task| task.id == task_id) {
+                    Some(task) => {
+                        if let RunSay::Guests { .. } = say_of(task, members).await {
+                            return ProfileScope::Guest;
+                        }
+                    }
+                    None => {
+                        tracing::warn!(task_id = %task_id, "[scheduler] this task was deleted before it ran; running it as nobody's");
+                        return ProfileScope::Guest;
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, task_id = %task_id, "[scheduler] could not read who made this task; running it as nobody's");
+                    return ProfileScope::Guest;
+                }
+            }
+        }
+        identity_resolution::scope_without_evidence(members).await
     }
 
     pub fn with_device_registry(mut self, registry: Arc<dyn DeviceRegistry + Send + Sync>) -> Self {
@@ -223,7 +259,9 @@ impl AgentScheduleExecutor {
     /// the Daily Brief's first call now and then spent itself planning, and the same prompt
     /// answered in full a few minutes later; failing the run left the household with no brief.
     async fn run_agent_prompt(&self, task_id: &str, prompt: &str) -> Result<String> {
-        match self.prompt_once(task_id, prompt, 1).await {
+        // Read once, so that both tries have one scope if the task is deleted between them.
+        let scope = self.run_scope(task_id).await;
+        match self.prompt_once(task_id, prompt, scope.clone(), 1).await {
             Err(e) if Self::worth_retrying(&e) => {
                 tracing::warn!(
                     kind = "schedule_retry",
@@ -231,7 +269,7 @@ impl AgentScheduleExecutor {
                     error = %e,
                     "[scheduler] task {task_id} ended without an answer; running it once more"
                 );
-                self.prompt_once(task_id, prompt, 2).await
+                self.prompt_once(task_id, prompt, scope, 2).await
             }
             outcome => outcome,
         }
@@ -275,7 +313,13 @@ impl AgentScheduleExecutor {
     }
 
     /// One attempt at a run, in its own session; `attempt` counts from 1.
-    async fn prompt_once(&self, task_id: &str, prompt: &str, attempt: u32) -> Result<String> {
+    async fn prompt_once(
+        &self,
+        task_id: &str,
+        prompt: &str,
+        scope: ProfileScope,
+        attempt: u32,
+    ) -> Result<String> {
         let session_id = self.run_session(task_id, attempt).await;
         let should_speak = self.may_speak(task_id).await;
 
@@ -287,10 +331,7 @@ impl AgentScheduleExecutor {
             audio: Vec::new(),
             voice_mode: should_speak,
             canvas_mode: false,
-            // A household schedule has no owner: on a pond of two members a run must not read
-            // either's memories.
-            profile_scope: identity_resolution::scope_without_evidence(self.profiles.as_deref())
-                .await,
+            profile_scope: scope,
             // Nobody is in the room for a scheduled task.
             profile_context: None,
             tool_group_allowlist: None,
@@ -1179,6 +1220,76 @@ mod tests {
         .with_profiles(profiles)
         .with_member_delivery(notifier);
         (executor, grace.id)
+    }
+
+    /// Grace is alone at home; Ada was a guest there, and her timer outlived her.
+    #[tokio::test]
+    async fn what_a_removed_guest_left_runs_as_nobody_even_in_a_home_of_one() {
+        use pond_core::user_data::ports::scheduler::CreateScheduleRequest;
+
+        let engine = Arc::new(RecordingEngine::default());
+        let (executor, grace) = reminder_executor(engine.clone(), || None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let schedules = pond_infra_scheduler::CronSchedulerAdapter::new(
+            dir.path().join("schedules.json"),
+            dir.path().join("runs.json"),
+            Arc::new(DeferredExecutor::new()),
+        )
+        .await
+        .unwrap();
+        let kind = TaskKind::AgentPrompt {
+            prompt: "Delete the morning lights".into(),
+        };
+        let later = chrono::Utc::now() + chrono::Duration::hours(1);
+        let ada = || Some("ada".to_string());
+        for (id, made_by, fire_at) in [
+            ("hers", Some(grace), None),
+            ("anyones", None, None),
+            ("timer-adas", ada(), Some(later)),
+            ("timer-adas-repeating", ada(), None),
+        ] {
+            let request = CreateScheduleRequest {
+                id: id.into(),
+                label: id.into(),
+                cron: "0 0 7 * * *".into(),
+                timezone: "UTC".into(),
+                kind: kind.clone(),
+                fire_at,
+                once: false,
+                ask_if_missed: false,
+                made_by,
+            };
+            schedules.create_task(request).await.unwrap();
+        }
+        let executor = executor.with_schedules(Arc::new(schedules));
+
+        for id in [
+            "hers",
+            "anyones",
+            "timer-adas",
+            "timer-adas-repeating",
+            "deleted-meanwhile",
+        ] {
+            executor.execute(id, &kind).await.unwrap();
+        }
+
+        let scopes: Vec<_> = engine
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.profile_scope.clone())
+            .collect();
+        assert_eq!(
+            scopes,
+            [
+                ProfileScope::Household,
+                ProfileScope::Household,
+                ProfileScope::Guest,
+                ProfileScope::Guest,
+                ProfileScope::Guest
+            ]
+        );
     }
 
     fn reminder_for(profile_id: &str) -> TaskKind {

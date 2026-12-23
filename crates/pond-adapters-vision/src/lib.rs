@@ -31,7 +31,7 @@ pub use motion::{min_reference_age, MotionConfig, MotionDetector, MOTION_SPAN};
 pub use pipeline::{run_vision_pipeline, VisionPipelineConfig};
 pub use snapshot::{frame_to_jpeg_bytes, write_snapshot, write_snapshot_jpeg, SnapshotConfig};
 pub use supervisor::{
-    capture_change, desired_capture, redact_source, CameraDiscovery, CaptureChange, CaptureSpec,
-    DesiredCapture, SourceOpener, SupervisorTiming, VisionSupervisor, RECONNECT_BACKOFF_MAX,
-    RECONNECT_BACKOFF_MIN, SETTINGS_POLL_INTERVAL,
+    capture_change, desired_capture, hides_a_login, redact_source, CameraDiscovery, CaptureChange,
+    CaptureSpec, DesiredCapture, SourceOpener, SupervisorTiming, VisionSupervisor,
+    RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN, SETTINGS_POLL_INTERVAL,
 };

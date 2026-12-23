@@ -2,6 +2,7 @@
 //! per-call channel (a `session_id` param is model-filled; `current_session_id()` races).
 
 use pond_core::security::ports::draft_authority::DraftAuthority;
+use pond_core::shared::domain::orchestration::DelegationAuthority;
 use pond_core::shared::services::child_sessions::ChildSessionRegistry;
 use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
 use pond_core::user_data::domain::profile::{ProfileScope, Role};
@@ -14,6 +15,9 @@ use std::sync::Arc;
 
 /// Goose's `SESSION_ID_HEADER`, duplicated: this crate must not depend on the goose submodule.
 pub const SESSION_ID_META_KEY: &str = "agent-session-id";
+
+/// The pond session prefix of a schedule's run (`schedule_executors.rs`).
+pub(crate) const SCHEDULE_SESSION_PREFIX: &str = "sched-";
 
 /// The engine session id behind this call. Key matched case-insensitively, as Goose does;
 /// blank is `None`, or every unbound caller would share one session.
@@ -47,11 +51,39 @@ pub fn turn_session(
     meta: &RequestMetaObject,
     turns: Option<Arc<TurnAuthorityRegistry>>,
 ) -> Option<String> {
+    live_authority(meta, turns).map(|authority| authority.session_id().to_string())
+}
+
+/// What the live turn behind this call may do; `turns` as in [`turn_scope`].
+fn live_authority(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> Option<DelegationAuthority> {
     let session = session_from_meta(meta)?;
     turns
         .or_else(|| crate::installed_orchestrator_deps().map(|deps| deps.authorities()))
         .and_then(|turns| turns.authority_for_engine_session(&session))
-        .map(|authority| authority.session_id().to_string())
+}
+
+/// Whether the live turn behind this call is held as nobody's, as a run a guest left behind is: its
+/// conversation has nobody recorded in it, so alone it reads as the household's.
+pub(crate) fn turn_is_nobodys(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> bool {
+    live_authority(meta, turns).is_some_and(|turn| turn.profile_scope().excludes_everything())
+}
+
+/// The schedule's run this call belongs to, by its pond session, or `None` when it is no run's. A
+/// known member's own turn never is, whatever they named their chat.
+pub(crate) fn scheduled_run(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> Option<String> {
+    let authority = live_authority(meta, turns)?;
+    let session = authority.session_id();
+    let known = matches!(authority.profile_scope(), ProfileScope::Owner(_));
+    (!known && session.starts_with(SCHEDULE_SESSION_PREFIX)).then(|| session.to_string())
 }
 
 /// Whose call this is: the scope a direct dispatch carried, else the turn's, else an unidentified
@@ -109,9 +141,11 @@ pub(crate) async fn role_of(
 }
 
 /// The household member speaking in this call, or why there is none. An unidentified
-/// speaker in a one-member household can only be that member; a guest is nobody's.
+/// speaker in a one-member household can only be that member; a guest is nobody's, and nor is the
+/// run of a schedule a guest left behind, which the turn knows and its conversation does not.
 pub async fn speaking_member(
     authority: Option<Arc<dyn DraftAuthority>>,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
     meta: &RequestMetaObject,
 ) -> Result<String, &'static str> {
     const NOT_ONE_MEMBER: &str = "the speaker is not identified as one household member";
@@ -119,7 +153,9 @@ pub async fn speaking_member(
     let session = session_from_meta(meta).ok_or("this call carries no session")?;
     match authority.actor_for_engine_session(&session).await {
         Some((ProfileScope::Owner(id), _)) => Ok(id),
-        Some((ProfileScope::Household, _)) => authority.sole_member().await.ok_or(NOT_ONE_MEMBER),
+        Some((ProfileScope::Household, _)) if !turn_is_nobodys(meta, turns) => {
+            authority.sole_member().await.ok_or(NOT_ONE_MEMBER)
+        }
         _ => Err(NOT_ONE_MEMBER),
     }
 }
@@ -176,6 +212,33 @@ mod tests {
         let mut m = RequestMetaObject::new();
         m.0.insert(key.to_string(), Value::String(value.to_string()));
         m
+    }
+
+    /// A guest's leftover run has a conversation nobody is recorded in, as any household run does.
+    #[tokio::test]
+    async fn a_turn_held_as_nobodys_is_not_the_only_members() {
+        for (scope, speaks) in [
+            (ProfileScope::Household, Ok("grace".to_string())),
+            (
+                ProfileScope::Guest,
+                Err("the speaker is not identified as one household member"),
+            ),
+        ] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn(
+                "sched-left-1".to_string(),
+                scope,
+                ["giap-todo__todo"],
+            );
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let authority = fakes::FixedSpeaker {
+                scope: Some(ProfileScope::Household),
+                sole: Some("grace"),
+            };
+            let speaker =
+                speaking_member(Some(Arc::new(authority)), Some(turns), &fakes::meta()).await;
+            assert_eq!(speaker, speaks);
+        }
     }
 
     #[test]

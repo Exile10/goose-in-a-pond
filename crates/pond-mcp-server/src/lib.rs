@@ -233,7 +233,7 @@ pub use knowledge::{clean_query_for_search, KnowledgeMcpServer};
 pub use memory::MemoryMcpServer;
 pub use orchestrator::OrchestratorMcpServer;
 pub use schedule::{
-    init_schedule_deps, spawn_schedule_server, try_upcoming_schedules_context,
+    init_schedule_deps, install_scheduler, spawn_schedule_server, try_upcoming_schedules_context,
     upcoming_schedules_context, ScheduleMcpServer,
 };
 pub use sensors::SensorsMcpServer;

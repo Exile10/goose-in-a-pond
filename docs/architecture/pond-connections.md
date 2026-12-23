@@ -16,7 +16,7 @@ desktop client is `pond-desktop/src/api/types.ts` ("Connections").
 | Date | Decision | Why |
 |---|---|---|
 | 2026-10-19 | **One read, `GET /api/v1/connections`, describes every link at once.** | A settings screen draws all three sections from one request, and the phone polls one route while a join settles. |
-| 2026-10-19 | **Reads take any paired token; changes take the host credential, the device that claimed the pond, or a device attributed to a household member.** | Moving the pond to another network can cut every phone off it. An unattributed device (a guest's phone) can see the links but not change them. The claimant counts before onboarding finishes, so owner setup can fix the network. |
+| 2026-10-19 | **Reads take any paired token; changes take the host credential, the device that claimed the pond, or a device attributed to a household member.** | Moving the pond to another network can cut every phone off it. An unattributed device can see the links but not change them. The claimant counts before onboarding finishes, so owner setup can fix the network. |
 | 2026-10-19 | **The setup channel's Wi-Fi codes and shapes are reused unchanged.** | The phone already speaks them over Bluetooth (`wifi_scan`, `wifi_join`); the same reader handles both transports. |
 | 2026-10-19 | **Forgetting the network the pond is using now needs `?confirm=true`.** | Without another usable link it takes the pond off the LAN, and the household then needs the setup channel to bring it back. |
 | 2026-10-19 | **Ethernet is read-only.** | There is nothing to choose on a cable; the household needs to see the link and the address. |
@@ -24,6 +24,7 @@ desktop client is `pond-desktop/src/api/types.ts` ("Connections").
 | 2026-10-19 | **v1.1: `can_change` carries its reason, `signal` is a percentage, nulls are explicit, a scan answers within 15 s, and enterprise networks are listed but refused with `unsupported_security`.** Asked by goose-on-the-go. | Each lets a screen say what is wrong and what fixes it, instead of greying a button out with no explanation. A pond can only send a passphrase, and an enterprise network needs a username and certificate. |
 | 2026-10-22 | **v1.2: a wrong Wi-Fi passphrase answers `422 wrong_password`, not 401.** Found by the desktop build. | Every client reads 401 as an expired token: it refreshes or re-pairs, then resends the join with the passphrase. A 401 here made a typo re-pair the phone. The setup channel's code is unchanged (it has no HTTP status). Ponds from v1.1 still answer 401, so a client maps by the `error` code, not the status. |
 | 2026-10-19 | **A phone asking for a pairing code for another device is not in v1.** | It needs a decision on what proves the asker is that member (see "Open"). Codes stay host-issued: the desktop, the dashboard, or `pond-server pairing`. |
+| 2026-12-23 | **Once the pond is set up, a device attributed to a guest looks and does not change, as an unattributed one does, even the one that claimed the pond.** | An invited guest has a profile, so their phone passed for a member's. A role that cannot be read refuses too. |
 
 ## Routes
 
@@ -79,8 +80,8 @@ Any paired token, in every state. Never tokenless.
   write routes below, so a screen can disable them and say why. It does not cover the two switches
   in `PUT /settings` (`ble_setup_enabled`, `spoken_pairing_codes`), which follow the settings route's
   own rules. It covers only who the caller is
-  (`reason` like "Only the phone that set up this pond, or a household member's device, can change
-  its network"). What the OS allows is in `wifi.capabilities.*`.
+  (`reason` like "Only a household member's device can change this pond's network"). What the OS
+  allows is in `wifi.capabilities.*`.
 
 ### `GET /connections/wifi/networks`
 

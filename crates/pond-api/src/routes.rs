@@ -7473,14 +7473,30 @@ async fn delete_push_token(
 
 async fn get_settings(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let settings = state.settings_repo.get().await.map_err(|e| {
+    use pond_core::user_data::services::household_permission::{
+        may_change_household, PermissionDecision,
+    };
+    let mut settings = state.settings_repo.get().await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": format!("Failed to load settings: {}", e)})),
         )
     })?;
+    let role = crate::member_access::caller_role(&state, &caller).await;
+    if may_change_household(role) != PermissionDecision::Allowed {
+        settings.vision_camera_url =
+            pond_adapters_vision::redact_source(&settings.vision_camera_url);
+    }
     Ok(Json(serde_json::to_value(settings).unwrap_or(json!({}))))
+}
+
+/// Keeps a camera's login when a form sends back the address it was shown without one.
+fn keep_camera_login(sent: &mut String, stored: &str) {
+    if sent != stored && *sent == pond_adapters_vision::redact_source(stored) {
+        *sent = stored.to_string();
+    }
 }
 
 /// The trimmed name to geocode on save, if any. A coordinate edit is a value change, not key
@@ -7573,7 +7589,7 @@ async fn refuse_primary_profile_that_is_not_a_member(
 /// middleware confines the wizard to. The wizard picks the model and the main member for a
 /// household that may still hold members from before a reset; other paired devices keep their
 /// household role.
-async fn is_the_setup_wizard(
+pub(crate) async fn is_the_setup_wizard(
     state: &Arc<AppState>,
     principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
 ) -> bool {
@@ -7815,6 +7831,24 @@ pub(crate) async fn update_settings(
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "error": message, "field": "matter_ws_url" })),
+        ));
+    }
+
+    keep_camera_login(&mut merged.vision_camera_url, &current.vision_camera_url);
+    // An address shown without its login and then edited: saving the stars would lose the login.
+    if merged.vision_camera_url != current.vision_camera_url
+        && pond_adapters_vision::hides_a_login(&merged.vision_camera_url)
+    {
+        tracing::info!(
+            kind = "camera_address_refused",
+            "a camera address was sent with its login still hidden"
+        );
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "Enter the camera's full address, with its login instead of ***",
+                "field": "vision_camera_url",
+            })),
         ));
     }
 
@@ -11407,6 +11441,7 @@ async fn get_activity(
     let visible: Vec<Value> = events
         .into_iter()
         .filter(|e| e.privacy_sensitivity != PrivacySensitivity::Secret)
+        .map(pond_core::user_data::domain::config_change::without_withheld_values)
         .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
         .collect();
 

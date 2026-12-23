@@ -1307,6 +1307,16 @@ guest could set a timer to do what they were refused. Chat named every device to
   connected and disconnected through the same check; an account of one's own is not. A sign-in is
   refused at `POST /oauth/authorize` too, since each one is kept for the whole home.
 - `GET /agents/suggestions` offers a guest none, as they may turn none on.
+- The pond's Wi-Fi and Bluetooth (`may_change_connections`) are changed by a member's phone, no longer
+  by any phone linked to somebody: an invited guest's is linked too, and so may be the phone that set
+  the pond up. They may still look.
+- `GET /settings` gives a guest's phone, or one linked to nobody in a home of several, a camera's
+  address without its login, as `GET /vision/status` gives everyone (`redact_source`). A login among the
+  address's settings (`?usr=…&pwd=…`) is hidden too; one that is a plain part of the path cannot be told
+  from the stream's name. A form that sends the address back keeps the stored login. One edited while
+  its login is hidden is refused, or the login would be lost. The activity list, which every paired
+  phone reads, records that the address changed and never what to, for older entries too
+  (`without_withheld_values`).
 - In chat, a known guest changes neither the camera settings (`configure_vision_bus`) nor the
   microphone and speaker (`set_audio_device`). They may still ask what those are.
 - **First-run setup is unchanged.** Three rules carry it, each older than this section. With no member
@@ -1319,17 +1329,24 @@ guest could set a timer to do what they were refused. Chat named every device to
 - Once a member is the owner, only the owner names the first main member. Setup never meets this: its
   first member is made the owner, and the phone setting up counts as the owner.
 - **A run does no more than the guest who set it.** A timer now records who set it. When a schedule's
-  maker is a guest now, its run's device commands are checked as that guest's
-  (`DeviceControlMcpServer::scheduled_caller`), and only those: it still runs with nobody's memories
-  (4i). A run is held as a guest's, too, when its schedule cannot be read, when it is no longer there,
-  and when it is a timer whose maker has been removed.
+  maker is a guest now, its run's device commands and the devices it is told of are checked as that
+  guest's (`asker.rs :: device_caller`), and only those: it still runs with nobody's memories (4i), in a
+  home of one too, where a household run otherwise passes for its one member (`schedule_executors.rs ::
+  run_scope`, `run_say.rs`). So it changes none of their schedules or private reminders, reads none of
+  their lists, personal context or setup interview, and starts no long task. A run is held as a guest's,
+  too, when its schedule cannot be read, when it was gone before the run started (one removed during a
+  run leaves it the household's say in a home of one, and a guest's in a home of several), and when it
+  was set as a timer, whether or not it repeats now, by somebody since removed, though that leaves a
+  home of one. The pond's own long tasks and reviews have no schedule; a schedule somebody named like
+  them is still its maker's. Turning the Schedules extension off changes none of this, as schedules go
+  on running.
 - **What a run sets is its maker's** (`asker.rs`). A timer set by a guest's run is that guest's, and so
   is held as the first was; the run makes no schedule, rewords none of the household's and starts
   none. A run whose maker cannot be told sets nothing.
 - "Undo that" asks again whether the member may use the device, who may have become a guest since.
 - A timer stays nobody's to keep (`Schedule::keeper`): anyone who hears it stops it, any member
   changes it, and no route says who set it. A guest rewords no timer but their own, or its run would
-  say the guest's words with a member's say.
+  say the guest's words with a member's say, and makes none repeat.
 - `DeviceReach` is what a caller may use. The command, `list_registered_devices`, and the replies for a
   name that matches nothing or several things all ask it.
 - A command for a device that does not exist is an error, as a refusal is, for everyone.
@@ -1339,7 +1356,7 @@ guest could set a timer to do what they were refused. Chat named every device to
 
 `pond-api` `device_routes_before_onboarding.rs` walks both apps' setup in the order they send it, alone
 and with members added part way, and refuses a second phone that is not the one setting up;
-`household_access.rs`, `route_audiences.rs` and `schedule_owners.rs`. `pond-mcp-server`
+`household_access.rs`, `connections_routes.rs`, `route_audiences.rs` and `schedule_owners.rs`. `pond-mcp-server`
 `device_control.rs`, `device.rs`, `vision.rs` and `private_reminder_tests`. Not yet run on hardware.
 
 ### Still open

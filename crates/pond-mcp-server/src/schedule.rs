@@ -918,9 +918,10 @@ schedule, pass its name as `id` with only the fields that change.")]
         if let Err(refusal) = self.may_change(meta, &existing).await {
             return Ok(refusal);
         }
-        // A run may do what its maker may, so a guest rewords no timer but their own.
+        // A run may do what its maker may, so a guest rewords no timer but their own, and never
+        // makes it repeat: it would stay behind as the household's schedule.
         let own = matches!(self.maker(meta).await, Ok(maker) if maker == existing.made_by);
-        if existing.kind.member().is_none() && !own {
+        if existing.kind.member().is_none() && (!own || when.is_some()) {
             if let Err(refusal) = self.not_a_guest(meta).await {
                 return Ok(refusal);
             }
@@ -1277,9 +1278,17 @@ pub(crate) fn scheduler_and_settings() -> Option<(
         .map(|d| (d.scheduler.clone(), d.settings_repo.clone()))
 }
 
-/// The scheduler installed with [`init_schedule_deps`].
+static SCHEDULER: OnceLock<Arc<dyn SchedulerPort>> = OnceLock::new();
+
+/// Lets every extension find who made the schedule behind a run. Apart from [`init_schedule_deps`],
+/// because schedules still run while the Schedules extension is off.
+pub fn install_scheduler(scheduler: Arc<dyn SchedulerPort>) {
+    let _ = SCHEDULER.set(scheduler);
+}
+
+/// The scheduler installed with [`install_scheduler`].
 pub(crate) fn installed_scheduler() -> Option<Arc<dyn SchedulerPort>> {
-    scheduler_and_settings().map(|(scheduler, _)| scheduler)
+    SCHEDULER.get().cloned()
 }
 
 pub async fn upcoming_schedules_context() -> Option<String> {
@@ -1758,6 +1767,15 @@ pub(crate) mod private_reminder_tests {
             let changed = stored.0.lock().unwrap()[0].kind != set.kind;
             assert_eq!(changed, allowed, "{}", text(&reply));
             assert!(ada.may_change(&meta(), &set).await.is_ok(), "stops either");
+
+            let repeat = ScheduleUpsertParams {
+                id: set.id.clone(),
+                when: Some("every day at 7am".into()),
+                ..Default::default()
+            };
+            let reply = ada.upsert_result(&meta(), repeat).await.unwrap();
+            assert!(text(&reply).contains("guests can't"), "{}", text(&reply));
+            assert_eq!(stored.0.lock().unwrap()[0].cron, set.cron, "nor repeats it");
         }
     }
 
@@ -1903,7 +1921,12 @@ pub(crate) mod private_reminder_tests {
     #[tokio::test]
     async fn a_run_makes_what_it_makes_as_its_own_maker() {
         let (members, _, liz) = members().await;
-        for maker in [None, Some(liz)] {
+        // The household's, a member's, and one whose member has since been removed.
+        for (maker, recorded) in [
+            (None, None),
+            (Some(liz.clone()), Some(liz)),
+            (Some("gone".to_string()), None),
+        ] {
             let stored = Arc::new(Stored::default());
             let scope = maker
                 .clone()
@@ -1920,7 +1943,7 @@ pub(crate) mod private_reminder_tests {
 
             let made = stored.0.lock().unwrap().clone();
             assert_eq!(made.len(), 3, "{maker:?}");
-            assert!(made.iter().all(|s| s.made_by == maker), "{maker:?}");
+            assert!(made[1..].iter().all(|s| s.made_by == recorded), "{maker:?}");
         }
     }
 
@@ -1934,6 +1957,63 @@ pub(crate) mod private_reminder_tests {
         assert!(text(&reply).contains("Nothing was set"), "{}", text(&reply));
         run.upsert_result(&meta(), brief()).await.unwrap();
         assert!(stored.0.lock().unwrap().is_empty());
+    }
+
+    /// In a home of one, whoever speaks is taken for its member. A run has nobody speaking.
+    #[tokio::test]
+    async fn a_removed_guests_run_is_not_the_one_member_left() {
+        let stored = Arc::new(Stored::default());
+        let (jerry, _) = server_on(&stored, Some(ProfileScope::Owner("jerry".into())));
+        jerry.upsert_result(&meta(), brief()).await.unwrap();
+        let private = ScheduleUpsertParams {
+            name: Some("Blood pressure tablets".into()),
+            private: true,
+            ..brief()
+        };
+        jerry.upsert_result(&meta(), private).await.unwrap();
+        let jerrys = stored.0.lock().unwrap().clone();
+        let (server, ada) = as_ada(&stored).await;
+        server.timer_result(&meta(), timer(false)).await.unwrap();
+        let hers = stored.0.lock().unwrap()[2].id.clone();
+        let (run, _lease) = in_the_run_of(server, &hers);
+        let left =
+            Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new());
+        let run = run
+            .with_members(left)
+            .with_speaker_authority(Some(Arc::new(FixedSpeaker {
+                scope: Some(ProfileScope::Household),
+                sole: Some("jerry"),
+            })));
+
+        for schedule in &jerrys {
+            assert!(
+                run.may_change(&meta(), schedule).await.is_err(),
+                "{}",
+                schedule.label
+            );
+        }
+        run.timer_result(&meta(), timer(false)).await.unwrap();
+        let again = stored.0.lock().unwrap()[3].made_by.clone();
+        assert_eq!(again, Some(ada), "held as the first was");
+    }
+
+    /// A chat's name is its caller's to choose, so it does not make a guest's words a run's.
+    #[tokio::test]
+    async fn a_guest_who_names_their_chat_like_a_run_is_still_a_guest() {
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        let stored = Arc::new(Stored::default());
+        let (unknown, _) = server_on(&stored, Some(ProfileScope::Guest));
+        unknown.upsert_result(&meta(), brief()).await.unwrap();
+        let households = stored.0.lock().unwrap()[0].id.clone();
+        let (server, ada) = as_ada(&stored).await;
+        let turns =
+            Arc::new(pond_core::shared::services::turn_authority::TurnAuthorityRegistry::new());
+        let named = format!("sched-{households}-1794700000");
+        let tools = ["giap-schedule__set_timer"];
+        let turn = DelegationAuthority::for_turn(named, ProfileScope::Owner(ada), tools);
+        let _lease = turns.publish("engine-1", turn, Default::default());
+
+        assert!(server.with_turns(turns).not_a_guest(&meta()).await.is_err());
     }
 
     #[tokio::test]

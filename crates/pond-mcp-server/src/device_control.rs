@@ -28,7 +28,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::asker::{run_say, RunSay, SCHEDULE_SESSION_PREFIX};
+use crate::asker::device_caller;
 use crate::guest_devices::{DeviceReach, NotForGuest};
 
 // ── Parameter struct ─────────────────────────────────────────────────────────
@@ -186,39 +186,11 @@ impl DeviceControlMcpServer {
         }
     }
 
-    /// Whose call this is and their household role: carried by a direct dispatch, else read from
-    /// the turn behind the call. `Household` (one member, or a household-wide turn) is trusted
-    /// as the owner; `Guest` has no profile and so no role.
+    /// Whom this call acts as, and their household role; see [`device_caller`].
     async fn caller(&self, ctx: &RequestContext<RoleServer>) -> (ProfileScope, Option<Role>) {
-        let scope = crate::session_meta::caller_scope(
-            ctx,
-            self.turns.clone(),
-            &self.children,
-            self.profile_repo.as_ref(),
-        )
-        .await;
-        // A schedule runs with nobody present, so its turn reads as a guest's.
-        if matches!(scope, ProfileScope::Guest) {
-            let session = crate::session_meta::turn_session(&ctx.meta, self.turns.clone());
-            if let Some(run) = session.filter(|s| s.starts_with(SCHEDULE_SESSION_PREFIX)) {
-                return self.scheduled_caller(&run).await;
-            }
-        }
-        let role = crate::session_meta::caller_role(ctx, &scope, self.profile_repo.as_ref()).await;
-        (scope, role)
-    }
-
-    /// Whose say a schedule's run has over devices; see [`run_say`].
-    async fn scheduled_caller(&self, run: &str) -> (ProfileScope, Option<Role>) {
-        let members = Some(self.profile_repo.as_ref());
-        match run_say(run, self.scheduler.as_deref(), members).await {
-            RunSay::Household { .. } => (ProfileScope::Household, Some(Role::Owner)),
-            RunSay::Guests {
-                made_by: Some(maker),
-                role,
-            } => (ProfileScope::Owner(maker), role),
-            RunSay::Guests { made_by: None, .. } => (ProfileScope::Guest, None),
-        }
+        let members = self.profile_repo.as_ref();
+        let scheduler = self.scheduler.as_deref();
+        device_caller(ctx, self.turns.clone(), &self.children, members, scheduler).await
     }
 
     /// The registered id for a caller's reference, or the guidance to send instead.
@@ -1242,7 +1214,7 @@ pub fn spawn_device_control_server(reader: DuplexStream, writer: DuplexStream) {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
     use pond_core::user_data::domain::schedule::Schedule;
@@ -2302,7 +2274,7 @@ mod tests {
     }
 
     /// A schedule as chat sets one: a timer when its id says so, else one that repeats.
-    fn schedule(id: &str, made_by: Option<&str>) -> Schedule {
+    pub(crate) fn schedule(id: &str, made_by: Option<&str>) -> Schedule {
         let timer = id.starts_with(pond_core::user_data::domain::schedule::TIMER_ID_PREFIX);
         Schedule {
             id: id.into(),
@@ -2410,6 +2382,52 @@ mod tests {
             lamp_on_from_run(run, left).await,
         ] {
             assert!(!text.contains("power=on"), "{text}");
+        }
+    }
+
+    /// A home of one reads as its one member, who did not set the timer a guest left behind.
+    #[tokio::test]
+    async fn a_removed_guests_timer_is_held_in_a_home_of_one_too() {
+        for (id, maker, on) in [
+            ("timer-5f1c", Some("gone"), false),
+            ("timer-5f1c", None, true),
+            ("lights", Some("gone"), true),
+        ] {
+            let (profiles, _) = household_of(&["Jerry"]).await;
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let server = lamp_server(Arc::new(OneLightInKitchen), profiles, turns.clone())
+                .with_scheduler(Some(Arc::new(Schedules(Some(vec![schedule(id, maker)])))));
+            let run = format!("sched-{id}-1794700000");
+            let _lease = turn_as(&turns, &run, ProfileScope::Household);
+            let text = lamp_on_from(&server, &run).await;
+            assert_eq!(text.contains("power=on"), on, "{id} {maker:?}: {text}");
+        }
+    }
+
+    /// "Turn the lamp on, then cancel this": nothing says any more who made it.
+    #[tokio::test]
+    async fn a_run_whose_schedule_is_removed_as_it_runs_keeps_the_say_of_its_turn() {
+        for (scope, on) in [
+            (ProfileScope::Household, true),
+            (ProfileScope::Guest, false),
+        ] {
+            let (profiles, _) = household_of(&["Jerry"]).await;
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let server = lamp_server(Arc::new(OneLightInKitchen), profiles, turns.clone())
+                .with_scheduler(Some(Arc::new(Schedules(Some(vec![])))));
+            let run = "sched-timer-5f1c-1794700000";
+            let _lease = turn_as(&turns, run, scope.clone());
+            let text = lamp_on_from(&server, run).await;
+            assert_eq!(text.contains("power=on"), on, "{scope:?}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guests_schedule_named_like_the_ponds_own_work_is_still_the_guests() {
+        for id in ["long-task-lamp", "proactive-review-lamp"] {
+            let run = format!("sched-{id}-1794700000");
+            let text = lamp_on_from_run(&run, |ids| Some(vec![schedule(id, Some(&ids[2]))])).await;
+            assert!(text.contains("Ask Jerry."), "{id}: {text}");
         }
     }
 

@@ -155,12 +155,12 @@ describe("controls the pond says are off", () => {
     await mount({
       can_change: {
         allowed: false,
-        reason: "Only the phone that set up this pond, or a household member's device, can change its network",
+        reason: "Only a household member's device can change this pond's network",
       },
     });
     expect(
       screen.getByText(
-        "Changing the network is off for this device: Only the phone that set up this pond, or a household member's device, can change its network.",
+        "Changing the network is off for this device: Only a household member's device can change this pond's network.",
       ),
     ).toBeTruthy();
     expect(button("Join a hidden network").disabled).toBe(true);
@@ -173,7 +173,7 @@ describe("controls the pond says are off", () => {
 
   it("still says why when the pond gives no reason for the refusal", async () => {
     await mount({ can_change: { allowed: false, reason: null } });
-    expect(screen.getByText(/Changing the network is off for this device: only the phone that set up this pond/)).toBeTruthy();
+    expect(screen.getByText(/Changing the network is off for this device: only a household member's device/)).toBeTruthy();
   });
 
   it("leaves every control on when the caller may change the network", async () => {

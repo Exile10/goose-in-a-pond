@@ -15,7 +15,6 @@ use pond_core::shared::ports::web_form::{FormSender, FormSubmissionStore, SendFa
 use pond_core::shared::services::egress::EgressPurpose;
 use pond_core::shared::services::passages;
 use pond_core::shared::services::web_form_confirm::{self, FormConfirmations, FormRequest};
-use pond_core::user_data::domain::profile::ProfileScope;
 use rmcp::model::RequestMetaObject;
 
 use crate::format::format_dead_end;
@@ -64,18 +63,19 @@ pub async fn ask_to_send(meta: &RequestMetaObject, request: PostRequest) -> Form
             "Sending forms is not set up on this pond.",
         ));
     };
-    let owner = match speaking_member(meta).await {
-        Ok(id) => id,
-        Err(why) => {
-            return FormAnswer::Said(format_dead_end(
-                WHAT,
-                &format!(
-                    "This form sends with POST, which needs a yes on a household member's own \
+    let owner =
+        match crate::session_meta::speaking_member(crate::speaker_authority(), None, meta).await {
+            Ok(id) => id,
+            Err(why) => {
+                return FormAnswer::Said(format_dead_end(
+                    WHAT,
+                    &format!(
+                        "This form sends with POST, which needs a yes on a household member's own \
                      phone, and {why}."
-                ),
-            ))
-        }
-    };
+                    ),
+                ))
+            }
+        };
     let now = Utc::now();
     match forms
         .latest(&owner, &request.action, &request.values, now)
@@ -228,19 +228,6 @@ fn fields_words(values: &[(String, String)]) -> String {
         .map(|(name, value)| format!("{name}: {value}"))
         .collect::<Vec<_>>()
         .join("; ")
-}
-
-/// The household member speaking in this call, or why there is none. An unidentified speaker in
-/// a one-member household can only be that member; a guest is nobody's.
-async fn speaking_member(meta: &RequestMetaObject) -> Result<String, &'static str> {
-    const NOT_ONE_MEMBER: &str = "the speaker is not identified as one household member";
-    let authority = crate::speaker_authority().ok_or("this pond cannot tell who is speaking")?;
-    let session = crate::session_from_meta(meta).ok_or("this call carries no session")?;
-    match authority.actor_for_engine_session(&session).await {
-        Some((ProfileScope::Owner(id), _)) => Ok(id),
-        Some((ProfileScope::Household, _)) => authority.sole_member().await.ok_or(NOT_ONE_MEMBER),
-        _ => Err(NOT_ONE_MEMBER),
-    }
 }
 
 // ── Sending ────────────────────────────────────────────────────────────────

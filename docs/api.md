@@ -146,7 +146,7 @@ and a test fails for a route in none of the lists.
 | own device | The device named in the path or query is the caller's own (`require_own_device`) | `403` |
 | member | The caller's paired device is attributed to a household member | `403`; another member's record reads as `404` |
 | unlocked | A member's device that unlocked My Pond with the admin card in the last 15 minutes ([pond administrator](architecture/pond-administrator.md)) | `403 admin_members_only`, `403 admin_locked` |
-| changer | The host credential, the device that claimed the pond, or a member's device (`connection_changes`) | `403 not_allowed` |
+| changer | The host credential, the device that claimed the pond while it is being set up, or the device of a member who is not a guest (`connection_changes`) | `403 not_allowed` |
 | main member | The host credential, the pairing lock's main member's device, or a member's device with My Pond unlocked (`factory_reset_authority`); a household role alone never counts | `403 factory_reset_main_member_only` |
 | run owner | Only the device that started the run, or for one the pond started itself, whoever may use its conversation, until it is deleted; unknown and not-yours are the same `404` | `404 unknown run` |
 | internal | The internal extension token as the bearer | `401` |
@@ -272,7 +272,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
-| GET | /settings | token | | The whole `Settings` record |
+| GET | /settings | token | a camera's address comes without its login for a guest, or a device linked to nobody in a home of several | The whole `Settings` record |
 | PUT | /settings | wizard | not a guest, unless setting the pond up; owner, to change `primary_profile_id`, `chat_model` or `chat_provider` | Partial update; answers with the merged record |
 
 ### Chat and runs

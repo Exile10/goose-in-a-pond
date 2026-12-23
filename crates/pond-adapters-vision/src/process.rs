@@ -11,6 +11,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::unix::pipe::Receiver;
 use tokio::process::{Child, ChildStdout, Command};
 
+use crate::supervisor::{redact_source, secrets_in};
+
 /// How long a killed capture may take to release its camera before a reopen goes ahead anyway.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -25,6 +27,8 @@ pub struct CaptureProcess {
     pub stdout: ChildStdout,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
+    /// The camera address, which a tool may repeat whole.
+    input: String,
     program: &'static str,
     secrets: Vec<String>,
 }
@@ -81,7 +85,8 @@ impl CaptureProcess {
             stderr_tail,
             stderr_task,
             program,
-            secrets: credentials_in(input),
+            input: input.to_string(),
+            secrets: secrets_in(input),
         })
     }
 
@@ -103,7 +108,11 @@ impl CaptureProcess {
         if last.is_empty() {
             format!("{} stopped", self.program)
         } else {
-            format!("{}: {}", self.program, redact(last, &self.secrets))
+            let last = match self.input.is_empty() {
+                true => last.to_string(),
+                false => last.replace(&self.input, &redact_source(&self.input)),
+            };
+            format!("{}: {}", self.program, redact(&last, &self.secrets))
         }
     }
 
@@ -134,25 +143,6 @@ async fn keep_tail(mut stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<Vec<u8>>>
             t.drain(..excess);
         }
     }
-}
-
-/// The userinfo and password of a URL, which a tool may echo in its own words.
-fn credentials_in(input: &str) -> Vec<String> {
-    let Some((_, rest)) = input.split_once("://") else {
-        return Vec::new();
-    };
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    let Some(at) = authority.rfind('@') else {
-        return Vec::new();
-    };
-    let userinfo = &authority[..at];
-    let mut secrets = vec![userinfo.to_string()];
-    // A shorter password would blank out ordinary words in the message.
-    if let Some((_, password)) = userinfo.split_once(':').filter(|(_, p)| p.len() >= 3) {
-        secrets.push(password.to_string());
-    }
-    secrets.retain(|s| !s.is_empty());
-    secrets
 }
 
 /// Replaces every URL's userinfo, and each known secret, with `***`.
@@ -190,7 +180,7 @@ mod tests {
 
     #[test]
     fn credentials_never_survive_redaction() {
-        let secrets = credentials_in("rtsp://admin:hunter2@cam.local:554/live");
+        let secrets = secrets_in("rtsp://admin:hunter2@cam.local:554/live");
         assert_eq!(secrets, vec!["admin:hunter2", "hunter2"]);
         let line =
             "[rtsp @ 0x1] rtsp://admin:hunter2@cam.local:554/live: Connection refused (hunter2)";
@@ -201,7 +191,7 @@ mod tests {
             redact("tcp://127.0.0.1:9 failed", &[]),
             "tcp://127.0.0.1:9 failed"
         );
-        assert!(credentials_in("/dev/video0").is_empty());
+        assert!(secrets_in("/dev/video0").is_empty());
     }
 
     #[tokio::test]
@@ -222,6 +212,34 @@ mod tests {
             p.exit_reason().await,
             "ffmpeg: rtsp://***@h/x: 404 Not Found"
         );
+
+        // The address repeated whole, and a part of it in the tool's own words.
+        for (address, said, shown) in [
+            (
+                "http://cam/v.cgi?usr=ann&pwd=duck",
+                "http://cam/v.cgi?usr=ann&pwd=duck: Connection refused",
+                "http://cam/v.cgi?usr=***&pwd=***: Connection refused",
+            ),
+            (
+                "rtsp://ann:du/ck@cam/live",
+                "rtsp://ann:du/ck@cam/live: Invalid port",
+                "rtsp://***@cam/live: Invalid port",
+            ),
+            (
+                "http://cam/v.cgi?usr=ann&pwd=duck",
+                "refused for duck",
+                "refused for ***",
+            ),
+        ] {
+            let mut p = CaptureProcess::spawn(
+                OsStr::new("sh"),
+                &["-c".into(), format!("echo '{said}' >&2; exit 1")],
+                "ffmpeg",
+                address,
+            )
+            .unwrap();
+            assert_eq!(p.exit_reason().await, format!("ffmpeg: {shown}"));
+        }
 
         let mut running = CaptureProcess::spawn(
             OsStr::new("sh"),

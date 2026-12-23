@@ -9,6 +9,7 @@ use pond_core::context::retrieval;
 use pond_core::context::retrieval_service::PersonalContextRetrieval;
 use pond_core::models::ports::embedding::EmbeddingProvider;
 use pond_core::security::ports::draft_authority::DraftAuthority;
+use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
 use pond_core::user_data::domain::profile::ProfileScope;
 use pond_core::user_data::services::memory_relevance::keyword_terms;
 use rmcp::{
@@ -80,6 +81,8 @@ pub struct ContextMcpServer {
     embedder: Option<Arc<dyn EmbeddingProvider + Send + Sync>>,
     retrieval: Option<Arc<PersonalContextRetrieval>>,
     authority: Option<Arc<dyn DraftAuthority>>,
+    /// `None` reads the registry installed with the orchestrator.
+    turns: Option<Arc<TurnAuthorityRegistry>>,
     #[allow(dead_code)] // accessed by rmcp's generated tool_handler code
     tool_router: ToolRouter<Self>,
 }
@@ -97,6 +100,7 @@ impl ContextMcpServer {
             embedder: None,
             retrieval: None,
             authority: None,
+            turns: None,
             tool_router: Self::tool_router(),
         }
     }
@@ -129,7 +133,9 @@ impl ContextMcpServer {
             .actor_for_engine_session(&session)
             .await
             .ok_or(Refusal::Unresolved)?;
-        if scope.excludes_everything() {
+        let nobodys = scope == ProfileScope::Household
+            && crate::session_meta::turn_is_nobodys(meta, self.turns.clone());
+        if nobodys || scope.excludes_everything() {
             return Err(Refusal::Guest);
         }
         Ok(scope)
@@ -544,6 +550,29 @@ mod tests {
     fn server_for(actor: Option<ProfileScope>) -> ContextMcpServer {
         ContextMcpServer::new(Arc::new(StubRepo::with_one_item_each()))
             .with_authority(Some(Arc::new(StubAuthority { actor })))
+    }
+
+    #[tokio::test]
+    async fn a_run_a_guest_left_behind_reads_none_of_the_only_members_context() {
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        for (scope, allowed) in [
+            (ProfileScope::Household, true),
+            (ProfileScope::Guest, false),
+        ] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn(
+                "sched-timer-left-1".to_string(),
+                scope,
+                ["giap-context__recent_context"],
+            );
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let mut server = server_for(Some(ProfileScope::Household));
+            server.turns = Some(turns);
+            let read = server
+                .run_recent(&meta_for("engine-1"), RecentContextParams::default())
+                .await;
+            assert_eq!(read.is_ok(), allowed, "{:?}", read.err());
+        }
     }
 
     #[tokio::test]

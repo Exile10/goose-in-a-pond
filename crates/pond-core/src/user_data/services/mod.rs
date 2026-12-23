@@ -38,6 +38,7 @@ pub mod profile_interview;
 pub mod question_desk;
 pub mod redacting_memory_repository;
 pub mod reminder_proposal;
+pub mod run_say;
 pub mod screenshot_notes;
 pub mod suggestion;
 pub mod voice_match;

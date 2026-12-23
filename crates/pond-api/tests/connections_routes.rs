@@ -1,6 +1,6 @@
 //! `docs/architecture/pond-connections.md`: the connections routes answer any paired token in
-//! every state and never a caller without one; only the host, the phone that claimed the pond or
-//! a household member's device may change the network; each station refusal keeps its code.
+//! every state and never a caller without one; only the host, the phone setting the pond up or a
+//! household member's device may change the network; each station refusal keeps its code.
 #[path = "support/connections_pond.rs"]
 mod connections_pond;
 
@@ -15,10 +15,10 @@ use pond_core::network::domain::wifi::{
 };
 use pond_core::network::ports::wifi_station::WifiStation;
 use pond_core::security::ports::handshake::Handshake;
+use pond_core::user_data::domain::onboarding::OnboardingStep;
 use serde_json::json;
 
-const NOT_A_MEMBER: &str =
-    "Only the phone that set up this pond, or a household member's device, can change its network";
+const NOT_A_MEMBER: &str = "Only a household member's device can change this pond's network";
 
 const ROUTES: [(&str, &str); 5] = [
     ("GET", "/api/v1/connections"),
@@ -140,6 +140,13 @@ async fn an_unattributed_phone_that_did_not_claim_the_pond_may_not_change_it() {
     let phones = household(&pond).await;
     let body = json!({"ssid": "Home", "passphrase": PASSPHRASE}).to_string();
     assert_eq!(
+        join(&pond.lan, &phones.invited, &body).await,
+        (StatusCode::FORBIDDEN, json!({"error": "not_allowed"})),
+        "a guest's phone may look, though it is linked to them"
+    );
+    let (_, seen) = get(&pond.lan, "/api/v1/connections", &phones.invited).await;
+    assert_eq!(seen["can_change"]["allowed"], json!(false), "{seen}");
+    assert_eq!(
         join(&pond.lan, &phones.guest, &body).await,
         (StatusCode::FORBIDDEN, json!({"error": "not_allowed"}))
     );
@@ -160,6 +167,42 @@ async fn an_unattributed_phone_that_did_not_claim_the_pond_may_not_change_it() {
     }
     assert!(pond.station.joins().is_empty());
     assert!(pond.station.forgotten().is_empty());
+}
+
+/// The owner who set the pond up may hand it on and become a guest; their phone made the claim.
+#[tokio::test]
+async fn the_phone_that_claimed_the_pond_may_not_change_it_once_a_guests() {
+    let pond = pond().await;
+    household(&pond).await;
+    let members = pond.state.profile_repo.list().await.unwrap();
+    let ada = members.iter().find(|m| m.display_name == "Ada").unwrap();
+    let phone = paired(&pond, "install-owner", Some(&ada.id)).await;
+    let (_, seen) = get(&pond.lan, "/api/v1/setup/status", &phone).await;
+    assert_eq!(seen["claimed_by_this_device"], true, "{seen}");
+    let (status, body) = join(&pond.lan, &phone, r#"{"ssid": "Cafe"}"#).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "setup goes on, whoever is linked: {body}"
+    );
+
+    let onboarding = &pond.state.onboarding_repo;
+    onboarding
+        .save_step(OnboardingStep::Completed)
+        .await
+        .unwrap();
+    let refused = (StatusCode::FORBIDDEN, json!({"error": "not_allowed"}));
+    assert_eq!(
+        join(&pond.lan, &phone, r#"{"ssid": "Cafe"}"#).await,
+        refused
+    );
+    pond.state.profile_repo.delete(&ada.id).await.unwrap();
+    assert_eq!(
+        join(&pond.lan, &phone, r#"{"ssid": "Cafe"}"#).await,
+        refused,
+        "nor once that guest is removed"
+    );
+    assert_eq!(pond.station.joins().len(), 1);
 }
 
 #[tokio::test]

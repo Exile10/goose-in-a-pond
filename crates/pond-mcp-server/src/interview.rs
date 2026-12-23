@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use chrono::Utc;
 use pond_core::mcp::domain::tool_group::INTERVIEW_EXTENSION;
 use pond_core::security::ports::draft_authority::DraftAuthority;
-use pond_core::user_data::domain::profile::ProfileScope;
+use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
 use pond_core::user_data::domain::profile_interview::{
     Interview, InterviewRefusal, InterviewStatus, Topic, TopicStatus,
 };
@@ -209,6 +209,8 @@ impl ProposeParams {
 pub struct InterviewMcpServer {
     /// Tests only; in production the installed deps are read on every call.
     fixed: Option<(Arc<InterviewService>, Arc<dyn DraftAuthority>)>,
+    /// `None` reads the registry installed with the orchestrator.
+    turns: Option<Arc<TurnAuthorityRegistry>>,
     #[allow(dead_code)] // accessed by rmcp's generated tool_handler code
     tool_router: ToolRouter<Self>,
 }
@@ -224,6 +226,7 @@ impl InterviewMcpServer {
     pub fn new() -> Self {
         Self {
             fixed: None,
+            turns: None,
             tool_router: Self::tool_router(),
         }
     }
@@ -232,6 +235,7 @@ impl InterviewMcpServer {
     fn with(service: Arc<InterviewService>, authority: Arc<dyn DraftAuthority>) -> Self {
         Self {
             fixed: Some((service, authority)),
+            turns: None,
             tool_router: Self::tool_router(),
         }
     }
@@ -368,24 +372,15 @@ impl InterviewMcpServer {
         Ok((service, authority))
     }
 
-    /// The member speaking in this call's session. In a household of one, an unidentified
-    /// speaker can only be that member.
+    /// The member speaking in this call's session; see [`crate::session_meta::speaking_member`].
     async fn member(
         &self,
         meta: &RequestMetaObject,
     ) -> Result<(Arc<InterviewService>, String), Refusal> {
         let (service, authority) = self.deps()?;
-        let session = crate::session_meta::session_from_meta(meta).ok_or(Refusal::NotAMember)?;
-        let (scope, _) = authority
-            .actor_for_engine_session(&session)
+        crate::session_meta::speaking_member(Some(authority), self.turns.clone(), meta)
             .await
-            .ok_or(Refusal::NotAMember)?;
-        let member = match scope {
-            ProfileScope::Owner(id) => Some(id),
-            ProfileScope::Household => authority.sole_member().await,
-            ProfileScope::Guest => None,
-        };
-        member
+            .ok()
             .filter(|id| !id.trim().is_empty())
             .map(|id| (service, id))
             .ok_or(Refusal::NotAMember)
@@ -545,6 +540,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use pond_core::security::ports::policy::{PolicyDecision, PolicyMode};
+    use pond_core::user_data::domain::profile::ProfileScope;
     use pond_core::user_data::domain::session::IdentificationSource;
     use pond_core::user_data::mocks::mock_profile::MockProfileRepository;
     use pond_core::user_data::mocks::mock_profile_interview::MockProfileInterviewRepository;
@@ -612,6 +608,23 @@ mod tests {
             service,
             extras,
         )
+    }
+
+    #[tokio::test]
+    async fn a_run_a_guest_left_behind_is_not_the_only_member() {
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        let (mut srv, _, _) = server(Some("amina"));
+        assert!(srv.member(&meta("s-house")).await.is_ok());
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let turn = DelegationAuthority::for_turn(
+            "sched-timer-left-1".to_string(),
+            ProfileScope::Guest,
+            ["giap-interview__interview_status"],
+        );
+        let _lease = turns.publish("s-house", turn, Default::default());
+        srv.turns = Some(turns);
+        assert!(srv.member(&meta("s-house")).await.is_err());
+        assert!(srv.member(&meta("s-nobody")).await.is_err());
     }
 
     #[tokio::test]
