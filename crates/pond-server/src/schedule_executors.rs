@@ -228,6 +228,7 @@ impl AgentScheduleExecutor {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: true,
         };
 
         tracing::info!(
@@ -307,6 +308,7 @@ impl AgentScheduleExecutor {
                 interview: None,
                 device_place: None,
                 device_locked: false,
+                unattended: true,
             })
             .await?;
         let delivery = match (self.member_notifier)() {
@@ -1013,6 +1015,38 @@ mod tests {
         .with_profiles(profiles)
         .with_member_delivery(notifier);
         (executor, grace.id)
+    }
+
+    #[tokio::test]
+    async fn a_household_run_on_a_pond_of_two_is_nobodys_and_says_nobody_is_speaking() {
+        use pond_core::user_data::domain::profile::CreateProfileRequest;
+        use pond_core::user_data::mocks::mock_profile::MockProfileRepository;
+        let profiles = Arc::new(MockProfileRepository::new());
+        for name in ["Grace", "Ada"] {
+            let member = CreateProfileRequest {
+                display_name: name.into(),
+                avatar_emoji: String::new(),
+            };
+            profiles.create(member).await.unwrap();
+        }
+        let engine = Arc::new(RecordingEngine::default());
+        let executor = AgentScheduleExecutor::new(
+            engine.clone(),
+            Arc::new(InMemorySessionStorage::new()),
+            None,
+            1,
+            None,
+            None,
+        )
+        .with_profiles(profiles);
+        let brief = TaskKind::AgentPrompt {
+            prompt: "Get me a briefing on weather and my calendar".into(),
+        };
+        executor.execute("brief", &brief).await.unwrap();
+
+        let requests = engine.0.lock().unwrap().clone();
+        assert_eq!(requests[0].profile_scope, ProfileScope::Guest);
+        assert!(requests[0].unattended);
     }
 
     fn reminder_for(profile_id: &str) -> TaskKind {

@@ -263,8 +263,8 @@ async fn run(meta: &RequestMetaObject, params: WebWatchParams, made: &mut Made) 
     let Some(owner) = owner else {
         return made.refused(
             what,
-            "I do not know who is speaking, so there is nobody to keep the watch for.",
-            "Only a household member the pond knows can keep watches. Ask them to say who they are.",
+            "This did not come from a household member I know, so there is nobody to keep the watch for.",
+            "Only a household member the pond knows can keep watches. If somebody is speaking, ask who they are.",
         );
     };
     let session = crate::session_from_meta(meta);

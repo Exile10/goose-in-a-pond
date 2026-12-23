@@ -11346,6 +11346,7 @@ async fn run_agent_cmd(action: AgentAction) -> Result<()> {
                 interview: None,
                 device_place: None,
                 device_locked: false,
+                unattended: false,
             };
             stream_agent_response(&agent, request).await?;
         }
@@ -11430,6 +11431,7 @@ async fn run_agent_cmd(action: AgentAction) -> Result<()> {
                     interview: None,
                     device_place: None,
                     device_locked: false,
+                    unattended: false,
                 };
                 if let Err(e) = stream_agent_response(&agent, request).await {
                     eprintln!("\n  error: {e}");

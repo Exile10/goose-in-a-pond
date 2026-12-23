@@ -203,7 +203,12 @@ The decision reads `last_run`, so a schedule that asks writes it to disk as each
 4. `ScheduleExecutor::execute()` runs the kind, holding a permit from a semaphore of
    `schedule_max_concurrent` so scheduled work cannot starve interactive chat:
    - **AgentPrompt**: creates session `sched-{id}-{unix_ts}` and calls `agent.chat()` with
-     `ProfileScope::Household` and no profile context (schedules have no owner).
+     the scope of a turn nobody can be named for (`scope_without_evidence`: `Guest` on a pond of two
+     or more members, `Household` otherwise) and no profile context, since the answer is for the
+     whole home. It sets `AgentRequest::unattended`, so a `Guest` run is given `HOUSEHOLD_RUN_RULE`
+     (`prompt_builder.rs`): nobody is speaking, and anything personal the prompt asks for is left
+     out with one sentence saying so. Until 2026-12-23 it got the rule for an unknown speaker, and
+     the Orin's Daily Brief opened by saying it did not know who was speaking.
    - **Webhook**: `POST` to the URL, checked and recorded by the egress gate
      (`EgressPurpose::Schedules`); a non-2xx status fails the run.
    - **SensorTrigger**: runs every action; the run fails only when no action succeeded.

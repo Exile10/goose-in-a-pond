@@ -42,6 +42,29 @@ pub const UNKNOWN_SPEAKER_RULE: &str = "You do not know who is speaking this tur
                                         app on a phone paired with this home, or to say who they \
                                         are. Answer everything else as usual.";
 
+/// Told to the model on a run a schedule or an automation started for the whole home. It has no
+/// personal tools either, and [`UNKNOWN_SPEAKER_RULE`] had it tell the room that it did not know
+/// who was speaking.
+pub const HOUSEHOLD_RUN_RULE: &str = "A schedule or an automation started this for the whole \
+                                      home. Nobody is speaking, so never say you do not know \
+                                      who is, and never ask. The answer is for everyone, so \
+                                      nobody's own data is in reach: no calendar, messages, \
+                                      memories, personal reminders, to-dos, watches, cameras, \
+                                      sensor history or directions. If the task asks you to read or \
+                                      add to any of those, leave that part out and say in one \
+                                      short sentence that something for the whole home does not \
+                                      include it. When the task is itself a reminder, say that \
+                                      reminder. Do the rest as usual.";
+
+/// The standing rule for a turn that may reach nobody's personal data.
+pub fn nothing_personal_rule(unattended: bool) -> &'static str {
+    if unattended {
+        HOUSEHOLD_RUN_RULE
+    } else {
+        UNKNOWN_SPEAKER_RULE
+    }
+}
+
 /// Build the partitioned prompt; date and time go to the suffix only.
 pub fn build_prompt_partition(
     settings: &Settings,
@@ -162,6 +185,30 @@ mod tests {
         ] {
             assert!(super::UNKNOWN_SPEAKER_RULE.contains(must), "{must}");
         }
+    }
+
+    #[test]
+    fn a_household_run_is_never_told_about_a_stranger() {
+        let rule = super::nothing_personal_rule(true);
+        for must in [
+            "Nobody is speaking",
+            "never ask",
+            "calendar",
+            "personal reminders",
+            "sensor history or directions",
+            "watches",
+            "cameras",
+            "whole home",
+            "one short sentence",
+            "itself a reminder, say that reminder",
+        ] {
+            assert!(rule.contains(must), "{must}");
+        }
+        assert!(!rule.contains("You do not know who is speaking"));
+        assert_eq!(
+            super::nothing_personal_rule(false),
+            super::UNKNOWN_SPEAKER_RULE
+        );
     }
 
     use super::*;

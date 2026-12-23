@@ -248,11 +248,9 @@ impl DeviceControlMcpServer {
             self.profile_repo.as_ref(),
         )
         .await;
-        // A schedule runs with nobody present, so its turn reads as a guest's; the household set
-        // it up, and a schedule that switches a light must still switch it.
+        // A schedule that switches a light must still switch it.
         if matches!(scope, ProfileScope::Guest)
-            && crate::session_meta::turn_session(&ctx.meta, self.turns.clone())
-                .is_some_and(|session| session.starts_with(SCHEDULE_SESSION_PREFIX))
+            && crate::session_meta::is_scheduled_run(&ctx.meta, self.turns.clone())
         {
             return (ProfileScope::Household, Some(Role::Owner));
         }
@@ -319,9 +317,6 @@ impl DeviceControlMcpServer {
         }
     }
 }
-
-/// The pond session prefix of a schedule's run (`schedule_executors.rs`).
-const SCHEDULE_SESSION_PREFIX: &str = "sched-";
 
 /// Said to a guest when the device list can't be read: their access can't be checked without it.
 const DEVICES_UNCHECKED: &str =
@@ -2306,11 +2301,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_scheduled_run_switches_a_device_though_nobody_is_present() {
+    async fn a_guest_who_names_their_chat_like_a_scheduled_run_is_still_a_guest() {
         let (profiles, _) = household_of(&["Jerry", "Liz"]).await;
         let turns = Arc::new(TurnAuthorityRegistry::new());
         let server = lamp_server(Arc::new(OneLightInKitchen), profiles, turns.clone());
         let _lease = turn_as(&turns, "sched-lights-1794700000", ProfileScope::Guest);
+
+        let text = lamp_on_from(&server, "sched-lights-1794700000").await;
+
+        assert!(text.contains("isn't in a room guests can use"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_run_switches_a_device_though_nobody_is_present() {
+        let (profiles, _) = household_of(&["Jerry", "Liz"]).await;
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let server = lamp_server(Arc::new(OneLightInKitchen), profiles, turns.clone());
+        let _lease = turns.publish(
+            "sched-lights-1794700000",
+            pond_core::shared::domain::orchestration::DelegationAuthority::for_turn(
+                "sched-lights-1794700000",
+                ProfileScope::Guest,
+                ["giap-device-control__set_device_state"],
+            )
+            .started_unattended(true),
+            Default::default(),
+        );
 
         let text = lamp_on_from(&server, "sched-lights-1794700000").await;
 

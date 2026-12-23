@@ -727,6 +727,7 @@ mod tests {
                 interview: None,
                 device_place: None,
                 device_locked: false,
+                unattended: false,
             })
             .await
             .unwrap();
@@ -755,6 +756,7 @@ mod tests {
                 interview: None,
                 device_place: None,
                 device_locked: false,
+                unattended: false,
             })
             .await
             .unwrap();
@@ -841,6 +843,7 @@ mod tests {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: false,
         };
         let prompt = agent
             .build_system_prompt(&Settings::default(), &request)

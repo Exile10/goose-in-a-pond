@@ -1091,6 +1091,7 @@ impl ChatService {
             interview: None,
             device_place: None,
             device_locked: self.device_locked,
+            unattended: false,
         };
         let response_text = self.agent.chat(request).await?.text;
 
@@ -1489,6 +1490,7 @@ impl ChatService {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: false,
         };
 
         // Clear interrupts once per turn, not per sentence, so a barge-in stops the whole reply.

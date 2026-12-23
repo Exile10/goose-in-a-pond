@@ -126,7 +126,9 @@ impl DeviceMcpServer {
                     self.profile_repo.as_ref(),
                 )
                 .await;
-                let devices = if matches!(scope, ProfileScope::Guest) {
+                let guest = matches!(scope, ProfileScope::Guest)
+                    && !crate::session_meta::is_scheduled_run(&ctx.meta, self.turns.clone());
+                let devices = if guest {
                     let accessible = self
                         .guest_room_access
                         .accessible_room_ids()
@@ -160,7 +162,7 @@ impl DeviceMcpServer {
                     room_name(d.room_id.as_deref(), &rooms)
                 };
                 let text = if devices.is_empty() {
-                    if matches!(scope, ProfileScope::Guest) {
+                    if guest {
                         "No devices are available to a guest here.".to_string()
                     } else {
                         "No devices registered.".to_string()
@@ -911,8 +913,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_guest_turn_lists_only_the_devices_in_guest_rooms() {
+    /// What `list_registered_devices` answers a guest's turn, one the scheduler started or not.
+    async fn listed_for_a_guest_turn(unattended: bool) -> String {
         use pond_core::shared::domain::orchestration::DelegationAuthority;
         let turns = Arc::new(TurnAuthorityRegistry::new());
         let server = DeviceMcpServer::new(
@@ -925,23 +927,35 @@ mod tests {
         )
         .with_registries(turns.clone(), Arc::new(ChildSessionRegistry::new()));
         let _lease = turns.publish(
-            "engine-guest",
+            "engine-1",
             DelegationAuthority::for_turn(
-                "engine-guest".to_string(),
+                "sched-offline-1794700000",
                 ProfileScope::Guest,
                 ["giap-device__list_registered_devices"],
-            ),
+            )
+            .started_unattended(unattended),
             Default::default(),
         );
         let mut ctx = make_ctx(server.clone()).await;
         ctx.meta.0.insert(
             crate::session_meta::SESSION_ID_META_KEY.to_string(),
-            serde_json::json!("engine-guest"),
+            serde_json::json!("engine-1"),
         );
+        tool_text(&server.list_registered_devices(ctx).await.unwrap())
+    }
 
-        let text = tool_text(&server.list_registered_devices(ctx).await.unwrap());
+    #[tokio::test]
+    async fn a_guest_turn_lists_only_the_devices_in_guest_rooms() {
+        assert_eq!(
+            listed_for_a_guest_turn(false).await,
+            "No devices are available to a guest here."
+        );
+    }
 
-        assert_eq!(text, "No devices are available to a guest here.");
+    #[tokio::test]
+    async fn a_schedule_lists_the_devices_it_may_control() {
+        let text = listed_for_a_guest_turn(true).await;
+        assert!(text.contains("Kitchen"), "{text}");
     }
 
     struct PairedPhoneRegistry;

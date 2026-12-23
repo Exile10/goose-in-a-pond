@@ -139,6 +139,7 @@ mod tests {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: false,
         }
     }
 

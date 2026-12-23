@@ -288,6 +288,7 @@ async fn run_utterance(session_id: &str, utterance: &str) -> ChainRun {
         interview: None,
         device_place: None,
         device_locked: false,
+        unattended: false,
     };
 
     let started = Instant::now();

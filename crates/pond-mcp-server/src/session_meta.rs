@@ -2,6 +2,7 @@
 //! per-call channel (a `session_id` param is model-filled; `current_session_id()` races).
 
 use pond_core::security::ports::draft_authority::DraftAuthority;
+use pond_core::shared::domain::orchestration::DelegationAuthority;
 use pond_core::shared::services::child_sessions::ChildSessionRegistry;
 use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
 use pond_core::user_data::domain::profile::ProfileScope;
@@ -47,11 +48,27 @@ pub fn turn_session(
     meta: &RequestMetaObject,
     turns: Option<Arc<TurnAuthorityRegistry>>,
 ) -> Option<String> {
+    live_authority(meta, turns).map(|authority| authority.session_id().to_string())
+}
+
+/// What the live turn behind this call may do; `turns` as in [`turn_scope`].
+fn live_authority(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> Option<DelegationAuthority> {
     let session = session_from_meta(meta)?;
     turns
         .or_else(|| crate::installed_orchestrator_deps().map(|deps| deps.authorities()))
         .and_then(|turns| turns.authority_for_engine_session(&session))
-        .map(|authority| authority.session_id().to_string())
+}
+
+/// Whether a schedule's run made this call. It has nobody present, so its turn reads as a guest's,
+/// but the household set it up: the device tools let it do what the household may.
+pub fn is_scheduled_run(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> bool {
+    live_authority(meta, turns).is_some_and(|authority| authority.is_unattended())
 }
 
 /// Whose call this is: the scope a direct dispatch carried, else the turn's, else an unidentified

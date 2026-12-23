@@ -113,6 +113,7 @@ mod tests {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: false,
         };
         let response = agent.chat(request).await.unwrap();
         assert_eq!(response.text, "Echo: Hello, Pond!");
@@ -140,6 +141,7 @@ mod tests {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: false,
         };
         let mut stream = agent.chat_stream(request).await.unwrap();
 

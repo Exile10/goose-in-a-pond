@@ -3708,11 +3708,20 @@ impl GooseAdapter {
         if !dormant_groups_note.is_empty() {
             shim_appendix.push(dormant_groups_note.clone());
         }
-        // An unidentified speaker's personal tools are withheld below; told so, the model says
-        // it rather than reaching for a tool that is not there.
+        // Personal tools are withheld below from an unidentified speaker and from a household
+        // run; told so, the model says it rather than reaching for a tool that is not there.
         if turn_scope.excludes_everything() {
+            tracing::info!(
+                target: "giap::trace",
+                kind = "nothing_personal_rule",
+                session_id = %session_id,
+                unattended = request.unattended,
+            );
             shim_appendix.push(
-                pond_core::models::services::prompt_builder::UNKNOWN_SPEAKER_RULE.to_string(),
+                pond_core::models::services::prompt_builder::nothing_personal_rule(
+                    request.unattended,
+                )
+                .to_string(),
             );
         }
         self.shim_controls
@@ -4019,7 +4028,8 @@ impl GooseAdapter {
                     .unwrap_or(&allowed_tools)
                     .iter()
                     .map(String::as_str),
-            ),
+            )
+            .started_unattended(request.unattended),
             cancel_token.clone(),
         );
 
@@ -5125,6 +5135,7 @@ impl AgentPort for GooseAdapter {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: false,
         };
 
         let shape = if voice_mode {
@@ -10211,6 +10222,7 @@ mod tests {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: false,
         };
 
         let mut stream = adapter.chat_stream(request).await.unwrap();

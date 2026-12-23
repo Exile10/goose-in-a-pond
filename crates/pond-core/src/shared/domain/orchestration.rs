@@ -563,6 +563,7 @@ pub struct DelegationAuthority {
     /// Single tools from [`HOUSEHOLD_READ_TOOLS`] a child may hold though their group is denied.
     read_tools: BTreeSet<String>,
     depth: DelegationDepth,
+    unattended: bool,
 }
 
 impl DelegationAuthority {
@@ -579,7 +580,20 @@ impl DelegationAuthority {
             tool_groups,
             read_tools: BTreeSet::new(),
             depth: DelegationDepth::ROOT,
+            unattended: false,
         }
+    }
+
+    /// Mark the turn as one the scheduler started. It comes from `AgentRequest::unattended`, never
+    /// from the session id, which a chat caller chooses.
+    pub fn started_unattended(mut self, unattended: bool) -> Self {
+        self.unattended = unattended;
+        self
+    }
+
+    /// Whether the scheduler started this turn; no child inherits it.
+    pub fn is_unattended(&self) -> bool {
+        self.unattended
     }
 
     /// Let children hold these read-only tools when their role asks for the tool's group. Only
@@ -941,6 +955,7 @@ impl TaskSpec {
             tool_groups: self.tool_groups.clone(),
             read_tools: self.read_tools.clone(),
             depth: self.depth,
+            unattended: false,
         }
     }
 }

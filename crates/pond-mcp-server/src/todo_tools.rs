@@ -477,8 +477,8 @@ pub(crate) async fn add(meta: &RequestMetaObject, p: AddTodoParams) -> Added {
     };
     let Some(owner) = speaker(meta).await else {
         return refuse(
-            "I do not know who is speaking, so there is no list to put it on.",
-            "Only a household member the Pond knows keeps a to-do list. Ask them who they are.",
+            "This did not come from a household member I know, so there is no list to put it on.",
+            "Only a household member the Pond knows keeps a to-do list. If somebody is speaking, ask who they are.",
         );
     };
     add_for(repo.as_ref(), &owner, p, Utc::now(), household_zone().await).await

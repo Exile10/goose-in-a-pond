@@ -75,6 +75,11 @@ pub struct AgentRequest {
     /// its scope to `Guest`), and the model is told why, so it can say to unlock the phone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_locked: bool,
+    /// A schedule or an automation started this turn, so nobody is speaking. It words the turn's
+    /// instructions and lets a household run use the household's devices; whose data it may read is
+    /// `profile_scope`'s alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
 }
 
 /// What a turn from a locked phone tells the model ([`AgentRequest::device_locked`]): why it has
@@ -672,6 +677,7 @@ mod agent_request_scope_tests {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: false,
         }
     }
 
