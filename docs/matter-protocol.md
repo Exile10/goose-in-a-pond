@@ -265,6 +265,26 @@ The bridge logs the **changes** at info (`matter_availability_changed`), not the
 reports, so a state change the user sees on a card is in the log file (the file
 filter admits debug from `pond_server` only).
 
+`device_removed` means **the device left the fabric**, whether it was removed through GIAP, by
+another controller, or by its own factory reset. Two things in matter.js make that less simple than
+relaying `peers.deleted` (checked against 0.17.9):
+
+- **Closing deletes too.** Closing the node destroys every peer, and `peers.deleted` and
+  `lifecycle.offline` fire for each while the socket is still open. Until 2026-12-24 both were
+  relayed, so every stop or restart of the Pond told the household that its devices had left.
+  Once the node is closing (`lifecycle.shouldBeOffline`) the controller sends neither
+  `device_removed` nor `device_availability`, and logs `closing_peers_not_reported` once. The
+  test is on the node, not on `Controller.close()`, because matter.js also closes the node
+  itself, from its own signal handler and when one of its workers crashes. A stop reaches a
+  client as a closed socket and nothing else.
+- **A deleted peer has no address.** matter.js erases it before `peers.deleted` fires, so the
+  controller keeps each peer's node id from when it wired it. Read at that moment, the id is
+  missing and a device that really left is dropped without a word.
+
+So the client needs no quiet period of its own around a start or a stop, and has none: a removal
+that arrives straight after `subscribe` is reported like any other. A removal the Pond asked for is
+also sent; `notify.rs` keeps that one from the household (`expect_removal`).
+
 `device_state` is an **edge**: the controller compares each device's `state` with what it last
 sent and names each value that moved, worded as `state` words it. The first change it sees on a
 device sends every value, since nothing was sent before. Sensor values are left out; they travel as
