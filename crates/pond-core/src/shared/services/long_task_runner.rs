@@ -11,6 +11,7 @@ use crate::shared::domain::long_task::{
 use crate::shared::domain::orchestration::{
     AgentRole, DelegationAuthority, RoleError, RolePersonalData, TaskRun, TaskStatus,
 };
+use crate::shared::services::agent_activations::{local_clock_label, local_date_label};
 use crate::shared::services::long_task_roles::{self as roles, TASK_WORK_EXTENSION};
 use crate::user_data::domain::profile::ProfileScope;
 use crate::user_data::domain::recipe::AgentRecipe;
@@ -652,8 +653,13 @@ fn answer_step(task: &LongTask) -> String {
     text
 }
 
-fn date_line(now: DateTime<Utc>) -> String {
-    format!("Today is {} (UTC).\n", now.format("%A %-d %B %Y, %H:%M"))
+/// The day and time on the home's clock: a run repeats what it is told here to the person.
+fn date_line(now: DateTime<Utc>, timezone: &str) -> String {
+    format!(
+        "Today is {}. The time at home is {}.\n",
+        local_date_label(now, timezone),
+        local_clock_label(now, now, timezone)
+    )
 }
 
 /// What the planner sees: the goal, who can do steps, what is done and why anything failed.
@@ -688,8 +694,9 @@ pub fn planner_brief(
     reason: &PlanReason,
     context: Option<&str>,
     now: DateTime<Utc>,
+    timezone: &str,
 ) -> String {
-    let mut brief = date_line(now);
+    let mut brief = date_line(now, timezone);
     brief.push_str(&format!("Goal: {}\n", task.goal()));
     if let Some(context) = context {
         brief.push_str(&format!(
@@ -795,6 +802,7 @@ pub fn worker_brief(
     artifacts: &[ArtifactSummary],
     bodies: &HashMap<String, String>,
     now: DateTime<Utc>,
+    timezone: &str,
 ) -> String {
     let time_up = task.budget().deadline_passed(now);
     // Out of time, the answering step is given everything saved, not only what it depended on.
@@ -803,7 +811,7 @@ pub fn worker_brief(
     } else {
         given_artifacts(step, artifacts)
     };
-    let mut brief = date_line(now);
+    let mut brief = date_line(now, timezone);
     brief.push_str(&format!("The task's goal: {}\n", task.goal()));
     brief.push_str(&answer_step(task));
     if time_up {
@@ -855,12 +863,13 @@ pub fn verifier_brief(
     artifacts: &[ArtifactSummary],
     context: Option<&str>,
     now: DateTime<Utc>,
+    timezone: &str,
 ) -> String {
     let saved: Vec<&ArtifactSummary> = artifacts
         .iter()
         .filter(|a| a.step_key.as_ref() == Some(step.key()) || report.artifacts().contains(&a.id))
         .collect();
-    let mut brief = date_line(now);
+    let mut brief = date_line(now, timezone);
     brief.push_str(&format!("The task's goal: {}\n", task.goal()));
     if let Some(context) = context.and_then(clip_brief) {
         brief.push_str(&format!("What the person said about it:\n{context}\n"));

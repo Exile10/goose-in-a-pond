@@ -179,8 +179,9 @@ export function groupNotifications(
   return groups;
 }
 
+/** The day on the reader's own clock, not UTC's: at 02:00 in Nairobi it is already today. */
 function toDateStr(d: Date): string {
-  return d.toISOString().slice(0, 10);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 }
 
 // ─── Relative time formatter ──────────────────────────────────────────────────

@@ -15,6 +15,7 @@ use pond_core::mcp::ports::notification::{Notification, OpenScreen};
 use pond_core::shared::domain::long_task::{LongTask, LongTaskState, PlanStep, StepOutcome};
 use pond_core::shared::domain::orchestration::{AgentRole, RolePersonalData};
 use pond_core::shared::domain::role_block::BeforeHook;
+use pond_core::shared::domain::todo::plain_name;
 use pond_core::shared::ports::event_bus::{BusEvent, EventBus};
 use pond_core::shared::ports::long_task::LongTaskRepository;
 use pond_core::shared::services::agent_activations::{
@@ -323,6 +324,17 @@ pub struct BeforeHookSources {
 }
 
 impl BeforeHookSources {
+    /// The home's time zone, UTC when the settings cannot be read.
+    pub async fn timezone(&self) -> String {
+        match self.settings.get().await {
+            Ok(settings) => settings.timezone,
+            Err(error) => {
+                tracing::warn!(%error, "settings unreadable; a run is told the time in UTC");
+                "UTC".to_string()
+            }
+        }
+    }
+
     /// The block `role`'s before hooks add to a step's brief for a run of a task at `scope`;
     /// empty without hooks, so a role that declares none pays no reads.
     pub async fn block_for(
@@ -351,12 +363,7 @@ impl BeforeHookSources {
         scope: &ProfileScope,
         now: DateTime<Utc>,
     ) -> BeforeHookContext {
-        let timezone = self
-            .settings
-            .get()
-            .await
-            .map(|s| s.timezone)
-            .unwrap_or_else(|_| "UTC".to_string());
+        let timezone = self.timezone().await;
         // Not read at all for a run that may not see it.
         let private = scope.excludes_everything();
         let mut context = BeforeHookContext::default();
@@ -590,7 +597,7 @@ pub fn agent_notification(task: &LongTask, agent: &str, summary: &str) -> Notifi
         id: format!("agent-run-{}", task.id()),
         target: String::new(),
         category: "info".to_string(),
-        title: format!("From {agent}"),
+        title: plain_name(agent),
         body: summary.to_string(),
         timestamp: Utc::now().to_rfc3339(),
         data: Some(OpenScreen::chat(task.origin_session_id()).merged_into(fields)),

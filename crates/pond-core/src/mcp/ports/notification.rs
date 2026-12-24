@@ -74,6 +74,8 @@ pub enum OpenScreen {
     Deliverable { deliverable_id: String },
     /// The questions Goose is waiting on.
     Questions,
+    /// The list of notices themselves, for a notice that stands for several.
+    Notifications,
     /// My Goose's idea cards, at one card when there is a `card_id`; not the chat's context cards.
     Cards,
 }
@@ -130,6 +132,7 @@ impl OpenScreen {
             Self::Extensions => "extensions",
             Self::RemoteAccess => "remote_access",
             Self::MyPond => "my_pond",
+            Self::Notifications => "notifications",
             Self::Watch { watch_id } => {
                 if let Some(watch_id) = watch_id {
                     fields.insert("watch_id".into(), watch_id.as_str().into());
@@ -175,6 +178,11 @@ pub trait NotificationSender: Send + Sync {
     /// Send a notification to one device: queued for it, woken through the push relay, and
     /// published live.
     async fn send(&self, notification: Notification) -> Result<()>;
+
+    /// Send one device what quiet hours held, as [`Self::send`] does but without a line in the
+    /// household's history: what it stands for was recorded when it was raised, and a second
+    /// record would read as a second event.
+    async fn hand_over(&self, notification: Notification) -> Result<()>;
 
     /// A transient status for whichever screens are connected right now (the model warming up):
     /// published live as a broadcast, never queued for a phone, never pushed and never kept in the

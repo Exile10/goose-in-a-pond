@@ -1,6 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
+use chrono_tz::Tz;
 use pond_adapters_vision::{
     annotate_jpeg_for_model, format_known_people, FrameAnnotation, LiveCameraRegistry,
     VisionBusConfig,
@@ -25,6 +26,8 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
+
+use crate::format::home_stamp;
 
 const DEFAULT_LIMIT: usize = 10;
 const MAX_LIMIT: usize = 50;
@@ -275,11 +278,11 @@ fn event_face_tag(e: &CameraEvent) -> String {
     String::new()
 }
 
-fn frame_caption(e: &CameraEvent) -> String {
+fn frame_caption(e: &CameraEvent, zone: Tz) -> String {
     format!(
         "Frame from '{}' at {} (detector said: {}{}{})",
         e.camera_id,
-        e.created_at.format("%Y-%m-%d %H:%M:%S"),
+        home_stamp(e.created_at, zone),
         e.event_type,
         e.confidence
             .map(|c| format!(", {:.0}% confidence", c * 100.0))
@@ -391,8 +394,8 @@ impl VisionMcpServer {
                         .unwrap_or_default();
                     return format!(
                         "Face in this exact frame: no frontal face visible (person may be turned or in profile). \
-                         Most recent face recognized on this camera: {name}{conf} ({age_secs}s ago at {} UTC).",
-                        ev.created_at.format("%H:%M:%S")
+                         Most recent face recognized on this camera: {name}{conf} ({age_secs}s ago at {}, the time at home).",
+                        home_stamp(ev.created_at, crate::todo_tools::household_zone().await)
                     );
                 }
             }
@@ -463,6 +466,7 @@ camera saw.")]
             .recent_face_context(&camera_id, live_ann.as_ref())
             .await;
 
+        let zone = crate::todo_tools::household_zone().await;
         let answer = match self
             .camera_storage
             .list_events(&camera_id, scan_limit)
@@ -488,7 +492,7 @@ camera saw.")]
                             sightings.push((
                                 name,
                                 e.id.unwrap_or(-1),
-                                e.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                                home_stamp(e.created_at, zone),
                                 ann.face_confidence,
                                 1,
                             ));
@@ -522,7 +526,7 @@ camera saw.")]
                         format!(
                             "- [{}] {} {}{}{}{}",
                             e.id.map(|i| i.to_string()).unwrap_or_else(|| "?".into()),
-                            e.created_at.format("%Y-%m-%d %H:%M"),
+                            home_stamp(e.created_at, zone),
                             e.event_type,
                             e.confidence
                                 .map(|c| format!(" ({:.0}% confidence)", c * 100.0))
@@ -546,7 +550,7 @@ camera saw.")]
                      {live_face_ctx}\n\
                      {sightings_block}\n\
                      Enrolled face database (configuration only, NOT who is currently in room): {known}\n\n\
-                     Latest {} event(s):\n{}",
+                     Latest {} event(s), times at home:\n{}",
                     lines.len(),
                     lines.join("\n"),
                 ))]))
@@ -606,12 +610,12 @@ just look at it - do NOT call this.")]
                 );
                 return Ok(CallToolResult::success(vec![
                     ContentBlock::text(format!(
-                        "Live compressed snapshot from camera '{camera_id}' captured NOW at {} UTC.\n\
+                        "Live compressed snapshot from camera '{camera_id}' captured NOW at {}, the time at home.\n\
                          Detection: {ann_summary}\n\
                          {face_ctx}\n\n\
                          ![Camera Snapshot](/api/v1/camera/{camera_id}/snapshot?annotated=1)\n\
                          ![Live Camera Feed](/api/v1/camera/{camera_id}/stream?annotated=1)",
-                        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
+                        home_stamp(chrono::Utc::now(), crate::todo_tools::household_zone().await)
                     )),
                     img,
                 ]));
@@ -674,7 +678,7 @@ just look at it - do NOT call this.")]
                 "{}\nDetection: {}\n{face_ctx}\n\n\
                  ![Camera Snapshot](/api/v1/camera/events/{event_id_str}/snapshot?annotated=1)\n\
                  ![Live Camera Feed](/api/v1/camera/{camera_id}/stream?annotated=1)",
-                frame_caption(event),
+                frame_caption(event, crate::todo_tools::household_zone().await),
                 ann.summary_line()
             )),
             image,
@@ -726,6 +730,7 @@ an image, do NOT call this.")]
             ))]));
         }
 
+        let zone = crate::todo_tools::household_zone().await;
         let picked = pick_evenly_spaced(with_frames.len(), frames);
         let mut parts: Vec<ContentBlock> = Vec::with_capacity(picked.len() * 2 + 1);
         parts.push(ContentBlock::text(format!(
@@ -738,7 +743,7 @@ an image, do NOT call this.")]
             let event = with_frames[idx];
             if let Some(path) = event.snapshot_path.as_deref() {
                 if let Some(image) = snapshot_annotated_or_raw(path, event).await {
-                    parts.push(ContentBlock::text(frame_caption(event)));
+                    parts.push(ContentBlock::text(frame_caption(event, zone)));
                     parts.push(image);
                 }
             }
@@ -1442,9 +1447,10 @@ mod tests {
             snapshot_path: Some("/tmp/x.jpg".into()),
             metadata: None,
             acknowledged: false,
-            created_at: chrono::Utc::now(),
+            created_at: "2026-12-23T23:08:00Z".parse().unwrap(),
         };
-        let caption = frame_caption(&e);
+        let caption = frame_caption(&e, chrono_tz::Africa::Nairobi);
+        assert!(caption.contains("2026-12-24 02:08"), "{caption}");
         assert!(caption.contains("front-door"));
         assert!(caption.contains("person"));
         assert!(caption.contains("91% confidence"));

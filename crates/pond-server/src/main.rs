@@ -8457,6 +8457,7 @@ async fn advance_long_task(
                 &reason,
                 context.as_deref(),
                 now,
+                &before_hooks.timezone().await,
             );
             let end = helpers
                 .run(task, planner, StepWork::Plan, brief, false, None)
@@ -8537,7 +8538,14 @@ async fn advance_long_task(
                     bodies.insert(id, artifact.body().to_string());
                 }
             }
-            let mut brief = runner::worker_brief(task, &step, &artifacts, &bodies, now);
+            let mut brief = runner::worker_brief(
+                task,
+                &step,
+                &artifacts,
+                &bodies,
+                now,
+                &before_hooks.timezone().await,
+            );
             brief.push_str(runner::last_step_line(&steps, &step).unwrap_or_default());
             brief.push_str(&before_hooks.block_for(role, task.scope(), now).await);
             brief.push_str(&activations::hand_back_offer(role, offered));
@@ -8590,6 +8598,7 @@ async fn advance_long_task(
                         &saved,
                         context.as_deref(),
                         chrono::Utc::now(),
+                        &before_hooks.timezone().await,
                     );
                     Some(
                         helpers

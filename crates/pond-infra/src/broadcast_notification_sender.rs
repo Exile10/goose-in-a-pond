@@ -390,6 +390,10 @@ impl NotificationSender for BroadcastNotificationSender {
         Ok(())
     }
 
+    async fn hand_over(&self, notification: Notification) -> Result<()> {
+        self.deliver(clamp(notification)).await
+    }
+
     async fn publish_live(&self, notification: Notification) -> Result<()> {
         let mut notification = clamp(notification);
         notification.target = BROADCAST_TARGET.to_string();
@@ -1162,6 +1166,17 @@ mod tests {
             Some(serde_json::json!({ TRANSIENT_KEY: true })),
             "a status with no payload gets one"
         );
+    }
+
+    #[tokio::test]
+    async fn what_quiet_hours_held_is_handed_over_without_a_second_line_in_the_history() {
+        use pond_core::mcp::mocks::mock_notification_history::MockNotificationHistory;
+        let history = Arc::new(MockNotificationHistory::new());
+        let (sender, queue, _rx) = household_sender(history.clone());
+
+        sender.hand_over(notif("phone-a")).await.unwrap();
+        assert_eq!(queue.enqueued.lock().unwrap().len(), 1, "queued for it");
+        assert!(history.recorded().is_empty());
     }
 
     #[tokio::test]

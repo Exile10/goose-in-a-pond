@@ -1,5 +1,11 @@
 //! Formatting for MCP tool results, each capped to a BYTE budget (see [`truncate_to_budget`]).
 
+/// When something happened, on the home's clock: a model repeats a tool's times to the person as
+/// they are written, and is told the time now on the same clock.
+pub fn home_stamp(at: chrono::DateTime<chrono::Utc>, zone: chrono_tz::Tz) -> String {
+    at.with_timezone(&zone).format("%Y-%m-%d %H:%M").to_string()
+}
+
 /// Truncate to a byte budget on a char boundary, appending a notice if cut. Bytes, not chars:
 /// the budget bounds prompt tokens, and BPE spends more tokens per char on non-Latin script.
 pub fn truncate_to_budget(text: &str, max_bytes: usize) -> String {

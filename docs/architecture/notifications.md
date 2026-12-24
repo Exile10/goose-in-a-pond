@@ -22,6 +22,7 @@ What a tap on a notice opens. The Pond writes `data.open` only through `OpenScre
 | `chat` | `session_id` when the notice is about a conversation | that conversation; the chat screen when there is no `session_id` |
 | `devices`, `models`, `extensions`, `remote_access` | none | that screen |
 | `my_pond` (2026-11-08) | none | the phone's My Pond screen; the "My Pond unlocked" notice carries it. The dashboard has no such screen and offers no action |
+| `notifications` (2026-12-24) | none | the list of notices; the quiet-hours summary carries it when no one notice leads. The dashboard lists the summary on that page already and offers no action |
 | `goose_activity` (2026-11-12) | none | My Goose's list of what Goose did by itself; the notice of what an intention found when it looked something up carries it |
 | `anchor`, `deliverable`, `questions` | `anchor_id`; `deliverable_id`; `anchor_id` and `batch_id` | My Goose: one anchor with what was made for it; one deliverable at its body; the questions Goose is waiting on. The [idea engine](idea-engine.md) raises them |
 
@@ -235,7 +236,15 @@ within five minutes is said once in the room, outside quiet hours, when
 While the household's quiet hours last and `notices_wait_in_quiet_hours` is on, a copy that is
 neither an `alert` nor marked `data.quiet_pass` is held (`held = 1`): no wake, nothing on an open
 stream, not listed by `/pending`. When quiet hours end, each phone's held copies become one notice,
-"N notices from quiet hours", naming up to six of them. A held notice that says why the Pond was
+"N notices from quiet hours", with a line for each thing that happened: its title and the start of
+its text, without its Markdown. Repeats share a line with their count and the last one's time and text
+("Late night gate alert, 8 times, last at 03:08: Camera c920 saw someone."), so an alert that went
+off all night leaves room for the rest; `action_required` ones share a line only when they say the
+same, since "A suggestion" and "Reminder" title unrelated things. Six lines at most, then "and N more". Before 2026-12-24 it
+listed titles alone, and a night of one alert read as its name six times. A notice held alone is
+handed over as it was raised, with its own id, category and time. Neither is recorded in the
+history again (`NotificationSender::hand_over`): what was held is there already, under the time it
+happened. A held notice that says why the Pond was
 out of reach (`pond_lost_power`, `pond_lost_internet`, marked `data.leads_morning`) leads that notice
 instead: its own title, body and tap, with the others listed under "Also from quiet hours". Before
 2026-11-22 it was one title in the list, so the length of a night's power cut never reached the
@@ -259,7 +268,7 @@ name in the first column.
 | `send_notification` tool | the model calls it | the tool's title / body | the tool's | none | household | none |
 | proposal | the proactive reviewer makes a proposal (a reminder from conversation did from 2026-10-27; it is offered as a to-do instead from 2026-11-09) | `A suggestion` / the proposal's summary | `action_required` | `chat`, with the reminder's conversation (2026-11-04) | that member's devices only | one per proposal (`proposal-{id}`); the shared daily proposal cap |
 | long task | a member's long task (deep research included) finishes or stops | `Task done: {goal}` / `Task stopped: {goal}`, the answer or the reason | `info` / `alert` | `chat`, with the conversation it was started from (2026-11-04) | the task's owner's devices only | one per task (`long-task-{id}`) |
-| agent run | one of a member's agents finished a run with something to say | `From {agent}` / its summary | `info` | `chat`, with the task's conversation (2026-11-04) | the task's owner's devices only | one per task (`agent-run-{id}`) |
+| agent run | one of a member's agents finished a run with something to say | the agent's name in words (`late-night-gate-alert` is "Late night gate alert") / its summary | `info` | `chat`, with the task's conversation (2026-11-04) | the task's owner's devices only | one per task (`agent-run-{id}`) |
 | pairing | a device pairs, or a pairing verification fails | `New device paired` / `Failed pairing attempt` | `info` / `alert` | `devices` | household | failures: one per 10 minutes |
 | Matter | device added, device left, pairing failed, controller unreachable / back, first-run set-up started / finished | see `pond-adapters-matter/src/notify.rs` | `info` / `alert` | `devices` | household | alerts one per 10 minutes per kind; "back" only after an announced outage; a removal the Pond asked for is silent |
 | ride links and offers | `giap-travel` | see [rides and maps](rides-and-maps.md) | | `action` payload | the member who asked | |

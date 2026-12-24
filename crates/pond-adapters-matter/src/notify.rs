@@ -355,6 +355,10 @@ mod tests {
             self.sent.lock().unwrap().push(notification);
             Ok(())
         }
+        async fn hand_over(&self, notification: Notification) -> Result<()> {
+            self.sent.lock().unwrap().push(notification);
+            Ok(())
+        }
         async fn publish_live(&self, notification: Notification) -> Result<()> {
             self.sent.lock().unwrap().push(notification);
             Ok(())

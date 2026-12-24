@@ -12,6 +12,8 @@ use crate::mcp::ports::notification::{Notification, NotificationSender};
 pub enum Delivery {
     /// `send()`: to `Notification::target`.
     Send,
+    /// `hand_over()`: to `Notification::target`, already in the history.
+    HandOver,
     /// `publish_live()`: connected screens only.
     Live,
     /// `broadcast()`: the household.
@@ -55,6 +57,10 @@ impl MockNotificationSender {
 impl NotificationSender for MockNotificationSender {
     async fn send(&self, notification: Notification) -> Result<()> {
         self.record(Delivery::Send, notification)
+    }
+
+    async fn hand_over(&self, notification: Notification) -> Result<()> {
+        self.record(Delivery::HandOver, notification)
     }
 
     async fn publish_live(&self, notification: Notification) -> Result<()> {
