@@ -1,18 +1,21 @@
 //! In-memory `DeviceLinkRequests` for tests.
 
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::user_data::domain::device_link::DeviceLinkRequest;
+use crate::user_data::domain::device_link::{DeviceLinkRequest, LinkAnswer};
 use crate::user_data::ports::device_link::DeviceLinkRequests;
 
 /// Keeps open requests in memory; an answered one is removed, as the store closes it.
 #[derive(Default)]
 pub struct MockDeviceLinkRequests {
     open: Mutex<Vec<DeviceLinkRequest>>,
+    /// Devices a yes has made somebody's.
+    linked: Mutex<HashSet<String>>,
 }
 
 #[async_trait]
@@ -52,14 +55,19 @@ impl DeviceLinkRequests for MockDeviceLinkRequests {
     async fn close(
         &self,
         id: &str,
-        _approved: bool,
+        approved: bool,
         _by_device: &str,
         now: DateTime<Utc>,
-    ) -> Result<bool> {
+    ) -> Result<LinkAnswer> {
         let mut open = self.open.lock().unwrap();
-        let before = open.len();
-        open.retain(|r| !(r.id == id && r.is_open(now)));
-        Ok(open.len() < before)
+        let Some(at) = open.iter().position(|r| r.id == id && r.is_open(now)) else {
+            return Ok(LinkAnswer::NotOpen);
+        };
+        let request = open.remove(at);
+        if approved && !self.linked.lock().unwrap().insert(request.device_id) {
+            return Ok(LinkAnswer::AlreadyLinked);
+        }
+        Ok(LinkAnswer::Recorded)
     }
 }
 
@@ -96,17 +104,27 @@ mod tests {
         let store = MockDeviceLinkRequests::default();
         let now = Utc::now();
         store.open(&request("r1", "dash", now)).await.unwrap();
-        assert!(store.close("r1", true, "phone", now).await.unwrap());
-        assert!(
-            !store.close("r1", true, "phone", now).await.unwrap(),
+        assert_eq!(
+            store.close("r1", true, "phone", now).await.unwrap(),
+            LinkAnswer::Recorded
+        );
+        assert_eq!(
+            store.close("r1", true, "phone", now).await.unwrap(),
+            LinkAnswer::NotOpen,
             "no second answer"
         );
         store.open(&request("r2", "dash", now)).await.unwrap();
         let later = now + Duration::minutes(11);
         assert!(store.open_request("r2", later).await.unwrap().is_none());
-        assert!(
-            !store.close("r2", true, "phone", later).await.unwrap(),
+        assert_eq!(
+            store.close("r2", true, "phone", later).await.unwrap(),
+            LinkAnswer::NotOpen,
             "expired"
+        );
+        assert_eq!(
+            store.close("r2", true, "phone", now).await.unwrap(),
+            LinkAnswer::AlreadyLinked,
+            "the first yes made it somebody's"
         );
     }
 }

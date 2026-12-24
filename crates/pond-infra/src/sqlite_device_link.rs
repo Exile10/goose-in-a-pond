@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
-use pond_core::user_data::domain::device_link::DeviceLinkRequest;
+use pond_core::user_data::domain::device_link::{DeviceLinkRequest, LinkAnswer};
 use pond_core::user_data::ports::device_link::DeviceLinkRequests;
 use sqlx::{Pool, Sqlite};
 
@@ -106,8 +106,9 @@ impl DeviceLinkRequests for SqliteDeviceLinkRequests {
         approved: bool,
         by_device: &str,
         now: DateTime<Utc>,
-    ) -> Result<bool> {
-        let done = sqlx::query(
+    ) -> Result<LinkAnswer> {
+        let mut tx = self.pool.begin().await?;
+        let closed = sqlx::query(
             "UPDATE device_link_requests SET status = ?, decided_at = ?, decided_by = ? \
              WHERE id = ? AND status = 'open' AND expires_at > ?",
         )
@@ -116,9 +117,33 @@ impl DeviceLinkRequests for SqliteDeviceLinkRequests {
         .bind(by_device)
         .bind(id)
         .bind(stamp(now))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        if closed.rows_affected() == 0 {
+            return Ok(LinkAnswer::NotOpen);
+        }
+        let mut answer = LinkAnswer::Recorded;
+        if approved {
+            let linked = sqlx::query(
+                "UPDATE devices SET updated_at = datetime('now'), \
+                 profile_id = (SELECT profile_id FROM device_link_requests WHERE id = ?1) \
+                 WHERE id = (SELECT device_id FROM device_link_requests WHERE id = ?1) \
+                 AND profile_id IS NULL",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            if linked.rows_affected() == 0 {
+                // Kept as `replaced`, not `approved`: this yes linked nothing.
+                sqlx::query("UPDATE device_link_requests SET status = 'replaced' WHERE id = ?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                answer = LinkAnswer::AlreadyLinked;
+            }
+        }
+        tx.commit().await?;
+        Ok(answer)
     }
 }
 
@@ -170,6 +195,14 @@ mod tests {
         )
     }
 
+    async fn owner(store: &SqliteDeviceLinkRequests, device: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT profile_id FROM devices WHERE id = ?")
+            .bind(device)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn a_request_round_trips_and_asking_again_replaces_it() {
         let (store, member, _tmp) = setup().await;
@@ -208,9 +241,14 @@ mod tests {
             .open(&request("r1", "dash-1", &member, now))
             .await
             .unwrap();
-        assert!(store.close("r1", true, "phone", now).await.unwrap());
-        assert!(
-            !store.close("r1", false, "phone", now).await.unwrap(),
+        assert_eq!(
+            store.close("r1", true, "phone", now).await.unwrap(),
+            LinkAnswer::Recorded
+        );
+        assert_eq!(owner(&store, "dash-1").await, Some(member.clone()));
+        assert_eq!(
+            store.close("r1", false, "phone", now).await.unwrap(),
+            LinkAnswer::NotOpen,
             "already answered"
         );
         store
@@ -219,9 +257,62 @@ mod tests {
             .unwrap();
         let later = now + Duration::minutes(11);
         assert!(store.open_requests(later).await.unwrap().is_empty());
-        assert!(
-            !store.close("r2", true, "phone", later).await.unwrap(),
+        assert_eq!(
+            store.close("r2", true, "phone", later).await.unwrap(),
+            LinkAnswer::NotOpen,
             "expired"
         );
+        assert_eq!(
+            store.close("r2", false, "phone", now).await.unwrap(),
+            LinkAnswer::Recorded
+        );
+        assert_eq!(owner(&store, "dash-2").await, None, "a no links nothing");
+    }
+
+    #[tokio::test]
+    async fn a_yes_never_takes_a_dashboard_that_became_somebodys() {
+        let (store, member, _tmp) = setup().await;
+        let now = Utc::now();
+        store
+            .open(&request("r1", "dash-1", &member, now))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO profiles (id, display_name) VALUES ('arlene', 'Arlene')")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE devices SET profile_id = 'arlene' WHERE id = 'dash-1'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.close("r1", true, "phone", now).await.unwrap(),
+            LinkAnswer::AlreadyLinked
+        );
+        assert_eq!(owner(&store, "dash-1").await.as_deref(), Some("arlene"));
+        assert!(
+            store.open_requests(now).await.unwrap().is_empty(),
+            "nobody is asked again about a dashboard that has its member"
+        );
+    }
+
+    /// One step: a yes whose link fails leaves the request open, not answered with nobody linked.
+    #[tokio::test]
+    async fn a_request_is_not_over_until_the_link_is_made() {
+        let (store, member, _tmp) = setup().await;
+        let now = Utc::now();
+        store
+            .open(&request("r1", "dash-1", &member, now))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER no_link BEFORE UPDATE OF profile_id ON devices \
+             BEGIN SELECT RAISE(ABORT, 'no link'); END",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        assert!(store.close("r1", true, "phone", now).await.is_err());
+        assert!(store.open_request("r1", now).await.unwrap().is_some());
     }
 }

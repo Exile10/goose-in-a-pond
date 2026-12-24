@@ -711,6 +711,10 @@ pub fn api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/devices/self/link",
             get(crate::device_link::link_status).post(crate::device_link::request_link),
         )
+        .route(
+            "/devices/self/link/recover",
+            post(crate::device_link::recover).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/device-links", get(crate::device_link::requests))
         .route(
             "/device-links/{id}/approve",

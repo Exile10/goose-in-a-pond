@@ -5,7 +5,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::user_data::domain::device_link::DeviceLinkRequest;
+use crate::user_data::domain::device_link::{DeviceLinkRequest, LinkAnswer};
 
 /// The link requests a pond keeps. A device has at most one open request: asking again replaces it.
 #[async_trait]
@@ -20,13 +20,14 @@ pub trait DeviceLinkRequests: Send + Sync {
     async fn open_request(&self, id: &str, now: DateTime<Utc>)
         -> Result<Option<DeviceLinkRequest>>;
 
-    /// Record the answer from `by_device`. `Ok(false)` when it was no longer open, so two answers
-    /// racing cannot both take effect.
+    /// Record the answer from `by_device` and, for a yes, make the device the member's, in one
+    /// step: nobody reads the request as over while the device is still nobody's. Of two answers
+    /// racing one takes effect, and a yes never takes a device that is already somebody's.
     async fn close(
         &self,
         id: &str,
         approved: bool,
         by_device: &str,
         now: DateTime<Utc>,
-    ) -> Result<bool>;
+    ) -> Result<LinkAnswer>;
 }

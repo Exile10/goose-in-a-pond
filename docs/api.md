@@ -154,8 +154,8 @@ The route summary's "Also" column names these.
 ## Limits, CORS and errors
 
 - **Rate limits** (`build_transport_router`): non-loopback clients get 600 requests per 60 s per
-  IP; `/handshake` and `/handshake/*` have their own 30 per 60 s; `/handshake/pake/verify` and
-  `/handshake/verify` add 10 per 60 s per IP (`verify_limiter`). The remote-access companion
+  IP; `/handshake`, `/handshake/*` and `/devices/self/link/recover` share their own 30 per 60 s;
+  `/handshake/pake/verify` and `/handshake/verify` add 10 per 60 s per IP (`verify_limiter`). The remote-access companion
   routes have 20 per 60 s. Loopback is never limited. A limit answers
   `429 {"error":"Rate limit exceeded","status":429}` with `Retry-After`.
 - **Body size**: Axum's 2 MiB default, except `/chat/stream` and `/agent/chat/stream`
@@ -371,7 +371,8 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 |---|---|---|---|---|
 | GET | /devices/self | token | paired device | The caller's device and its member |
 | GET | /devices/self/link | token | paired device | Whether this dashboard waits on a link, and, while it is nobody's, the members it may ask to become |
-| POST | /devices/self/link | token | unlinked dashboard | Ask to become a member's; only that member's phones are told |
+| POST | /devices/self/link | token | unlinked dashboard | Ask to become a member's; that member's phones and the main member's are told |
+| POST | /devices/self/link/recover | token | unlinked dashboard, LAN | Become a member's with the recovery PIN, in place of the main member's answer |
 | GET | /device-links | token | the member, or the main member | Link requests the caller may answer |
 | POST | /device-links/{id}/approve | token | the member, or the main member | The dashboard becomes that member's; their dashboards unseen for 7 days are retired |
 | POST | /device-links/{id}/decline | token | the member, or the main member | Turn it away |
@@ -838,30 +839,46 @@ pairing_request: {request_id, claim_secret, expires_at}}` with no tokens. The ph
 A request lasts ten minutes and at most five wait at once. Each one raises the household alert "A
 phone asks to pair", whose `data` is `{open: "devices", action: "pairing_request", request_id}`.
 
+The routes that change the lock or answer a request take the main member's own device, or any
+member's device whose My Pond unlock is live; others get `403 pairing_main_member_only`. The PIN is
+kept as a PBKDF2 verifier; five wrong tries are free, then one per 30 s, doubling to one per hour. A
+try is taken before the PIN is checked, so guesses sent at once cost one each, and a right PIN clears
+the count.
+A set-up pond advertises its Bluetooth setup service while the lock holds, so a phone nearby can
+find it and ask.
+
 ### Linking a dashboard to its member
 
 A dashboard keeps its client id in the browser's storage, which is per address, so a new address,
 another browser or cleared site data pairs it again as a device that belongs to nobody, and it then
-reads only the conversations bound to nobody. It asks to become a member's; the member answers from
-a device already theirs (or the main member does). Nothing changes until then. Code:
+reads only the conversations bound to nobody. It is let in as a phone is when it pairs: it asks to
+become a member's, and that member or the main member answers from a device already theirs; or the
+pairing lock's recovery PIN is typed at the dashboard. Nothing changes until then, and the pairing
+lock being off does not change that: the lock says who may pair, not whose conversations a dashboard
+reads. Code:
 `crates/pond-api/src/device_link.rs`, rules in `pond_core::user_data::domain::device_link`.
 
 | Route | Body | Answer |
 |---|---|---|
-| `GET /devices/self/link` | | `{device_id, name, device_type, linked_to: {id, name}\|null, pending: {request_id, profile_id, name, expires_at}\|null, members: [{id, name}]}`; `members` is empty once linked; guests are never offered |
-| `POST /devices/self/link` | `{profile_id}` | `{request_id, expires_at, delivered}`. 409 `not_a_dashboard` from a phone, 409 `already_linked`, 400 `not_a_member`. Asking again replaces the open request. `delivered` false means none of that member's phones could be told |
+| `GET /devices/self/link` | | `{device_id, name, device_type, linked_to: {id, name}\|null, pending: {request_id, profile_id, name, expires_at}\|null, main_member: {id, name}\|null, has_recovery_pin, members: [{id, name}]}`; `members` is empty once linked; guests are never offered |
+| `POST /devices/self/link` | `{profile_id}` | `{request_id, expires_at, told: [{profile_id, name, delivery}]}`: the member, then the main member unless they are the same person. `delivery` is `reached`, `no_phone` (no paired phone; another dashboard of theirs does not count) or `failed` (their phone was not told; they can still answer on it). 409 `not_a_dashboard` from a phone, 409 `already_linked`, 400 `not_a_member`. Asking again replaces the open request |
+| `POST /devices/self/link/recover` | `{profile_id, pin}` | `{id, approved: true, retired: [device_id]}`, as an approval answers. The same refusals as asking, then 409 `no_main_member` when nobody holds the seat the PIN speaks for; none of these spends a try. Then as `POST /handshake/pairing-request/recover`: 403 `wrong_pin` with `tries_left`, 429 `pin_cooling` with `retry_after_secs` and `Retry-After`, 409 `no_recovery_pin`. 403 `pairing_requires_lan` away from home |
 | `GET /device-links` | | `{requests: [{id, device_id, device_name, profile_id, created_at, expires_at}]}`, only those the caller may answer; empty from an unattributed device |
-| `POST /device-links/{id}/approve` | | `{id, approved: true, retired: [device_id]}`. 403 `not_yours_to_answer`, 404 `no_such_request` once answered or after 10 minutes |
+| `POST /device-links/{id}/approve` | | `{id, approved: true, retired: [device_id]}`. 403 `not_yours_to_answer`, 404 `no_such_request` once answered or after 10 minutes, 409 `already_linked` when the dashboard became somebody's meanwhile: it stays theirs and the request is over |
 | `POST /device-links/{id}/decline` | | `{id, approved: false, retired: []}` |
 
-The member's phones get an `action_required` notice opening Devices with
+Both people get an `action_required` notice opening Devices with
 `{"action": "device_link", "request_id": ..., "quiet_pass": true}`: it goes out in quiet hours too, since
-the member asked for it at the dashboard just then and it lapses in ten minutes.
-The routes that change the lock or answer a request take the main member's own device, or any
-member's device whose My Pond unlock is live; others get `403 pairing_main_member_only`. The PIN is
-kept as a PBKDF2 verifier; five wrong tries are free, then one per 30 s, doubling to one per hour.
-A set-up pond advertises its Bluetooth setup service while the lock holds, so a phone nearby can
-find it and ask.
+somebody asked for it at the dashboard just then and it lapses in ten minutes. The main member's names
+whose the dashboard would become.
+
+The recovery PIN is the pairing lock's own: one PIN, one count of wrong tries and one wait, shared with
+phones pairing. It stands for the main member's approval and does what that does: the dashboard's open
+request is closed, the link is made and recorded (`decided_by` `recovery_pin`), and the member's stale
+dashboards are retired. If a phone's approval links the dashboard while the PIN is being checked, that
+stands and the PIN answers 409 `already_linked`. The member it was linked to, whose conversations it now
+shows, and the main member then each get the alert "A dashboard was linked with the recovery PIN"; one
+alert when they are the same person. The PIN is never logged; refusals are traced as `recovery_pin_refused`.
 
 ### `POST /handshake/spoken-code`
 

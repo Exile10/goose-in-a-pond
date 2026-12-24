@@ -2838,14 +2838,24 @@ export interface DashboardLink {
   device_type: string;
   linked_to: { id: string; name: string | null } | null;
   pending: { request_id: string; profile_id: string; name: string | null; expires_at: string } | null;
+  /** Who else may accept it, and whose answer the recovery PIN stands for. */
+  main_member: { id: string; name: string | null } | null;
+  has_recovery_pin: boolean;
   /** Offered only while the dashboard is nobody's; guests never are. */
   members: LinkableMember[];
 }
 
-/** `POST /api/v1/devices/self/link`. `delivered` false: none of that member's phones was told. */
+/** One person who may accept a dashboard's request, and whether their phone was told. */
+export interface DashboardLinkTold {
+  profile_id: string;
+  name: string | null;
+  delivery: "reached" | "no_phone" | "failed";
+}
+
+/** `POST /api/v1/devices/self/link`: the member asked for, then the main member if another person. */
 export interface DashboardLinkRequested {
   request_id: string;
   expires_at: string;
-  delivered: boolean;
+  told: DashboardLinkTold[];
 }
 

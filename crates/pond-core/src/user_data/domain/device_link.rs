@@ -1,10 +1,12 @@
-//! Linking a paired dashboard to the household member who uses it, approved on that member's phone.
+//! Linking a paired dashboard to the household member who uses it, let in the way a phone is when
+//! it pairs: approved on a phone, or with the pairing lock's recovery PIN.
 //!
 //! The dashboard keeps its client id in the browser's storage, which is per address: a new address,
 //! another browser or cleared site data pairs it again as a new device that belongs to nobody, and
 //! an unattributed device reads only the conversations bound to nobody. A link request names the
 //! member; it takes effect only when that member (or the main member) approves it from a device of
-//! their own, so standing at a dashboard is never enough to read someone's conversations.
+//! their own, or when the recovery PIN, which stands for the main member's answer, is typed at the
+//! dashboard. Standing at a dashboard is never enough to read someone's conversations.
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -53,6 +55,18 @@ impl DeviceLinkRequest {
     pub fn is_open(&self, now: DateTime<Utc>) -> bool {
         now < self.expires_at
     }
+}
+
+/// What became of an answer to a link request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkAnswer {
+    /// Recorded. A yes made the dashboard the member's in the same step.
+    Recorded,
+    /// The request was no longer open: answered, replaced or expired.
+    NotOpen,
+    /// A yes for a dashboard that had become somebody's meanwhile. It stays theirs, and the
+    /// request is over.
+    AlreadyLinked,
 }
 
 /// Who may answer a request to become `requested`'s: that member, from a device of their own, or

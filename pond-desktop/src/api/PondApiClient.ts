@@ -1711,9 +1711,14 @@ export class PondApiClient {
     return this.get<DashboardLink>("/api/v1/devices/self/link");
   }
 
-  /** Ask to become `profileId`'s; that member approves on a phone of theirs. */
+  /** Ask to become `profileId`'s; that member or the main member approves on a phone of theirs. */
   requestDashboardLink(profileId: string): Promise<DashboardLinkRequested> {
     return this.post<DashboardLinkRequested>("/api/v1/devices/self/link", { profile_id: profileId });
+  }
+
+  /** Become `profileId`'s with the pairing lock's recovery PIN, in place of the main member's answer. */
+  linkDashboardWithPin(profileId: string, pin: string): Promise<void> {
+    return this.post("/api/v1/devices/self/link/recover", { profile_id: profileId, pin });
   }
 
   // ── Sessions ──────────────────────────────────────────────

@@ -317,11 +317,11 @@ no `Origin`, so CORS does not apply to them.
 
 | Bucket | Limit | Covers | Loopback |
 |---|---|---|---|
-| General | 600 / 60 s per IP | everything except `/api/v1/handshake*` | exempt |
-| Pairing | 30 / 60 s per IP | every `/api/v1/handshake*` route, `spoken-code` included | exempt |
+| General | 600 / 60 s per IP | everything the pairing bucket does not cover | exempt |
+| Pairing | 30 / 60 s per IP | every `/api/v1/handshake*` route, `spoken-code` included, and `/devices/self/link/recover`, which takes the same recovery PIN | exempt |
 | Verify | 10 / 60 s per IP, shared by both verify routes | `/handshake/pake/verify`, `/handshake/verify` | **not exempt** |
 
-General and pairing are mutually exclusive (`lib.rs::rate_limit_with_limiter`, `is_handshake_path`)
+General and pairing are mutually exclusive (`lib.rs::rate_limit_with_limiter`, `uses_pairing_budget`)
 and answer through `AuthError::RateLimitExceeded` with a `Retry-After` header. Pairing has its own
 budget so a chatty client cannot lock a device out of `/handshake`, the recovery path. Verify is
 checked in the handler (`routes.rs::check_verify_limit`) and answers

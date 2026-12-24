@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { DashboardLink, DashboardLinkRequested } from "../api/types";
+import i18n from "../i18n";
+import type { DashboardLink, DashboardLinkRequested, DashboardLinkTold } from "../api/types";
+import { DashboardLinkPin } from "./DashboardLinkPin";
 import "../styles/dashboard-link.css";
 
 /** What the notice needs from the API, so a test can stand in for it. */
 export interface DashboardLinkApi {
   dashboardLink(): Promise<DashboardLink>;
   requestDashboardLink(profileId: string): Promise<DashboardLinkRequested>;
+  linkDashboardWithPin(profileId: string, pin: string): Promise<void>;
 }
 
 interface Props {
@@ -16,12 +19,23 @@ interface Props {
   pollMs?: number;
 }
 
-type Asked = { name: string; delivered: boolean };
+/** `told` is empty after a reload: the pond keeps the request, not who heard of it. */
+type Asked = { id: string; name: string; told: DashboardLinkTold[] };
+
+const nameOf = (name: string | null) => name ?? i18n.t("dashboardLink.unnamed");
+const ownerNameOf = (link: DashboardLink) => link.main_member?.name ?? i18n.t("dashboardLink.unnamedOwner");
+
+function waitingFor(asked: Asked, link: DashboardLink): string {
+  return link.main_member && link.main_member.id !== asked.id
+    ? i18n.t("dashboardLink.waitingEither", { owner: ownerNameOf(link), name: asked.name })
+    : i18n.t("dashboardLink.waiting", { name: asked.name });
+}
 
 /**
  * A dashboard that belongs to nobody reads only the conversations bound to nobody. This says so,
- * and lets the person ask to link it to one member, who approves on a phone of their own: standing
- * at the dashboard is never enough to read someone's conversations.
+ * and lets the person link it to one member the way a phone pairs: that member or the main member
+ * accepts on a phone, or the pairing PIN is typed here. Standing at the dashboard is never enough
+ * to read someone's conversations.
  */
 export function DashboardLinkNotice({ api, onLinked, pollMs = 5000 }: Props) {
   const [link, setLink] = useState<DashboardLink | null>(null);
@@ -47,7 +61,10 @@ export function DashboardLinkNotice({ api, onLinked, pollMs = 5000 }: Props) {
   }, [api, asked, onLinked]);
 
   useEffect(() => {
-    void read();
+    void read().then((now) => {
+      // Asked before a reload: keep waiting for it, or its answer would go unnoticed here.
+      if (now?.pending) setAsked({ id: now.pending.profile_id, name: nameOf(now.pending.name), told: [] });
+    });
     // Once, on arrival; the poll below takes over while a request waits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -70,32 +87,38 @@ export function DashboardLinkNotice({ api, onLinked, pollMs = 5000 }: Props) {
     setFailure(null);
     setLapsed(false);
     try {
-      const requested = await api.requestDashboardLink(id);
-      setAsked({ name, delivered: requested.delivered });
+      const { told } = await api.requestDashboardLink(id);
+      setAsked({ id, name, told });
     } catch (err) {
       console.warn("Could not ask to link this dashboard:", err);
-      setFailure(`Could not ask ${name}. Try again.`);
+      setFailure(i18n.t("dashboardLink.askFailed", { name }));
     }
   };
 
-  const waiting = asked ?? (link.pending ? { name: link.pending.name ?? "that member", delivered: true } : null);
-
   return (
     <section className="dlink" aria-live="polite">
-      {waiting ? (
-        <p className="dlink__text">
-          {waiting.delivered
-            ? `Asked ${waiting.name}. Approve it on ${waiting.name}'s phone, in Devices.`
-            : `${waiting.name}'s phone could not be told. Open Devices on it to approve.`}
-        </p>
+      {asked ? (
+        <>
+          <p className="dlink__text">{waitingFor(asked, link)}</p>
+          {asked.told
+            .filter((t) => t.delivery !== "reached")
+            .map((t) => (
+              <p key={t.profile_id} className="dlink__text">
+                {i18n.t(t.delivery === "no_phone" ? "dashboardLink.noPhone" : "dashboardLink.notTold", { name: nameOf(t.name) })}
+              </p>
+            ))}
+          {/* The PIN stands for the main member's answer: a pond with none has nothing to offer. */}
+          {link.main_member &&
+            (link.has_recovery_pin ? (
+              <DashboardLinkPin submit={(pin) => api.linkDashboardWithPin(asked.id, pin)} refresh={() => void read()} />
+            ) : (
+              <p className="dlink__text">{i18n.t("dashboardLink.noPin", { owner: ownerNameOf(link) })}</p>
+            ))}
+        </>
       ) : (
         <>
-          <p className="dlink__text">
-            {lapsed
-              ? "That was not approved in time. Ask again:"
-              : "This dashboard isn't linked to anyone, so it shows only shared conversations. Link it to:"}
-          </p>
-          <div className="dlink__members" role="group" aria-label="Link this dashboard to">
+          <p className="dlink__text">{i18n.t(lapsed ? "dashboardLink.notAccepted" : "dashboardLink.offer")}</p>
+          <div className="dlink__members" role="group" aria-label={i18n.t("dashboardLink.membersLabel")}>
             {link.members.map((m) => (
               <button key={m.id} type="button" className="dlink__member" onClick={() => void ask(m.id, m.name)}>
                 {m.name}

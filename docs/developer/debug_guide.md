@@ -62,7 +62,7 @@ Every route outside the public allowlist (`PUBLIC_ROUTES` in
 |---|---|---|
 | `401` | No token, or an unknown one | Pair, or run the server with `POND_DEV_ALLOW_LOOPBACK=1` (development only: any local process then reaches every protected route) |
 | `403 onboarding_required` | Onboarding is not `Completed` | Finish onboarding; see the [onboarding guide](../Onboarding_Doc/Onboarding_guide.md) |
-| `429` | Rate limit: 600 requests/min per remote IP, 30/min on `/handshake*`; loopback is exempt | Slow down, or call from the host |
+| `429` | Rate limit: 600 requests/min per remote IP, 30/min on `/handshake*` and `/devices/self/link/recover`; loopback is exempt | Slow down, or call from the host |
 
 `pond-server dashboard` prints a one-time sign-in link for a browser on the host.
 

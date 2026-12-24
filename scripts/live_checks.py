@@ -233,7 +233,8 @@ def new_profile(name):
 
 def section_dashboard_linking(jerry, liz):
     """A dashboard nobody owns asks to become Jerry's; only a device of Jerry's (or the main
-    member's) can say yes, and until then the dashboard reads as nobody."""
+    member's) can say yes, and until then the dashboard reads as nobody. The recovery PIN linking
+    one for real needs a main member and a PIN: `pairing_lock_checks.py` does that."""
     dash = member_token(None, "live-dashboard", client_type="desktop")
     jerry_phone = member_token(jerry, "live-jerry-link-phone")
     liz_phone = member_token(liz, "live-liz-link-phone")
@@ -242,13 +243,30 @@ def section_dashboard_linking(jerry, liz):
     code, body = call("GET", "/api/v1/devices/self/link", token=dash)
     expect("an unpaired-to-anyone dashboard says it is nobody's", code, 200, body,
            ("not linked", lambda b: b.get("linked_to") is None),
-           ("offers the members", lambda b: {jerry, liz} <= {m["id"] for m in b.get("members", [])}))
+           ("offers the members", lambda b: {jerry, liz} <= {m["id"] for m in b.get("members", [])}),
+           ("says whether a PIN is set", lambda b: b.get("has_recovery_pin") is False),
+           ("says who the main member is", lambda b: "main_member" in b))
+    main = ((body or {}).get("main_member") or {}).get("id")
+    recover = "/api/v1/devices/self/link/recover"
+    code, body = call("POST", recover, {"profile_id": jerry, "pin": "246810"}, token=dash)
+    expect("with no PIN set, none is taken", code, 409, body,
+           ("says why", lambda b: b.get("error") == ("no_recovery_pin" if main else "no_main_member")))
+    code, body = call("POST", recover, {"profile_id": "nobody", "pin": "246810"}, token=dash)
+    expect("a PIN links nobody who is not a member", code, 400, body,
+           ("says why", lambda b: b.get("error") == "not_a_member"))
+    code, body = call("POST", recover, {"profile_id": jerry, "pin": "246810"}, token=jerry_phone)
+    expect("a phone is not linked by PIN", code, 409, body,
+           ("says why", lambda b: b.get("error") == "not_a_dashboard"))
     code, body = call("POST", "/api/v1/devices/self/link", {"profile_id": "nobody"}, token=dash)
     expect("a link to someone who is not a member is refused", code, 400, body,
            ("says why", lambda b: b.get("error") == "not_a_member"))
     code, body = call("POST", "/api/v1/devices/self/link", {"profile_id": jerry}, token=dash)
     if not expect("the dashboard asks to become Jerry's", code, 200, body,
-                  ("names the request", lambda b: bool(b.get("request_id")))):
+                  ("names the request", lambda b: bool(b.get("request_id"))),
+                  ("tells Jerry, and the main member if that is someone else",
+                   lambda b: [t["profile_id"] for t in b.get("told", [])]
+                   == [jerry] + ([main] if main and main != jerry else [])),
+                  ("Jerry's phone heard", lambda b: b["told"][0]["delivery"] == "reached")):
         return
     request_id = body["request_id"]
     code, body = call("GET", "/api/v1/device-links", token=dash)
@@ -271,6 +289,9 @@ def section_dashboard_linking(jerry, liz):
     expect("an answered request cannot be answered again", code, 404, body)
     code, body = call("POST", "/api/v1/devices/self/link", {"profile_id": liz}, token=dash)
     expect("a linked dashboard cannot ask to become someone else's", code, 409, body,
+           ("says why", lambda b: b.get("error") == "already_linked"))
+    code, body = call("POST", recover, {"profile_id": liz, "pin": "246810"}, token=dash)
+    expect("nor by PIN", code, 409, body,
            ("says why", lambda b: b.get("error") == "already_linked"))
     code, body = call("POST", "/api/v1/devices/self/link", {"profile_id": liz}, token=jerry_phone)
     expect("a phone is not linked this way", code, 409, body,
