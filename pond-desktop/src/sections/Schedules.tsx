@@ -5,6 +5,8 @@ import { Plus, Trash2, Play, Pencil, CalendarClock, ChevronDown, ChevronUp, Cloc
 import { api } from "../api/PondApiClient";
 import { useConfirm, SkeletonList } from "../components/shared";
 import { useAppState, useAppDispatch } from "../state/useAppContext";
+import { useRequestedPlace } from "../state/useRequestedPlace";
+import { NAMED_RUN_REACH } from "../state/useGoneSchedules";
 import type { Schedule, ScheduleRun, ChatEvent } from "../api/types";
 import { ApiError } from "../api/types";
 import { ScheduleCalendar } from "./ScheduleCalendar";
@@ -100,6 +102,9 @@ const PROMPT_EXAMPLES: Record<string, string> = {
   "Sensor check":         "Check all sensor readings and report any anomalies.",
   "Custom":               "",
 };
+
+/** How many of a schedule's runs its history lists. */
+const LATEST_RUNS = 5;
 
 const RUN_CHECK_EVERY_MS = 15_000;
 const RUN_CHECK_GRACE_MS = 20_000;
@@ -207,6 +212,8 @@ export function Schedules() {
   const [editingSchedule, setEditingSchedule] = useState<Schedule | null>(null);
   const [runningIds, setRunningIds]       = useState<Set<string>>(new Set());
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
+
+  const asked = useRequestedPlace("schedule");
 
   const [view, setView] = useState<"list" | "calendar">(() => {
     try {
@@ -469,10 +476,13 @@ export function Schedules() {
 
   /** Reads a schedule's latest runs. A failure is kept and shown, never shown as "no runs". */
   const fetchRuns = useCallback(async (id: string) => {
+    const named = asked?.scheduleId === id ? asked.runId : null;
     setRunsLoading((prev) => ({ ...prev, [id]: true }));
     try {
-      const runs = await api.getScheduleRuns(id, 5);
-      setRunsCache((prev) => ({ ...prev, [id]: runs }));
+      const runs = await api.getScheduleRuns(id, named ? NAMED_RUN_REACH : LATEST_RUNS);
+      // The latest few, and the one a notice reports on when it is further back.
+      const shown = runs.filter((r, i) => i < LATEST_RUNS || r.id === named);
+      setRunsCache((prev) => ({ ...prev, [id]: shown }));
       setRunsError((prev) => ({ ...prev, [id]: null }));
     } catch (e) {
       console.warn("[schedules] history could not be read", { schedule: id, error: String(e) });
@@ -480,9 +490,34 @@ export function Schedules() {
     } finally {
       setRunsLoading((prev) => ({ ...prev, [id]: false }));
     }
-  }, []);
+  }, [asked]);
 
   fetchRunsRef.current = fetchRuns;
+
+  // A notice about a schedule opens its history, at the run it reports on.
+  useEffect(() => {
+    if (!asked) return;
+    setView("list");
+    setExpandedRuns(asked.scheduleId);
+    setExpandedRunId(asked.runId);
+    void fetchRunsRef.current(asked.scheduleId);
+  }, [asked]);
+
+  /** The run a notice reports on, which the Pond may keep after its schedule is gone. */
+  const askedRun = asked?.runId ? runsCache[asked.scheduleId]?.find((r) => r.id === asked.runId) : undefined;
+  const askedAt = asked ? schedules.findIndex((s) => s.id === asked.scheduleId) : -1;
+  const askedCardRef = useRef<HTMLDivElement>(null);
+  /** A schedule further down the list than the first page still shows when a notice names it. */
+  const shownCount = Math.max(visibleCount, askedAt + 1);
+  const askedReady = askedAt >= 0 && !loading;
+  const arrivedAt = useRef<typeof asked>(null);
+  useEffect(() => {
+    // Once per notice: a later reload of the list must not pull the page back here.
+    if (!askedReady || arrivedAt.current === asked) return;
+    arrivedAt.current = asked;
+    askedCardRef.current?.scrollIntoView?.({ block: "start" });
+    askedCardRef.current?.focus({ preventScroll: true });
+  }, [askedReady, asked]);
 
   const toggleRuns = useCallback(async (id: string) => {
     if (expandedRuns === id) {
@@ -837,6 +872,52 @@ export function Schedules() {
     </section>
   ) : null;
 
+  function runsFailed(id: string) {
+    return (
+      <span className="sched-history__empty sched-history__empty--error" role="alert">
+        {i18n.t("schedules.history.failed", { reason: runsError[id] })}{" "}
+        <button type="button" className="sched-history__retry" onClick={() => void fetchRuns(id)}>
+          {i18n.t("schedules.history.retry")}
+        </button>
+      </span>
+    );
+  }
+
+  function runRow(r: ScheduleRun) {
+    return (
+      <div key={r.id} className="sched-run-row">
+        <span className={`sched-card__chip sched-card__chip--${r.status === "completed" ? "active" : r.status === "running" ? "running" : "paused"}`}>
+          {r.status}
+        </span>
+        <span className="sched-run-row__time" title={new Date(r.started_at).toLocaleString()}>
+          {timeAgo(r.started_at)}
+        </span>
+        {r.duration_ms != null && (
+          <span className="sched-run-row__duration">{(r.duration_ms / 1000).toFixed(1)}s</span>
+        )}
+        {(r.result || r.error) && (
+          <div
+            onClick={(e) => {
+              e.stopPropagation();
+              setExpandedRunId(expandedRunId === r.id ? null : r.id);
+            }}
+            className={[
+              "sched-run-row__result",
+              expandedRunId === r.id && "is-expanded",
+              r.error && "sched-run-row__result--error",
+            ].filter(Boolean).join(" ")}
+          >
+            {expandedRunId !== r.id
+              ? markdownToPlainText(r.result ?? r.error ?? "").slice(0, 120)
+              : r.result
+                ? <MarkdownText source={r.result} />
+                : r.error}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="screen screen--schedules">
       {/* ── Page header ─────────────────────────────────────── */}
@@ -891,6 +972,20 @@ export function Schedules() {
       {actionError && <p className="sched-msg--err">{actionError}</p>}
       {error       && <p className="sched-msg--err">{error}</p>}
 
+      {asked && !loading && !error && askedAt < 0 && (
+        <>
+          <p className="sched-msg--err" role="status">
+            {i18n.t(askedRun ? "schedules.goneWithRun" : "schedules.gone")}
+          </p>
+          {askedRun && (
+            <div className="sched-history__list" role="group" aria-label={i18n.t("schedules.thatRun")}>
+              {runRow(askedRun)}
+            </div>
+          )}
+          {asked.runId && runsError[asked.scheduleId] && runsFailed(asked.scheduleId)}
+        </>
+      )}
+
       <ScheduleOrRecipe />
 
       {/* ── Schedule content ────────────────────────────────── */}
@@ -924,14 +1019,23 @@ export function Schedules() {
           <span className="sched-section__sub">Time-triggered · runs automatically</span>
         </div>
         <div className="sched-grid">
-          {schedules.slice(0, visibleCount).map((s) => {
+          {schedules.slice(0, shownCount).map((s) => {
             const isRunning = runningIds.has(s.id);
             const parsed = scheduleToConfig(s);
             const timePreview = humanPreview(parsed.repeat, parsed.config, s.timezone ?? "UTC");
             const statusClass = isRunning ? "sched-card__chip--running" : s.enabled ? "sched-card__chip--active" : "sched-card__chip--paused";
             const statusLabel = isRunning ? "Running" : s.enabled ? "Active" : "Paused";
             return (
-              <div key={s.id} className={`sched-card${!s.enabled ? " sched-card--paused" : ""}`}>
+              <div
+                key={s.id}
+                className={`sched-card${!s.enabled ? " sched-card--paused" : ""}`}
+                {...(s.id === asked?.scheduleId && {
+                  ref: askedCardRef,
+                  tabIndex: -1,
+                  role: "group",
+                  "aria-label": s.name,
+                })}
+              >
                 {/* Top: icon + info + toggle */}
                 <div className="sched-card__top">
                   <span className="sched-card__icon">
@@ -1019,49 +1123,13 @@ export function Schedules() {
                       </div>
                     )}
                     {runsError[s.id] ? (
-                      <span className="sched-history__empty sched-history__empty--error" role="alert">
-                        {i18n.t("schedules.history.failed", { reason: runsError[s.id] })}{" "}
-                        <button type="button" className="sched-history__retry" onClick={() => void fetchRuns(s.id)}>
-                          {i18n.t("schedules.history.retry")}
-                        </button>
-                      </span>
+                      runsFailed(s.id)
                     ) : runsCache[s.id] === undefined || (runsLoading[s.id] && (runsCache[s.id] ?? []).length === 0) ? (
                       <span className="sched-history__empty">{i18n.t("schedules.history.loading")}</span>
                     ) : (runsCache[s.id] ?? []).length === 0 ? (
                       <span className="sched-history__empty">{i18n.t("schedules.history.none")}</span>
                     ) : (
-                      (runsCache[s.id] ?? []).map((r) => (
-                        <div key={r.id} className="sched-run-row">
-                          <span className={`sched-card__chip sched-card__chip--${r.status === "completed" ? "active" : r.status === "running" ? "running" : "paused"}`}>
-                            {r.status}
-                          </span>
-                          <span className="sched-run-row__time" title={new Date(r.started_at).toLocaleString()}>
-                            {timeAgo(r.started_at)}
-                          </span>
-                          {r.duration_ms != null && (
-                            <span className="sched-run-row__duration">{(r.duration_ms / 1000).toFixed(1)}s</span>
-                          )}
-                          {(r.result || r.error) && (
-                            <div
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setExpandedRunId(expandedRunId === r.id ? null : r.id);
-                              }}
-                              className={[
-                                "sched-run-row__result",
-                                expandedRunId === r.id && "is-expanded",
-                                r.error && "sched-run-row__result--error",
-                              ].filter(Boolean).join(" ")}
-                            >
-                              {expandedRunId !== r.id
-                                ? markdownToPlainText(r.result ?? r.error ?? "").slice(0, 120)
-                                : r.result
-                                  ? <MarkdownText source={r.result} />
-                                  : r.error}
-                            </div>
-                          )}
-                        </div>
-                      ))
+                      (runsCache[s.id] ?? []).map(runRow)
                     )}
                   </div>
                 )}
@@ -1069,10 +1137,10 @@ export function Schedules() {
             );
           })}
         </div>
-        {schedules.length > visibleCount && (
-          <button className="empty-state__cta sched-show-more" onClick={() => setVisibleCount((c) => c + SCHED_PAGE)}>
-            Show {Math.min(SCHED_PAGE, schedules.length - visibleCount)} more
-            <span className="muted"> · {schedules.length - visibleCount} remaining</span>
+        {schedules.length > shownCount && (
+          <button className="empty-state__cta sched-show-more" onClick={() => setVisibleCount(shownCount + SCHED_PAGE)}>
+            Show {Math.min(SCHED_PAGE, schedules.length - shownCount)} more
+            <span className="muted"> · {schedules.length - shownCount} remaining</span>
           </button>
         )}
         </>

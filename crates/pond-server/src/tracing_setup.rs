@@ -488,6 +488,125 @@ mod tests {
         assert_eq!(hidden_again["reply"], "[redacted:household 24 chars]");
     }
 
+    /// The reliability report reads its power and internet cuts from this line, so a household that
+    /// mutes system notices still leaves one for each.
+    #[tokio::test]
+    async fn a_cut_is_recorded_even_when_its_notice_is_muted() {
+        use pond_core::mcp::domain::system_notice::SystemEvent;
+        use pond_core::mcp::mocks::mock_notification_sender::MockNotificationSender;
+        use pond_core::mcp::services::system_notices::{Announced, SystemNotices};
+        use pond_core::shared::domain::reliability::{CutTimes, OUTAGE_END, OUTAGE_RECORD};
+        use pond_core::user_data::mocks::mock_settings::MockSettingsRepository;
+        use pond_core::user_data::ports::settings::SettingsRepository;
+
+        let settings = Arc::new(MockSettingsRepository::new());
+        settings
+            .set_key("system_notices_enabled", "false".to_string())
+            .await
+            .unwrap();
+        let notices = SystemNotices::new(Arc::new(MockNotificationSender::new()), settings);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(EventLogLayer { tx }.with_filter(TraceFilter)),
+        );
+
+        let timed = CutTimes {
+            ended_at: chrono::DateTime::from_timestamp(1_766_560_320, 0).unwrap(),
+            lasted: std::time::Duration::from_secs(540),
+        };
+        assert_eq!(
+            notices
+                .announce(SystemEvent::PondLostInternet { timed })
+                .await,
+            Announced::Muted
+        );
+        assert_eq!(
+            notices
+                .announce(SystemEvent::PondLostPower { timed: None })
+                .await,
+            Announced::Muted
+        );
+
+        let (mut recorded, mut untimed) = (Vec::new(), 0);
+        while let Ok(entry) = rx.try_recv() {
+            if entry.fields.get("kind") == Some(&json!(OUTAGE_RECORD)) {
+                recorded.push(Value::Object(entry.fields));
+            } else if entry.fields.get("kind") == Some(&json!("pond_outage_untimed")) {
+                untimed += 1;
+            }
+        }
+        assert_eq!(
+            recorded,
+            [json!({
+                "kind": OUTAGE_RECORD,
+                "notice": "pond_lost_internet",
+                OUTAGE_END: 1_766_560_320,
+                "lasted_secs": 540,
+            })],
+            "a cut whose end nobody knows is not recorded with a guess"
+        );
+        assert_eq!(untimed, 1, "and the log says it is still to be recorded");
+    }
+
+    #[tokio::test]
+    async fn a_cut_announced_without_its_times_is_recorded_once_the_clock_is_right() {
+        use pond_core::mcp::mocks::mock_notification_sender::MockNotificationSender;
+        use pond_core::mcp::services::system_notices::SystemNotices;
+        use pond_core::network::domain::pond_status::{HostReading, PreviousRun};
+        use pond_core::network::mocks::mock_pond_status_reporter::MockPondStatusReporter;
+        use pond_core::network::services::pond_status_reports::PondStatusReports;
+        use pond_core::shared::domain::reliability::{OUTAGE_END, OUTAGE_RECORD};
+        use pond_core::user_data::mocks::mock_settings::MockSettingsRepository;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(EventLogLayer { tx }.with_filter(TraceFilter)),
+        );
+        let sender = Arc::new(MockNotificationSender::new());
+        let clock = chrono::DateTime::from_timestamp(1_766_560_320, 0).unwrap();
+        pond_server::system_notices::spawn_pond_status_reports(
+            Arc::new(PondStatusReports::new(
+                Arc::new(MockPondStatusReporter::new()),
+                "run-0123456789abcdef".into(),
+                PreviousRun::from_marker(Some("the boot before"), Some("this boot")),
+                std::time::Instant::now(),
+            )),
+            Arc::new(move || HostReading {
+                reporting: false,
+                boot_id: None,
+                uptime_seconds: Some(600),
+                process_seconds: 60,
+                clock_synchronized: Some(true),
+                clock,
+                node_state: "Stopped".into(),
+            }),
+            Arc::new(SystemNotices::new(
+                sender.clone(),
+                Arc::new(MockSettingsRepository::new()),
+            )),
+        );
+
+        let recorded = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let entry = rx.recv().await.expect("the log is open");
+                if entry.fields.get("kind") == Some(&json!(OUTAGE_RECORD)) {
+                    return Value::Object(entry.fields);
+                }
+            }
+        })
+        .await
+        .expect("the cut was never recorded");
+        assert_eq!(
+            recorded,
+            json!({
+                "kind": OUTAGE_RECORD,
+                "notice": "pond_lost_power",
+                OUTAGE_END: 1_766_560_320 - 600,
+            })
+        );
+        assert_eq!(sender.sent().len(), 1, "and the household was told");
+    }
+
     #[test]
     fn household_content_is_kept_as_its_length_only() {
         let scrubber = LogScrubber::household(

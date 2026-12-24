@@ -9,6 +9,7 @@ pub mod engine_runner;
 pub mod extraction_gate;
 pub mod hf_cache_migration;
 pub mod hooks_runner;
+pub mod host_clock;
 pub mod host_credential;
 pub mod intention_runner;
 pub mod listeners;

@@ -19,7 +19,8 @@ vi.mock("../api/PondApiClient", () => ({
 }));
 
 const dispatch = vi.hoisted(() => vi.fn());
-vi.mock("../state/useAppContext", () => ({ useAppDispatch: () => dispatch }));
+const appState = vi.hoisted(() => ({ requestedPlace: null as unknown }));
+vi.mock("../state/useAppContext", () => ({ useAppDispatch: () => dispatch, useAppState: () => appState }));
 
 import { api } from "../api/PondApiClient";
 import { takeSettingsCategory } from "../settings/openCategory";
@@ -156,6 +157,62 @@ describe("Pairing for a household member", () => {
     expect(takeSettingsCategory()).toBe("connections");
     expect(dispatch).toHaveBeenCalledWith({ type: "SET_SECTION", payload: "settings" });
   });
+
+  it("puts the phone a notice is about above the code, once", async () => {
+    vi.mocked(api.getPairingCode).mockResolvedValue(code("111111", null));
+    vi.mocked(api.getPairingLock).mockResolvedValue({
+      locked: true, enforced: true, owner_profile_id: "e", has_recovery_pin: false, owner_has_a_phone: true,
+      min_pin_digits: 6, can_change: true,
+    } as never);
+    vi.mocked(api.listPairingRequests).mockResolvedValue({ requests: [{ id: "r1", device_name: "Arlene's S22", client_type: "gotg" }] } as never);
+    appState.requestedPlace = { kind: "pairing_requests", requestId: "r1" };
+    render(<Pairing />);
+    appState.requestedPlace = null;
+    const waiting = await screen.findByText("Arlene's S22");
+    const qr = document.querySelector("canvas")!;
+    expect(waiting.compareDocumentPosition(qr) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(dispatch).toHaveBeenCalledWith({ type: "TAKE_PLACE_REQUEST" });
+    expect(screen.queryByText(/no longer waiting/)).toBeNull();
+  });
+
+  const LOCK = {
+    locked: true, enforced: true, owner_profile_id: "e", has_recovery_pin: false, owner_has_a_phone: true,
+    min_pin_digits: 6, can_change: true,
+  };
+
+  /** Opens the page from a notice about request `r1`. */
+  function openedFromNotice() {
+    vi.mocked(api.getPairingCode).mockResolvedValue(code("111111", null));
+    appState.requestedPlace = { kind: "pairing_requests", requestId: "r1" };
+    render(<Pairing />);
+    appState.requestedPlace = null;
+  }
+
+  it("says the request a notice is about is no longer waiting, another phone's aside", async () => {
+    vi.mocked(api.getPairingLock).mockResolvedValue(LOCK as never);
+    vi.mocked(api.listPairingRequests).mockResolvedValue({ requests: [{ id: "r2", device_name: "Tablet", client_type: "gotg" }] } as never);
+    openedFromNotice();
+    expect(await screen.findByText(/That request is no longer waiting/)).toBeTruthy();
+    expect(screen.getByText("Tablet")).toBeTruthy();
+  });
+
+  it("says who can answer when this screen cannot", async () => {
+    vi.mocked(api.getPairingLock).mockResolvedValue({ ...LOCK, can_change: false } as never);
+    openedFromNotice();
+    expect(await screen.findByText(/The main member can do it on their own phone/)).toBeTruthy();
+    expect(screen.queryByText(/no longer waiting/)).toBeNull();
+  });
+
+  it.each(["getPairingLock", "listPairingRequests"] as const)(
+    "says the request could not be read when %s fails, not that it is gone",
+    async (read) => {
+      vi.mocked(api.getPairingLock).mockResolvedValue(LOCK as never);
+      vi.mocked(api[read]).mockRejectedValue(new Error("offline"));
+      openedFromNotice();
+      expect(await screen.findByText(/could not be read from the Pond/)).toBeTruthy();
+      expect(screen.queryByText(/no longer waiting/)).toBeNull();
+    },
+  );
 
   it("lists phones waiting to pair only on the main member's device, with Accept and Decline", async () => {
     vi.mocked(api.getPairingCode).mockResolvedValue(code("111111", null));

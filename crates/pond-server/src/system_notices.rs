@@ -18,7 +18,7 @@ use pond_core::mcp::ports::notification::{
     MemberDelivery, MemberNotifier, Notification, NotificationSender, OpenScreen,
 };
 use pond_core::mcp::services::system_notices::{
-    disk_is_low, OutageGate, OutageNotice, SystemNotices,
+    disk_is_low, record_outage, OutageGate, OutageNotice, SystemNotices,
 };
 use pond_core::network::domain::pond_status::{HostReading, PowerNotice};
 use pond_core::network::services::pond_status_reports;
@@ -289,7 +289,8 @@ pub async fn announce_missed_runs(scheduler: &dyn SchedulerPort, sender: &dyn No
 
 /// The member's notification for a proposal awaiting their decision. `action_required`, not
 /// `alert`: the speech gate voices only `alert`, and suggestions shouldn't be read aloud. A tap
-/// opens chat, at the conversation a reminder was heard in when the proposal came from one.
+/// opens where proposals are answered, by `proposal_id`; an app too old to read that opens chat, at
+/// the conversation a reminder was heard in when the proposal came from one.
 pub fn proposal_notification(proposal: &Proposal) -> Notification {
     let mut fields = serde_json::Map::new();
     fields.insert("proposal_id".into(), proposal.id().into());
@@ -574,7 +575,8 @@ where
 /// Send the Pond's status reports on their schedule (`network::services::pond_status_reports`),
 /// and announce a power cut once the coordinator has said how long the Pond was off, or once it is
 /// clear it will not, and an internet cut of two minutes or more once the coordinator has timed
-/// it. `read` runs every [`TICK`](pond_status_reports::TICK).
+/// it. A power cut announced without its times is recorded for the reliability report once its end
+/// is known. `read` runs every [`TICK`](pond_status_reports::TICK).
 pub fn spawn_pond_status_reports(
     reports: Arc<pond_status_reports::PondStatusReports>,
     read: Arc<dyn Fn() -> HostReading + Send + Sync>,
@@ -585,16 +587,16 @@ pub fn spawn_pond_status_reports(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            if let Some(PowerNotice::Announce { off_for }) =
-                reports.tick(&read(), Instant::now()).await
-            {
-                notices
-                    .announce(SystemEvent::PondLostPower { off_for })
-                    .await;
+            let (reading, now) = (read(), Instant::now());
+            if let Some(PowerNotice::Announce { timed }) = reports.tick(&reading, now).await {
+                notices.announce(SystemEvent::PondLostPower { timed }).await;
             }
-            if let Some(off_for) = reports.take_internet_cut().await {
+            if let Some(cut) = reports.take_dated_power_cut(&reading, now).await {
+                record_outage(&cut);
+            }
+            if let Some(timed) = reports.take_internet_cut().await {
                 notices
-                    .announce(SystemEvent::PondLostInternet { off_for })
+                    .announce(SystemEvent::PondLostInternet { timed })
                     .await;
             }
         }

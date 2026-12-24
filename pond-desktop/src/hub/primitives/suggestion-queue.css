@@ -48,6 +48,14 @@
   color: var(--color-text-secondary);
 }
 
+/* What came of a notice's suggestion: said to somebody who pressed for it, so it reads as text. */
+.sq__asked {
+  margin: 0;
+  font: 600 15px/1.45 Quicksand, sans-serif;
+  color: var(--color-text);
+  max-width: 34ch;
+}
+
 .sq__quiet {
   margin: 0;
   font-size: 15px;
@@ -117,6 +125,11 @@
   color: var(--color-text);
   font: 600 15px Quicksand, sans-serif;
   cursor: pointer;
+}
+
+.sq__no[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .sq__no:active {

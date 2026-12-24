@@ -8,9 +8,7 @@ import {
   isTransient,
   listedNotices,
   mergeNotices,
-  openSection,
-  openSessionId,
-  openWatchId,
+  noticeTarget,
 } from "./householdNotices";
 import { reducer, buildInitialState } from "./reducer";
 
@@ -118,57 +116,128 @@ describe("schedule notices and run cards", () => {
   });
 });
 
-describe("openSection", () => {
+/** Where a notice leads `minutes` after it was sent, with an id no summary has. */
+function leads(data: HouseholdNotice["data"], id = "n1", minutes = 1) {
+  const sent = notice({ id, data });
+  return noticeTarget(sent, new Date(Date.parse(sent.timestamp) + minutes * 60_000));
+}
+
+describe("noticeTarget", () => {
   it.each([
-    ["schedule", "schedules"],
     ["devices", "devices"],
-    ["chat", "chat"],
     ["models", "models"],
     ["extensions", "extensions"],
-    ["remote_access", "pairing"],
+    ["chat", "chat"],
+    ["schedule", "schedules"],
     ["watch", "watches"],
     ["anchor", "mygoose"],
     ["deliverable", "mygoose"],
-    ["questions", "mygoose"],
-    ["idea_cards", "mygoose"],
-  ])("maps %s to %s", (hint, section) => {
-    expect(openSection({ data: { open: hint } })).toBe(section);
+  ])("opens the %s section alone when the notice names nothing on it", (hint, section) => {
+    const target = leads({ open: hint });
+    expect(target?.section).toBe(section);
+    expect(target?.place).toBeUndefined();
   });
 
-  it("opens nothing for no hint or an unknown one", () => {
-    expect(openSection({ data: null })).toBeNull();
-    expect(openSection({ data: { open: "garden" } })).toBeNull();
-    expect(openSection({ data: { open: 3 } })).toBeNull();
-  });
-});
-
-describe("openSessionId", () => {
-  it("reads the conversation a chat hint names", () => {
-    expect(openSessionId({ data: { open: "chat", session_id: "sess-1" } })).toBe("sess-1");
-  });
-
-  it("names none without a chat hint, an id, or with an id the Pond does not mint", () => {
-    expect(openSessionId({ data: null })).toBeNull();
-    expect(openSessionId({ data: { open: "chat" } })).toBeNull();
-    expect(openSessionId({ data: { open: "schedule", session_id: "sess-1" } })).toBeNull();
-    expect(openSessionId({ data: { open: "chat", session_id: "../x" } })).toBeNull();
-    expect(openSessionId({ data: { open: "chat", session_id: "" } })).toBeNull();
-    expect(openSessionId({ data: { open: "chat", session_id: 7 } })).toBeNull();
-    expect(openSessionId({ data: { open: "chat", session_id: "a".repeat(129) } })).toBeNull();
-  });
-});
-
-describe("openWatchId", () => {
-  it("reads the watch a watch hint names", () => {
-    expect(openWatchId({ data: { open: "watch", watch_id: "0b7c-9f" } })).toBe("0b7c-9f");
+  it.each([
+    [{ open: "schedule", schedule_id: "s1", run_id: "r1" }, "schedules", { kind: "schedule", scheduleId: "s1", runId: "r1" }],
+    [{ open: "schedule", schedule_id: "s1" }, "schedules", { kind: "schedule", scheduleId: "s1", runId: null }],
+    [{ open: "anchor", anchor_id: "a1" }, "mygoose", { kind: "anchor", anchorId: "a1" }],
+    [{ open: "deliverable", deliverable_id: "d1" }, "mygoose", { kind: "deliverable", deliverableId: "d1" }],
+    [{ open: "questions", anchor_id: "a1", batch_id: "b1" }, "mygoose", { kind: "questions", batchId: "b1" }],
+    [{ open: "idea_cards", card_id: "c1" }, "mygoose", { kind: "idea_cards", cardId: "c1" }],
+    [{ open: "goose_activity" }, "mygoose", { kind: "goose_activity" }],
+    [{ open: "vision_events", camera_id: "front-door" }, "logs", { kind: "camera_events", cameraId: "front-door" }],
+    [{ open: "vision_events" }, "logs", { kind: "camera_events", cameraId: null }],
+    [{ open: "vision_events", camera_id: "Back yard" }, "logs", { kind: "camera_events", cameraId: "Back yard" }],
+    [{ open: "vision_events", camera_id: " Cámara 2 " }, "logs", { kind: "camera_events", cameraId: "Cámara 2" }],
+    [{ open: "vision_events", camera_id: "a".repeat(128) }, "logs", { kind: "camera_events", cameraId: "a".repeat(128) }],
+    [{ open: "chat", proposal_id: "p1" }, "dashboard", { kind: "proposal", proposalId: "p1" }],
+    // A conversation does not show the question, so the suggestion comes first.
+    [{ open: "chat", proposal_id: "p1", session_id: "s1" }, "dashboard", { kind: "proposal", proposalId: "p1" }],
+    [{ action: "pairing_request", request_id: "q1", open: "devices" }, "pairing", { kind: "pairing_requests", requestId: "q1" }],
+    [{ action: "agent_offer", agent: "budget" }, "mygoose", { kind: "specialists" }],
+  ])("leads %j to the thing it names", (data, section, place) => {
+    expect(leads(data)).toMatchObject({ section, place });
   });
 
-  it("names none without a watch hint, an id, or with an id the Pond does not mint", () => {
-    expect(openWatchId({ data: { open: "watch" } })).toBeNull();
-    expect(openWatchId({ data: { open: "chat", watch_id: "w1" } })).toBeNull();
-    expect(openWatchId({ data: { open: "watch", watch_id: "../x" } })).toBeNull();
-    expect(openWatchId({ data: { open: "watch", watch_id: 7 } })).toBeNull();
+  it("opens a pairing request only for the ten minutes it stands", () => {
+    const asks = { action: "pairing_request", request_id: "q1", open: "devices" };
+    expect(leads(asks, "n1", 9.9)?.section).toBe("pairing");
+    expect(leads(asks, "n1", 10)).toBeNull();
   });
+
+  it.each([[""], ["   "], ["yard\u0000"], ["a\nb"], ["a".repeat(129)], [7], [{}]])(
+    "opens no camera's events rather than another camera's for the unusable id %j",
+    (camera_id) => {
+      expect(leads({ open: "vision_events", camera_id })).toBeNull();
+    },
+  );
+
+  it("opens remote access where it is switched on, in Settings", () => {
+    expect(leads({ open: "remote_access" })).toMatchObject({ section: "settings", settingsCategory: "connections" });
+  });
+
+  it("opens the watch a notice names", () => {
+    expect(leads({ open: "watch", watch_id: "0b7c-9f" })).toMatchObject({ section: "watches", watchId: "0b7c-9f" });
+  });
+
+  it("opens a task's conversation, or its own report when it was started outside one", () => {
+    expect(leads({ open: "chat", long_task_id: "t1", session_id: "sess-1" })).toEqual({
+      label: "chat",
+      section: "chat",
+      sessionId: "sess-1",
+    });
+    expect(leads({ open: "chat", long_task_id: "t1" })?.here).toEqual({ kind: "task", taskId: "t1" });
+  });
+
+  it("knows an outage and a lapsed sign-in stored before the Pond said what they open", () => {
+    expect(leads({ kind: "pond_lost_power", leads_morning: true })?.here).toEqual({ kind: "reliability" });
+    expect(leads({ kind: "pond_lost_internet", leads_morning: true })?.here).toEqual({ kind: "reliability" });
+    expect(leads({ open: "reliability", kind: "pond_lost_power" })?.here).toEqual({ kind: "reliability" });
+    expect(leads({ kind: "sign_in_expired" })?.section).toBe("extensions");
+  });
+
+  it.each([
+    [null],
+    [{}],
+    [{ open: 3 }],
+    [{ open: "garden" }],
+    [{ open: "constructor" }],
+    [{ kind: "constructor" }],
+    [{ open: "my_pond" }],
+    [{ open: "news", digest_id: "d1" }],
+    [{ open: "cart", cart_id: "c1" }],
+    [{ open: "notifications" }],
+    [{ open: "check_in", quiet_pass: true }],
+    [{ action: "todo_offer", open: "todos", reminder_id: "r1" }],
+    [{ action: "device_link", request_id: "q1", open: "devices" }],
+    [{ action: "form_confirm", id: "f1" }],
+    [{ kind: "disk_unknown" }],
+  ])("opens nothing for %j, which this dashboard has no screen for", (data) => {
+    expect(leads(data)).toBeNull();
+  });
+
+  it("opens nothing for a quiet-hours summary, whatever notice it was given a copy of", () => {
+    const copied = { open: "devices", quiet_pass: true };
+    expect(leads(copied, "quiet-202612230700")).toBeNull();
+    expect(leads(copied, "quiet-202612230700:phone-liz")).toBeNull();
+    // The same data on a notice of its own is not a summary's.
+    expect(leads(copied)?.section).toBe("devices");
+  });
+
+  it("opens what leads a quiet-hours summary", () => {
+    const outage = { open: "reliability", kind: "pond_lost_power", leads_morning: true };
+    expect(leads(outage, "quiet-202612230700")?.here).toEqual({ kind: "reliability" });
+  });
+
+  it.each([["../settings"], [""], [7], ["a".repeat(129)]])(
+    "drops an id the Pond does not mint (%j) and keeps the screen",
+    (id) => {
+      expect(leads({ open: "chat", session_id: id })).toEqual({ label: "chat", section: "chat" });
+      expect(leads({ open: "watch", watch_id: id })).toEqual({ label: "watches", section: "watches" });
+      expect(leads({ open: "schedule", schedule_id: id })).toEqual({ label: "schedules", section: "schedules" });
+    },
+  );
 });
 
 describe("reducer", () => {
@@ -178,6 +247,15 @@ describe("reducer", () => {
     state = reducer(state, { type: "TAKE_WATCH_REQUEST" });
     expect(state.requestedWatch).toBeNull();
     expect(reducer(state, { type: "TAKE_WATCH_REQUEST" })).toBe(state);
+  });
+
+  it("holds a requested place until the screen it is on takes it", () => {
+    const place = { kind: "anchor", anchorId: "a1" } as const;
+    let state = reducer(buildInitialState(), { type: "REQUEST_PLACE", payload: place });
+    expect(state.requestedPlace).toBe(place);
+    state = reducer(state, { type: "TAKE_PLACE_REQUEST" });
+    expect(state.requestedPlace).toBeNull();
+    expect(reducer(state, { type: "TAKE_PLACE_REQUEST" })).toBe(state);
   });
 
   it("holds a requested conversation until the chat takes it", () => {

@@ -52,7 +52,7 @@ interactive menu.
 | `models pairings` | Regenerate the vision pairing table from Hugging Face |
 | `wifi-grant [remove\|status]` | Linux: install, remove or report the polkit grant that lets the pond's user join Wi-Fi from the BLE setup channel (uses sudo) |
 | `test-pond [on\|off\|status]` | Mark this pond as a Jarida test Pond, whose debug switch a paired phone may turn on to show household content in the logs, or a home Pond again; run as the pond's own account. See [`pond-server test-pond`](#test-pond) |
-| `reliability [DAYS]` | How dependably the pond delivered over the last DAYS (7): notices queued, woken, fetched, shown and opened, messages left without a reply, phones gone quiet, stops, and whether the push keys are present. Reads the databases as the pond's own account; see [`pond-server reliability`](#reliability) |
+| `reliability [DAYS]` | How dependably the pond delivered over the last DAYS (7): power and internet cuts, notices queued, woken, fetched, shown and opened, messages left without a reply, phones gone quiet, stops, and whether the push keys are present. Reads the databases as the pond's own account; see [`pond-server reliability`](#reliability) |
 | `admin-card [show\|rotate]` | My Pond's admin card: make it as the pond's user, seal a recovery copy (the TPM on a Jetson, a root-only file without one, the Keychain on macOS) and, on a Jetson, let the pond's user switch power modes and restart (uses sudo). `show` prints the sealed card again; `rotate` replaces it and locks every phone. See [pond administrator](architecture/pond-administrator.md) |
 | `service-account [undo\|status]` | Linux: run the pond as its own locked system account, `agamemnon` (no password, shell `/usr/sbin/nologin`). Stops the pond, makes the account, moves the data directory to `/var/lib/goose-in-a-pond` (a link stays at the old path), writes a system unit with `User=agamemnon`, points the power rule and the Wi-Fi grant at it, and starts it (uses sudo). `undo` puts back the account, unit and data directory it came from; `status` is the doctor line. See [pond administrator](architecture/pond-administrator.md#the-service-account) |
 | `provision --host HOST --key FILE [...]` | Operator machine: save a pond's printed setup card and give it a device certificate over SSH. Must be the first argument; runs `scripts/provision-device.sh` |
@@ -422,7 +422,8 @@ test-pond` does that for you.
 pond-server reliability [--days <N>] [--json]
 ```
 
-Reads the pond's own record, read-only, whether or not the server is running: of the notices
+Reads the pond's own record, read-only, whether or not the server is running: the power and internet
+cuts of the last `N` days, each with when it ended and how long it lasted when that is known; of the notices
 queued for phones in the last `N` days (default 7), how many were woken, fetched (and how many
 within a minute, or after an hour), shown, opened, or said in the room because no phone fetched
 them; how many messages were left without a reply; how many phones are paired, hold a push token or

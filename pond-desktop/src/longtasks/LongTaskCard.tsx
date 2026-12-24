@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertCircle, AlertTriangle, Check, CircleSlash, Clock, Loader2, Pause, Telescope } from "lucide-react";
 import "./longTasks.css";
 import type { LongTask, LongTaskState } from "../api/types";
@@ -35,17 +35,19 @@ interface Props {
   longTasks: LongTasksState;
   /** Classic is dense for a mouse; the hub takes the touch sizes. */
   variant: "classic" | "hub";
+  /** Opens the whole result by itself, once, where the person came to read it. */
+  openResult?: boolean;
 }
 
 /** A working note on one long task: what it is for, how far it has got, who is on each step, and its result. */
-export function LongTaskCard({ id, longTasks, variant }: Props) {
+export function LongTaskCard({ id, longTasks, variant, openResult = false }: Props) {
   const task: LongTask | undefined = longTasks.tasks[id];
   if (!task) return <LongTaskGap id={id} longTasks={longTasks} variant={variant} />;
-  return <LongTaskBody task={task} longTasks={longTasks} variant={variant} />;
+  return <LongTaskBody task={task} longTasks={longTasks} variant={variant} openResult={openResult} />;
 }
 
 /** A card for a task the chat points at but the pond has not (yet) shown: checking, gone, or unreadable. */
-function LongTaskGap({ id, longTasks, variant }: Props) {
+function LongTaskGap({ id, longTasks, variant }: Omit<Props, "openResult">) {
   if (longTasks.gone[id]) {
     return (
       <div className={`lt lt--${variant} lt--quiet`}>
@@ -66,7 +68,7 @@ function LongTaskGap({ id, longTasks, variant }: Props) {
   );
 }
 
-function LongTaskBody({ task, longTasks, variant }: { task: LongTask; longTasks: LongTasksState; variant: "classic" | "hub" }) {
+function LongTaskBody({ task, longTasks, variant, openResult }: Omit<Props, "id"> & { task: LongTask }) {
   const id = task.id;
   const confirm = useConfirm();
   const report = useLongTaskReport(task);
@@ -103,6 +105,14 @@ function LongTaskBody({ task, longTasks, variant }: { task: LongTask; longTasks:
     if (loaded) setSheetOpen(true);
     else setOpenFailed(true);
   }
+
+  const openedByItself = useRef(false);
+  const hasReport = result !== null && !shortAnswer;
+  useEffect(() => {
+    if (!openResult || !hasReport || openedByItself.current) return;
+    openedByItself.current = true;
+    void onRead();
+  });
 
   return (
     // The thread is a polite live region; only the state line speaks, so step and summary churn stays quiet.

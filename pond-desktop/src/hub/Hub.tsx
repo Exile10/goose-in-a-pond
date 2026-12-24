@@ -74,6 +74,19 @@ const SECTION_FOR_HUB_ROUTE: Record<string, GuiSection> = {
   logs:          "logs",
 };
 
+/**
+ * Sections a notice opens in the classic shell, since the hub's screen of that name does not hold
+ * what the notice is about: its routines are recipes, its logs the server's, its settings have no
+ * remote access, its chat does not open a named conversation, and its extensions have no sign-in.
+ */
+const CLASSIC_FOR_NOTICES: ReadonlySet<GuiSection> = new Set([
+  "schedules",
+  "logs",
+  "settings",
+  "chat",
+  "extensions",
+]);
+
 // ─── Detail screen registry ───────────────────────────────────
 type DetailComponent = ComponentType<{ go: (r: string) => void }>;
 
@@ -156,6 +169,10 @@ export function Hub() {
   /** A notification's call to action, keeping the run "View on Canvas" needs. */
   function openFromNotification(section: string, run?: ScheduleRunNotification) {
     if (run) dispatch({ type: "SET_DEBRIEF_CONTEXT", payload: { type: "debrief", run } });
+    if (CLASSIC_FOR_NOTICES.has(section as GuiSection)) {
+      dispatch({ type: "SET_SECTION", payload: section as GuiSection });
+      return;
+    }
     goToSection(section as GuiSection);
   }
 
@@ -170,7 +187,7 @@ export function Hub() {
     if (route === "routines")      return <RoutinesView />;
     if (route === "agents")        return <AgentsView go={go} />;
     if (route === "settings")      return <SettingsHubView go={go} />;
-    if (route === "notifications") return <NotificationsView go={openFromNotification} />;
+    if (route === "notifications") return <NotificationsView go={openFromNotification} variant="hub" />;
 
     // Settings sub-routes
     if (SETTINGS_ROUTE_IDS.includes(route as SettingsRowId)) {

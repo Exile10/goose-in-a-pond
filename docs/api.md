@@ -580,7 +580,7 @@ Contract and refusals: [pond administrator](architecture/pond-administrator.md#w
 | POST | /admin/enroll | token +onb | unlocked | This device's own key, shown once, replacing any older one |
 | DELETE | /admin/key | token +onb | member | Revoke this device's key and lock it |
 | GET | /admin/overview | token +onb | unlocked | Disk, storage per area, databases and record counts |
-| GET | /admin/reliability | token +onb | unlocked | What became of notices and turns over the last days |
+| GET | /admin/reliability | token +onb | unlocked | Power and internet cuts, and what became of notices and turns, over the last days |
 | GET | /admin/files | token +onb | unlocked | One data-directory folder, largest first; credentials never listed |
 | DELETE | /admin/files | token +onb | unlocked | Delete a file or folder the pond does not need |
 | GET | /admin/caches | token +onb | unlocked | KV snapshots, download leftovers and accelerator caches |
@@ -1337,7 +1337,7 @@ for any other device the stream marks what it sends delivered. Each SSE `data` i
 |---|---|---|
 | `action` | `open_url`, `ride_offer`, `ride_update` | travel; see [architecture/rides-and-maps.md](architecture/rides-and-maps.md) |
 | `action` | `form_confirm` (with `id`, `site`, `label`) | a POST form waiting for the member's yes; see [Web forms](#web-forms-and-spoken-watch-alerts) |
-| `open` | `schedule` (with `schedule_id`, `run_id`), `devices`, `chat`, `models`, `extensions`, `remote_access` | schedule runs, pairing outcomes, Matter, proposals, system notices |
+| `open` | the screen a tap opens, with the id of the thing on it; every value is in [Route hints](architecture/notifications.md#route-hints-2026-11-04) | schedule runs, rules, pairing outcomes, Matter, proposals, long tasks, My Goose, system notices |
 | `kind` | a system notice's catalogue name, e.g. `model_downloaded`; `pond_warmup` for the live-only warm-up status | system notices, warm-up |
 | `transient` | `true` | every live-only status (`publish_live`, the warm-up): never queued, never in the history; a notification centre leaves it out |
 
@@ -1360,6 +1360,20 @@ queue), `500 notification_ack_failed`, `503` when no queue is wired. An optional
 **`POST /notifications/{id}/opened`** records that the person opened one of the caller's
 notifications and answers `{id, opened: true}`; `404` as for `ack`. With the wake, the fetch
 (`pending` or the stream) and `shown`, it is the record `GET /admin/reliability` counts.
+
+`GET /admin/reliability` also lists the period's power and internet cuts as `outages`, newest first,
+empty when there were none: `{kind: "power" | "internet", ended_at, lasted_secs}`. `ended_at`, an
+RFC 3339 time and never null, is when the cut ended: for a power cut when the host came back up, for
+an internet cut when the remote-access coordinator heard from the Pond again. It is the coordinator's
+time when that timed the cut. A power cut it did not time is dated by the Pond's own clock, and is
+listed only once that clock is synchronised, since a board with no real-time clock starts behind by
+as long as it was off: until then the notice has been sent and the cut is not in the list, and it
+stays out if the Pond stops first or its clock is never synchronised. For a cut from before 2026-12-24
+`ended_at` is only when its notice was raised, by a clock that may have been that far behind.
+`lasted_secs` is null when the coordinator did not time the cut, as for every cut from before
+2026-12-24. They are listed whether or not the household has system notices on, and go back as far as
+the event log and the notice history are kept (30 days by default). An internet cut is only noticed
+by a Pond with remote access on, whose coordinator reports it. A Pond from before then sends no `outages`.
 
 **`GET /notifications/history?limit=N`** (2026-10-28) is the household's record of durable notices,
 which the dashboard's notification centre reads on start and on every reconnect of its stream. It

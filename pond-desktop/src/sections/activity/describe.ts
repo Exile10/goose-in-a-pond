@@ -383,6 +383,11 @@ function describeTitle(event: ActivityEvent): Omit<EventDescription, "technical"
   }
 }
 
+/** Whether an event is what one camera saw. */
+export function isFromCamera(event: ActivityEvent, cameraId: string): boolean {
+  return event.category === "camera" && text(event.attributes, "camera_id") === cameraId;
+}
+
 /** Describe one event in plain words, keeping the raw record in `technical`. */
 export function describeEvent(event: ActivityEvent): EventDescription {
   return { ...describeTitle(event), technical: technical(event) };

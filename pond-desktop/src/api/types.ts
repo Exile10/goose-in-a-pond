@@ -1730,8 +1730,19 @@ export interface PairingRequest {
 }
 
 // ── Reliability (My Pond) ─────────────────────────────────────
+/** One power or internet cut that is over. */
+export interface PastOutage {
+  kind: "power" | "internet";
+  /** When the Pond was back. */
+  ended_at: string;
+  /** Null when nothing timed it. */
+  lasted_secs: number | null;
+}
+
 export interface ReliabilityReport {
   days: number;
+  /** Newest first. Absent on a Pond from before it kept them. */
+  outages?: PastOutage[];
   notices: {
     queued: number;
     woken: number;

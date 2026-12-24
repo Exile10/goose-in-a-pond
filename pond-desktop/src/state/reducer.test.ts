@@ -57,6 +57,7 @@ const BASE: AppState = {
   debriefContext: null,
   requestedConversation: null,
   requestedWatch: null,
+  requestedPlace: null,
 };
 
 function msg(overrides?: Partial<TranscriptMessage>): TranscriptMessage {

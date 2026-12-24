@@ -1,7 +1,10 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
+import { useTranslation } from "react-i18next";
+import { X } from "lucide-react";
+import { useRequestedPlace } from "../state/useRequestedPlace";
 import { api } from "../api/PondApiClient";
 import type { ActivityEvent, ActivitySummary, EventCategory } from "../api/types";
-import { describeEvent } from "./activity/describe";
+import { describeEvent, isFromCamera } from "./activity/describe";
 import { groupRepeats, rowTitle, type ActivityRow } from "./activity/group";
 
 // Category metadata. Colour comes from the theme (see the act-* rules in sections.css), never
@@ -32,6 +35,9 @@ const WINDOWS: Record<ActivityWindow, { ms: number; option: string; phrase: stri
 
 /** Events the feed asks for; the privacy panel's private count is over these, and says so. */
 const FEED_LIMIT = 150;
+
+/** Camera events read to find one camera's among them: the most the Pond gives (`ACTIVITY_MAX_LIMIT`). */
+const ONE_CAMERA_LIMIT = 1000;
 
 function timeAgo(iso: string): string {
   const diff = Date.now() - new Date(iso).getTime();
@@ -186,8 +192,35 @@ export function Logs() {
   const [error, setError]             = useState<string | null>(null);
   const [filter, setFilter]           = useState<EventCategory | "all">("all");
   const [window_, setWindow]          = useState<ActivityWindow>("day");
+  /**
+   * The latest events of the filtered category alone, which a busier one would crowd out. `cut`:
+   * the read came back full, so there may be older ones.
+   */
+  const [inCategory, setInCategory]   = useState<{ category: EventCategory; events: ActivityEvent[]; cut: boolean } | null>(null);
+  /** One camera's events only, as a notice about that camera asks for. */
+  const [camera, setCamera]           = useState<string | null>(null);
+  const { t } = useTranslation();
 
+  // A stored notice may be days old, so the whole week the Pond keeps is searched.
+  const asked = useRequestedPlace("camera_events");
+  useEffect(() => {
+    if (!asked) return;
+    setFilter("camera");
+    setCamera(asked.cameraId);
+    setWindow("week");
+  }, [asked]);
+
+  function choose(next: EventCategory | "all") {
+    setFilter(next);
+    setCamera(null);
+  }
+
+  // A read the filter or the window has since moved on from must not overwrite the newer one.
+  const newest = useRef(0);
+  const categoryLimit = camera === null ? FEED_LIMIT : ONE_CAMERA_LIMIT;
   const load = useCallback(() => {
+    const read = ++newest.current;
+    const isNewest = () => read === newest.current;
     setLoading(true);
     setError(null);
     // One window bounds both the list and the summary, so the two never disagree.
@@ -195,15 +228,22 @@ export function Logs() {
     Promise.all([
       api.listActivity({ limit: FEED_LIMIT, since }),
       api.getActivitySummary(window_),
+      filter === "all" ? null : api.listActivity({ limit: categoryLimit, since, category: filter }),
     ])
-      .then(([res, sum]) => {
+      .then(([res, sum, only]) => {
+        if (!isNewest()) return;
         // Drop `time.tick`, the scheduler's hourly heartbeat: noise in a human-facing feed.
         setEvents(res.events.filter((e) => e.action !== "time.tick"));
         setSummary(sum);
+        setInCategory(
+          only && filter !== "all"
+            ? { category: filter, events: only.events, cut: only.events.length >= categoryLimit }
+            : null,
+        );
       })
-      .catch((e) => setError(String(e)))
-      .finally(() => setLoading(false));
-  }, [window_]);
+      .catch((e) => isNewest() && setError(String(e)))
+      .finally(() => isNewest() && setLoading(false));
+  }, [window_, filter, categoryLimit]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -212,8 +252,14 @@ export function Logs() {
     return () => clearInterval(id);
   }, [load]);
 
-  const filtered = filter === "all" ? events : events.filter((e) => e.category === filter);
+  // Until the category's own events arrive, those among the latest of every kind.
+  const ofKind = inCategory?.category === filter ? inCategory.events : events;
+  const filtered = ofKind.filter(
+    (e) => (filter === "all" || e.category === filter) && (camera === null || isFromCamera(e, camera)),
+  );
   const rows = groupRepeats(filtered);
+  /** One camera's events were looked for among the latest of every camera's, and there are older ones. */
+  const cameraCut = camera !== null && inCategory?.category === filter && inCategory.cut;
   const sensitiveEvents = events.filter((e) => e.privacy_sensitivity === "sensitive");
 
   return (
@@ -225,7 +271,7 @@ export function Logs() {
             <div className="act-filter-row">
               <button
                 className={`act-filter-pill${filter === "all" ? " is-active" : ""}`}
-                onClick={() => setFilter("all")}
+                onClick={() => choose("all")}
               >
                 All
               </button>
@@ -233,11 +279,20 @@ export function Logs() {
                 <button
                   key={cat}
                   className={`act-filter-pill${filter === cat ? " is-active" : ""}`}
-                  onClick={() => setFilter(cat)}
+                  onClick={() => choose(cat)}
                 >
                   {CATEGORY_META[cat].label}
                 </button>
               ))}
+              {camera !== null && (
+                <button
+                  className="act-filter-pill is-active"
+                  onClick={() => setCamera(null)}
+                  title={t("activity.allCameras")}
+                >
+                  {t("activity.onlyCamera", { camera })} <X size={12} aria-hidden="true" />
+                </button>
+              )}
             </div>
             <div className="act-toolbar__right">
               <select
@@ -268,12 +323,25 @@ export function Logs() {
                 <div className="act-skeleton" /><div className="act-skeleton" /><div className="act-skeleton act-skeleton--sm" />
               </div>
             )}
-            {!loading && rows.length === 0 && (
+            {!loading && !error && rows.length === 0 && (
               <div className="act-empty">
-                <p>No activity{filter !== "all" ? ` for ${CATEGORY_META[filter]?.label}` : ""} {WINDOWS[window_].phrase}.</p>
+                <p>
+                  {camera !== null
+                    ? t(cameraCut ? "activity.noneFromCameraLately" : "activity.noneFromCamera", {
+                        camera,
+                        read: ONE_CAMERA_LIMIT,
+                        window: WINDOWS[window_].phrase,
+                      })
+                    : <>No activity{filter !== "all" ? ` for ${CATEGORY_META[filter]?.label}` : ""} {WINDOWS[window_].phrase}.</>}
+                </p>
               </div>
             )}
             {rows.map((row, i) => <EventRow key={eventKey(row.event, i)} row={row} />)}
+            {cameraCut && rows.length > 0 && (
+              <div className="act-empty">
+                <p>{t("activity.cameraCut", { camera, read: ONE_CAMERA_LIMIT })}</p>
+              </div>
+            )}
           </div>
         </div>
 

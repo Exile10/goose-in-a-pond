@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ApiError } from "../api/types";
 import { ConfirmProvider } from "../components/shared";
-import { anchor, deliverable } from "./myGooseFixtures";
+import { anchor, deliverable, ideaCard } from "./myGooseFixtures";
 
 const api = vi.hoisted(() => ({
   listAnchors: vi.fn(),
@@ -21,6 +21,10 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("../api/PondApiClient", () => ({ api }));
+
+const appState = vi.hoisted(() => ({ requestedPlace: null as unknown }));
+const dispatch = vi.hoisted(() => vi.fn());
+vi.mock("../state/useAppContext", () => ({ useAppState: () => appState, useAppDispatch: () => dispatch }));
 
 import { MyGooseScreen } from "./MyGooseScreen";
 
@@ -44,6 +48,7 @@ function renderScreen(variant: "classic" | "hub" = "classic") {
 afterEach(cleanup);
 beforeEach(() => {
   vi.clearAllMocks();
+  appState.requestedPlace = null;
   api.listAnchors.mockResolvedValue([TRIP]);
   api.listIdeaCards.mockResolvedValue({ cards: [], set: { state: "none", made_at: null } });
   api.getAnchor.mockResolvedValue({ ...TRIP, questions: [] });
@@ -142,5 +147,61 @@ describe("moving through My Goose", () => {
     fireEvent.click(screen.getByRole("button", { name: "Withdraw" }));
     await waitFor(() => expect(api.withdrawIntention).toHaveBeenCalledWith("i-1"));
     expect(await screen.findByText("Nothing waiting.")).toBeTruthy();
+  });
+});
+
+describe("opened by a notice", () => {
+  it("opens the deliverable it names, whose way back is the plan it is for", async () => {
+    appState.requestedPlace = { kind: "deliverable", deliverableId: "d-1" };
+    api.getDeliverable.mockResolvedValue(deliverable({ anchor_id: "a-diani" }));
+    renderScreen();
+    expect(await screen.findByRole("heading", { level: 1, name: "Plan for Diani trip" })).toBeTruthy();
+    expect(api.getDeliverable).toHaveBeenCalledWith("d-1");
+    expect(dispatch).toHaveBeenCalledWith({ type: "TAKE_PLACE_REQUEST" });
+
+    appState.requestedPlace = null;
+    fireEvent.click(screen.getByRole("button", { name: "Back to Diani trip" }));
+    expect(await screen.findByRole("button", { name: "All plans" })).toBeTruthy();
+    expect(api.getAnchor).toHaveBeenCalledWith("a-diani");
+  });
+
+  it("opens the plan it names", async () => {
+    appState.requestedPlace = { kind: "anchor", anchorId: "a-diani" };
+    renderScreen();
+    expect(await screen.findByRole("button", { name: "All plans" })).toBeTruthy();
+    expect(api.getAnchor).toHaveBeenCalledWith("a-diani");
+  });
+
+  it.each([
+    [{ kind: "questions", batchId: null }, "Questions"],
+    [{ kind: "goose_activity" }, "Activity"],
+    [{ kind: "specialists" }, "Specialists"],
+  ])("opens the tab %j is on, above the ideas", async (place, tab) => {
+    appState.requestedPlace = place;
+    renderScreen();
+    const chosen = await screen.findByRole("tab", { name: tab });
+    await waitFor(() => expect(chosen.getAttribute("aria-selected")).toBe("true"));
+    const deck = document.querySelector(".cd")!;
+    expect(chosen.compareDocumentPosition(deck) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("draws the idea card it names before the others", async () => {
+    api.listIdeaCards.mockResolvedValue({
+      cards: [ideaCard({ id: "c-1", title: "Walk the dog" }), ideaCard({ id: "c-2", title: "Pack for Diani" })],
+      set: { state: "ready", made_at: null },
+    });
+    appState.requestedPlace = { kind: "idea_cards", cardId: "c-2" };
+    renderScreen("hub");
+    expect(await screen.findByRole("article", { name: "Pack for Diani" })).toBeTruthy();
+    expect(screen.queryByRole("article", { name: "Walk the dog" })).toBeNull();
+  });
+
+  it.each([
+    [{ kind: "idea_cards", cardId: "c-old" }, /The idea that notice was about is no longer here/],
+    [{ kind: "questions", batchId: "b-old" }, /The questions that notice was about are no longer waiting/],
+  ])("says so when %j is gone", async (place, words) => {
+    appState.requestedPlace = place;
+    renderScreen();
+    expect(await screen.findByText(words)).toBeTruthy();
   });
 });

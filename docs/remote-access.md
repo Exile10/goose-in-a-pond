@@ -412,9 +412,9 @@ registered:
 | `going_down` | at the start of the graceful stop, waited on for at most 8 s | `reason`: `restart`, `update` or `shutdown` |
 
 Every report also carries the kernel boot id (`/proc/sys/kernel/random/boot_id`), the host's
-monotonic uptime, a per-process `run` id with a `sequence` counting attempts from one, the helper's
-`clockSynchronized`, and `network`: failed attempts before this one, process seconds and the node
-state. Nothing in it comes from the Pond's wall clock.
+monotonic uptime, a per-process `run` id with a `sequence` counting attempts from one,
+`clockSynchronized` (the kernel's answer, read by the Pond itself), and `network`: failed attempts
+before this one, process seconds and the node state. Nothing in it comes from the Pond's wall clock.
 
 *Unclean shutdown.* `<data_dir>/.pond_running` is written at start with the boot id and removed at
 the very end of the graceful stop (`pond-infra/src/host_run.rs`). Finding it at start means the

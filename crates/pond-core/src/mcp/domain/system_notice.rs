@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::mcp::domain::notice_delivery::LEADS_MORNING_KEY;
 use crate::mcp::ports::notification::{Notification, OpenScreen};
+use crate::shared::domain::reliability::{CutTimes, OutageKind, OUTAGE_END};
 
 /// Which part of a model a download fetched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,12 +74,12 @@ pub enum SystemEvent {
     RemoteAccessNeedsSignIn,
     /// Remote access works again, after an outage was announced.
     RemoteAccessRestored,
-    /// The Pond started again after its host lost power. `off_for` is how long it was off, as
-    /// the remote-access coordinator timed it; `None` when no coordinator could say.
-    PondLostPower { off_for: Option<Duration> },
-    /// The Pond kept running but could not reach the internet, for `off_for` as the remote-access
-    /// coordinator timed it. Said once the connection is back, so a phone away from home can read it.
-    PondLostInternet { off_for: Duration },
+    /// The Pond started again after its host lost power. `timed` is when that ended and how long
+    /// it was off, as the remote-access coordinator timed it; `None` when no coordinator could say.
+    PondLostPower { timed: Option<CutTimes> },
+    /// The Pond kept running but could not reach the internet, `timed` by the remote-access
+    /// coordinator. Said once the connection is back, so a phone away from home can read it.
+    PondLostInternet { timed: CutTimes },
     /// A paired device was removed from the Pond and lost its access.
     DeviceRemoved { name: String },
     /// A provider refused an account's saved sign-in, so the Pond forgot it.
@@ -97,8 +98,8 @@ impl SystemEvent {
             Self::RemoteAccessDown => "remote_access_down",
             Self::RemoteAccessNeedsSignIn => "remote_access_sign_in",
             Self::RemoteAccessRestored => "remote_access_restored",
-            Self::PondLostPower { .. } => "pond_lost_power",
-            Self::PondLostInternet { .. } => "pond_lost_internet",
+            Self::PondLostPower { .. } => OutageKind::Power.notice_kind(),
+            Self::PondLostInternet { .. } => OutageKind::Internet.notice_kind(),
             Self::DeviceRemoved { .. } => "device_removed",
             Self::SignInExpired { .. } => "sign_in_expired",
         }
@@ -116,8 +117,15 @@ impl SystemEvent {
         let (category, title, body, open) = self.wording();
         let mut data = serde_json::Map::new();
         data.insert("kind".into(), self.kind().into());
-        if self.is_outage() {
+        if let Some((_, timed)) = self.outage() {
             data.insert(LEADS_MORNING_KEY.into(), true.into());
+            data.insert(
+                OUTAGE_END.into(),
+                timed.map(|cut| cut.ended_at.timestamp()).into(),
+            );
+            if let Some(cut) = timed {
+                data.insert("lasted_secs".into(), cut.lasted.as_secs().into());
+            }
         }
         let data = match open {
             Some(open) => open.merged_into(data),
@@ -134,13 +142,15 @@ impl SystemEvent {
         }
     }
 
-    /// Whether this says why the Pond was out of reach: news that leads the quiet-hours summary
-    /// rather than hiding in its list.
-    fn is_outage(&self) -> bool {
-        matches!(
-            self,
-            Self::PondLostPower { .. } | Self::PondLostInternet { .. }
-        )
+    /// The cut that kept the Pond out of reach, with its times when the coordinator gave them, or
+    /// `None` for any other event. A cut leads the quiet-hours summary rather than hiding in its
+    /// list, and the reliability report lists it.
+    pub fn outage(&self) -> Option<(OutageKind, Option<CutTimes>)> {
+        match self {
+            Self::PondLostPower { timed } => Some((OutageKind::Power, *timed)),
+            Self::PondLostInternet { timed } => Some((OutageKind::Internet, Some(*timed))),
+            _ => None,
+        }
     }
 
     fn wording(&self) -> (&'static str, String, String, Option<OpenScreen>) {
@@ -253,27 +263,27 @@ impl SystemEvent {
                 "This Pond can be reached from outside the home again.".to_string(),
                 Some(OpenScreen::RemoteAccess),
             ),
-            Self::PondLostPower { off_for } => (
+            Self::PondLostPower { timed } => (
                 "info",
                 "Your Pond lost power".to_string(),
-                match off_for {
-                    Some(off_for) => format!(
+                match timed {
+                    Some(cut) => format!(
                         "Your Pond lost power and was off for {}. It is running again.",
-                        about(*off_for)
+                        about(cut.lasted)
                     ),
                     None => "Your Pond lost power and has started again.".to_string(),
                 },
-                None,
+                Some(OpenScreen::Reliability),
             ),
-            Self::PondLostInternet { off_for } => (
+            Self::PondLostInternet { timed } => (
                 "info",
                 "Your Pond lost its internet connection".to_string(),
                 format!(
                     "Your Pond could not reach the internet for {}, so it could not be reached \
                      from outside the home. It is connected again.",
-                    about(*off_for)
+                    about(timed.lasted)
                 ),
-                None,
+                Some(OpenScreen::Reliability),
             ),
             Self::DeviceRemoved { name } => (
                 "alert",
@@ -291,7 +301,8 @@ impl SystemEvent {
                     "{provider} refused this Pond's saved sign-in, so the Pond has forgotten it. \
                      Sign in again to keep using {provider}."
                 ),
-                None,
+                // The account is signed in where its extension is set up.
+                Some(OpenScreen::Extensions),
             ),
         }
     }
@@ -299,7 +310,7 @@ impl SystemEvent {
 
 /// A duration as a person says it roughly: minutes up to an hour and a half, then hours, then
 /// days.
-fn about(duration: Duration) -> String {
+pub(crate) fn about(duration: Duration) -> String {
     let minutes = (duration.as_secs() + 30) / 60;
     let plural = |n: u64, unit: &str| {
         if n == 1 {
@@ -335,6 +346,13 @@ mod tests {
 
     fn notify(event: &SystemEvent) -> Notification {
         event.notification("n-1".into(), "2026-10-27T00:00:00Z".into())
+    }
+
+    fn cut(secs: u64) -> CutTimes {
+        CutTimes {
+            ended_at: chrono::DateTime::from_timestamp(1_766_560_320, 0).unwrap(),
+            lasted: Duration::from_secs(secs),
+        }
     }
 
     #[test]
@@ -445,7 +463,7 @@ mod tests {
     #[test]
     fn a_power_loss_says_how_long_the_pond_was_off_when_that_is_known() {
         let timed = notify(&SystemEvent::PondLostPower {
-            off_for: Some(Duration::from_secs(92 * 60)),
+            timed: Some(cut(92 * 60)),
         });
         assert_eq!(timed.title, "Your Pond lost power");
         assert_eq!(
@@ -453,16 +471,32 @@ mod tests {
             "Your Pond lost power and was off for about 2 hours. It is running again."
         );
         assert_eq!(timed.category, "info");
-        assert_eq!(timed.data.unwrap()["kind"], json!("pond_lost_power"));
-        let untimed = notify(&SystemEvent::PondLostPower { off_for: None });
+        assert_eq!(
+            timed.data.unwrap(),
+            json!({
+                "kind": "pond_lost_power",
+                LEADS_MORNING_KEY: true,
+                "lasted_secs": 92 * 60,
+                "ended_at_unix": 1_766_560_320,
+                "open": "reliability",
+            })
+        );
+        let untimed = notify(&SystemEvent::PondLostPower { timed: None });
         assert_eq!(untimed.body, "Your Pond lost power and has started again.");
-        assert!(!SystemEvent::PondLostPower { off_for: None }.is_security());
+        let data = untimed.data.unwrap();
+        assert_eq!(data.get("lasted_secs"), None);
+        assert_eq!(
+            data.get(OUTAGE_END),
+            Some(&json!(null)),
+            "says that nobody knew, so its own time is not taken for the end"
+        );
+        assert!(!SystemEvent::PondLostPower { timed: None }.is_security());
     }
 
     #[test]
     fn an_internet_cut_says_how_long_and_that_it_is_back() {
         let n = notify(&SystemEvent::PondLostInternet {
-            off_for: Duration::from_secs(14 * 60),
+            timed: cut(14 * 60),
         });
         assert_eq!(n.title, "Your Pond lost its internet connection");
         assert_eq!(
@@ -474,11 +508,14 @@ mod tests {
         let data = n.data.unwrap();
         assert_eq!(data["kind"], json!("pond_lost_internet"));
         assert_eq!(data[LEADS_MORNING_KEY], json!(true));
+        assert_eq!(data["open"], json!("reliability"));
+        assert_eq!(data["lasted_secs"], json!(14 * 60));
+        assert_eq!(data[OUTAGE_END], json!(1_766_560_320));
     }
 
     #[test]
     fn only_an_outage_leads_the_quiet_hours_summary() {
-        let power = notify(&SystemEvent::PondLostPower { off_for: None });
+        let power = notify(&SystemEvent::PondLostPower { timed: None });
         assert_eq!(power.data.unwrap()[LEADS_MORNING_KEY], json!(true));
         let other = notify(&SystemEvent::RemoteAccessRestored);
         assert!(other.data.unwrap().get(LEADS_MORNING_KEY).is_none());
@@ -496,11 +533,11 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_in_notice_carries_no_route_hint() {
+    fn a_sign_in_notice_opens_the_extension_the_account_is_signed_in_at() {
         let n = notify(&SystemEvent::SignInExpired {
             provider: "Spotify".into(),
         });
         assert_eq!(n.category, "action_required");
-        assert_eq!(n.data.unwrap().get("open"), None);
+        assert_eq!(n.data.unwrap()["open"], json!("extensions"));
     }
 }

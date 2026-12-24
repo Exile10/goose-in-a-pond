@@ -2,6 +2,7 @@
 // only routing and the way into voice mode are per-surface.
 
 import { useAppState, useAppDispatch } from "../../state/useAppContext";
+import { useRequestedPlace } from "../../state/useRequestedPlace";
 import type { GuiSection } from "../../desktopState";
 import { DashboardGrid } from "./DashboardGrid";
 import { sendTurn } from "../../state/chatRunStore";
@@ -14,10 +15,12 @@ interface HomeViewProps {
 export function HomeView({ go }: HomeViewProps) {
   const state = useAppState();
   const dispatch = useAppDispatch();
+  const asked = useRequestedPlace("proposal");
 
   return (
     <DashboardGrid
       sessionId={state.sessionId}
+      askedProposalId={asked?.proposalId}
       onNavigate={(section) =>
         go ? go(section) : dispatch({ type: "SET_SECTION", payload: section })
       }

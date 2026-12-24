@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ActivityEvent } from "../api/types";
 
 vi.mock("../api/PondApiClient", () => ({
@@ -9,6 +9,11 @@ vi.mock("../api/PondApiClient", () => ({
   },
 }));
 
+const appState = vi.hoisted(() => ({ requestedPlace: null as unknown }));
+const dispatch = vi.hoisted(() => vi.fn());
+vi.mock("../state/useAppContext", () => ({ useAppState: () => appState, useAppDispatch: () => dispatch }));
+
+import "../i18n";
 import { api } from "../api/PondApiClient";
 import { Logs } from "./Logs";
 
@@ -36,6 +41,7 @@ describe("Activity log", () => {
   });
   afterEach(() => {
     cleanup();
+    appState.requestedPlace = null;
     vi.clearAllMocks();
   });
 
@@ -54,6 +60,79 @@ describe("Activity log", () => {
     expect(screen.getByText("events in the last 24 hours")).toBeTruthy();
     expect(screen.getByTestId("activity-private-count").textContent)
       .toBe("1 of the 25 latest events hold private details");
+  });
+
+  it("opens on what the camera a notice names saw this week, and lets go of it", async () => {
+    const seen = (camera: string): ActivityEvent => ({
+      timestamp: new Date().toISOString(),
+      category: "camera",
+      action: "camera.event",
+      privacy_sensitivity: "sensitive",
+      attributes: { camera_id: { text: camera }, event_type: { text: "package" } },
+    });
+    // The latest events of every kind hold no camera's: a busier category crowded them out.
+    vi.mocked(api.listActivity).mockImplementation(async (params) => {
+      const events = params?.category === "camera" ? [seen("front-door"), seen("garage")] : [spotify(1)];
+      return { count: events.length, events };
+    });
+    appState.requestedPlace = { kind: "camera_events", cameraId: "front-door" };
+    render(<Logs />);
+    expect(await screen.findByText(/front.door camera noticed package/)).toBeTruthy();
+    expect(screen.queryByText(/garage camera/)).toBeNull();
+    expect((screen.getByLabelText("Time window") as HTMLSelectElement).value).toBe("week");
+    expect(dispatch).toHaveBeenCalledWith({ type: "TAKE_PLACE_REQUEST" });
+
+    fireEvent.click(screen.getByRole("button", { name: /Only front-door/ }));
+    expect(screen.getByText(/garage camera/)).toBeTruthy();
+  });
+
+  it.each([
+    ["none of them is its", "garage", /None of the latest 1000 camera events is from Back yard/],
+    ["some are", "Back yard", /Only the latest 1000 camera events were searched/],
+  ])("says the list was cut, never that a camera saw nothing, when %s", async (_, camera, words) => {
+    vi.mocked(api.listActivity).mockImplementation(async (params) => {
+      const events: ActivityEvent[] = params?.category === "camera"
+        ? Array.from({ length: params.limit ?? 0 }, (_, i) => ({
+            ...spotify(i), category: "camera", action: "camera.event", attributes: { camera_id: { text: camera } },
+          }))
+        : [];
+      return { count: events.length, events };
+    });
+    appState.requestedPlace = { kind: "camera_events", cameraId: "Back yard" };
+    render(<Logs />);
+    expect(await screen.findByText(words)).toBeTruthy();
+    expect(screen.queryByText(/^Nothing from/)).toBeNull();
+  });
+
+  it("says a camera saw nothing once all there is was read", async () => {
+    vi.mocked(api.listActivity).mockResolvedValue({ count: 0, events: [] });
+    appState.requestedPlace = { kind: "camera_events", cameraId: "Back yard" };
+    render(<Logs />);
+    expect(await screen.findByText("Nothing from Back yard in the last 7 days.")).toBeTruthy();
+  });
+
+  it("does not say a camera saw nothing when the read failed", async () => {
+    vi.mocked(api.listActivity).mockRejectedValue(new Error("offline"));
+    appState.requestedPlace = { kind: "camera_events", cameraId: "Back yard" };
+    render(<Logs />);
+    expect(await screen.findByText(/offline/)).toBeTruthy();
+    expect(screen.queryByText(/^Nothing from/)).toBeNull();
+  });
+
+  it("keeps the camera's events when the first, wider read answers last", async () => {
+    let answerFirst: (() => void) | undefined;
+    vi.mocked(api.listActivity).mockImplementation(async (params) => {
+      if (!answerFirst) await new Promise<void>((resolve) => { answerFirst = resolve; });
+      const events: ActivityEvent[] = params?.category === "camera"
+        ? [{ ...spotify(1), category: "camera", action: "camera.event", attributes: { camera_id: { text: "garage" } } }]
+        : [spotify(1)];
+      return { count: events.length, events };
+    });
+    appState.requestedPlace = { kind: "camera_events", cameraId: null };
+    render(<Logs />);
+    expect(await screen.findByText(/garage camera/)).toBeTruthy();
+    await act(async () => answerFirst?.());
+    expect(screen.getByText(/garage camera/)).toBeTruthy();
   });
 
   it("bounds the list by the window the select names", async () => {

@@ -832,15 +832,6 @@ impl Runtime {
             .clone()
     }
 
-    /// Whether the host's clock is synchronised, as the helper last reported it; `None` where it
-    /// cannot tell.
-    pub fn clock_synchronized(&self) -> Option<bool> {
-        self.status
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clock_synchronized
-    }
-
     /// Current native addresses for certificate SAN renewal.
     pub fn addresses(&self) -> Vec<String> {
         self.status

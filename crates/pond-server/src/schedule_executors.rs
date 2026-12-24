@@ -3,14 +3,16 @@
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use pond_audio_out::Announcer;
-use pond_core::mcp::ports::notification::{MemberDelivery, MemberNotifier, Notification};
+use pond_core::mcp::ports::notification::{
+    MemberDelivery, MemberNotifier, Notification, OpenScreen,
+};
 use pond_core::models::ports::agent::Agent;
 use pond_core::models::ports::voice_output::VoiceOutput;
 use pond_core::shared::domain::agent::AgentRequest;
 use pond_core::shared::domain::turn_failure::TurnFailure;
 use pond_core::user_data::domain::profile::ProfileScope;
 use pond_core::user_data::domain::schedule::{
-    routine_rejection, ActionsFailed, TaskKind, TriggerAction,
+    routine_rejection, ActionsFailed, TaskKind, TriggerAction, TriggerSource, TriggerSourceKind,
 };
 use pond_core::user_data::ports::device_control::DeviceControlPort;
 use pond_core::user_data::ports::device_registry::DeviceRegistry;
@@ -350,8 +352,14 @@ impl AgentScheduleExecutor {
             .filter(|n| !n.is_empty())
     }
 
-    /// Run one sensor-rule action, returning a short outcome summary.
-    async fn run_trigger_action(&self, task_id: &str, action: &TriggerAction) -> Result<String> {
+    /// Run one action of a rule or a routine, returning a short outcome summary. `opens` is where
+    /// a press on its notice leads, when the action is a notice.
+    async fn run_trigger_action(
+        &self,
+        task_id: &str,
+        action: &TriggerAction,
+        opens: &OpenScreen,
+    ) -> Result<String> {
         match action {
             TriggerAction::AgentPrompt { prompt } => self.run_agent_prompt(task_id, prompt).await,
             TriggerAction::DevicePower { device_id, on } => match &self.device_control {
@@ -369,14 +377,14 @@ impl AgentScheduleExecutor {
                 // Process-global, set at startup before any rule can fire.
                 match pond_mcp_server::notification_sender() {
                     Some(sender) => {
-                        let n = pond_core::mcp::ports::notification::Notification {
+                        let n = Notification {
                             id: uuid::Uuid::new_v4().to_string(),
                             target: "broadcast".to_string(),
                             category: "alert".to_string(),
                             title: title.clone(),
                             body: body.clone(),
                             timestamp: chrono::Utc::now().to_rfc3339(),
-                            data: None,
+                            data: Some(opens.data()),
                         };
                         sender.broadcast(n).await?;
                         Ok(format!("notified: {title}"))
@@ -404,8 +412,11 @@ impl AgentScheduleExecutor {
         }
         let mut outcomes = Vec::with_capacity(actions.len());
         let mut failed = Vec::new();
+        let opens = OpenScreen::ScheduleDetail {
+            schedule_id: task_id.to_string(),
+        };
         for action in actions {
-            match self.run_trigger_action(task_id, action).await {
+            match self.run_trigger_action(task_id, action, &opens).await {
                 Ok(outcome) => outcomes.push(outcome),
                 Err(e) => {
                     tracing::warn!("[routine] task {task_id} action failed: {e}");
@@ -466,8 +477,9 @@ impl ScheduleExecutor for AgentScheduleExecutor {
                 // Fails only when no action succeeded.
                 let mut summaries = Vec::with_capacity(spec.actions.len());
                 let mut any_ok = false;
+                let opens = rule_notice_screen(&spec.source);
                 for action in &spec.actions {
-                    match self.run_trigger_action(task_id, action).await {
+                    match self.run_trigger_action(task_id, action, &opens).await {
                         Ok(s) => {
                             any_ok = true;
                             summaries.push(s);
@@ -490,6 +502,17 @@ impl ScheduleExecutor for AgentScheduleExecutor {
                 Ok(summaries.join(" · "))
             }
         }
+    }
+}
+
+/// Where a press on a rule's notice leads: to what set the rule off. A rule on any camera names no
+/// camera, since the event that fired it does not reach the executor.
+fn rule_notice_screen(source: &TriggerSource) -> OpenScreen {
+    match source.kind {
+        TriggerSourceKind::Camera => OpenScreen::VisionEvents {
+            camera_id: source.device_id.clone(),
+        },
+        TriggerSourceKind::Sensor | TriggerSourceKind::Device => OpenScreen::Devices,
     }
 }
 
@@ -592,9 +615,12 @@ mod tests {
     use super::*;
     use futures::stream::BoxStream;
     use pond_core::mcp::mocks::mock_member_notifier::MockMemberNotifier;
+    use pond_core::mcp::mocks::mock_notification_sender::MockNotificationSender;
     use pond_core::models::ports::agent::{AgentResponse, AgentStreamEvent};
+    use pond_core::user_data::domain::schedule::{SensorTriggerSpec, TriggerCondition};
     use pond_core::user_data::mocks::mock_session::InMemorySessionStorage;
     use pond_core::user_data::ports::device_control::{DeviceControlOutcome, DeviceStatePatch};
+    use serde_json::json;
 
     /// An engine whose turn failed: the adapter reports it as an `Err` carrying a `TurnFailure`.
     struct FailingEngine(TurnFailure);
@@ -727,6 +753,66 @@ mod tests {
         .expect("an answered turn is a completed run");
         assert_eq!(result, "Mainly clear today.");
         assert!(speaker.0.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    }
+
+    /// "A package: The camera saw a package." reached the phones with no `data`, so a press on it
+    /// led nowhere. One test for every source: the sender is process-global and set only once.
+    #[tokio::test]
+    async fn a_notice_from_a_rule_or_a_routine_opens_what_it_is_about() {
+        let sender = Arc::new(MockNotificationSender::new());
+        pond_mcp_server::init_notification_sender(sender.clone());
+        let executor = AgentScheduleExecutor::new(
+            Arc::new(AnsweringEngine("unused")),
+            Arc::new(InMemorySessionStorage::new()),
+            None,
+            1,
+            None,
+            None,
+        );
+        let notify = || {
+            vec![TriggerAction::Notify {
+                title: "A package".to_string(),
+                body: "The camera saw a package.".to_string(),
+            }]
+        };
+        let rule = |kind, device_id: Option<&str>| {
+            TaskKind::SensorTrigger(SensorTriggerSpec {
+                source: TriggerSource {
+                    kind,
+                    device_id: device_id.map(str::to_string),
+                    signal: None,
+                },
+                condition: TriggerCondition::default(),
+                actions: notify(),
+                cooldown_secs: 60,
+            })
+        };
+        let kinds = [
+            rule(TriggerSourceKind::Camera, Some("Back yard")),
+            rule(TriggerSourceKind::Camera, None),
+            rule(TriggerSourceKind::Sensor, Some("backyard-pir")),
+            rule(TriggerSourceKind::Device, Some("lock-1")),
+            TaskKind::Routine { actions: notify() },
+        ];
+        for kind in &kinds {
+            executor.execute("task-1", kind).await.unwrap();
+        }
+
+        let opened: Vec<_> = sender
+            .sent()
+            .into_iter()
+            .map(|(_, notice)| notice.data.expect("a notice that says what it opens"))
+            .collect();
+        assert_eq!(
+            opened,
+            [
+                json!({"open": "vision_events", "camera_id": "Back yard"}),
+                json!({"open": "vision_events"}),
+                json!({"open": "devices"}),
+                json!({"open": "devices"}),
+                json!({"open": "schedule", "schedule_id": "task-1"}),
+            ]
+        );
     }
 
     async fn run_failing(failure: TurnFailure) -> anyhow::Error {

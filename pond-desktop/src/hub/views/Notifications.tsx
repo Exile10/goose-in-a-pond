@@ -1,15 +1,17 @@
-import { useState, useCallback, useMemo, type CSSProperties } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef, type CSSProperties, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import {
-  Bell, BellRing, CalendarClock, ChevronRight, CloudOff, Cpu, Download, Eye, Globe, HardDrive, Info, KeyRound,
+  Bell, BellRing, CalendarClock, Cctv, ChevronRight, CloudOff, Cpu, Download, Eye, Globe, HardDrive, Info, KeyRound,
   ListChecks, LockOpen, MessageCircle, Newspaper, Puzzle, ShoppingCart, Smartphone, Sparkles, TriangleAlert, Unplug,
   Wifi, WifiOff, type LucideIcon,
 } from "lucide-react";
 import { useAppDispatch, useAppState } from "../../state/useAppContext";
 import { api } from "../../api/PondApiClient";
 import type { HouseholdNotice, ScheduleRunNotification } from "../../api/types";
-import { listedNotices, openSection, openSessionId, openWatchId } from "../../state/householdNotices";
+import { listedNotices, noticeTarget } from "../../state/householdNotices";
+import { schedulePlaceKey, useGoneSchedules } from "../../state/useGoneSchedules";
+import { openSettingsAt } from "../../settings/openCategory";
 import {
   CATEGORY_COLOR,
   foldRepeats,
@@ -24,7 +26,10 @@ import type {
   NotificationGroup,
   NotificationRow,
 } from "../data/notifications";
+import { useNow } from "../state/useNow";
 import { ReliabilityCard } from "../../components/ReliabilityCard";
+import { daysReaching, type ReliabilityDays } from "../../components/reliabilityView";
+import { NoticeTask } from "./NoticeTask";
 import { markdownToPlainText } from "../../lib/markdownBlocks";
 import "./notifications.css";
 
@@ -51,6 +56,7 @@ const ICON: Record<NoticeIcon, LucideIcon> = {
   todos: ListChecks,
   news: Newspaper,
   cart: ShoppingCart,
+  camera: Cctv,
   info: Info,
   alert: TriangleAlert,
   request: BellRing,
@@ -86,8 +92,15 @@ function buildNotificationFromRun(run: ScheduleRunNotification): Notification {
   };
 }
 
-function buildNotificationFromNotice(notice: HouseholdNotice, t: TFunction): Notification {
-  const section = openSection(notice);
+/** `gone`: the schedule places with nothing left to show, which a notice then offers no way to. */
+function buildNotificationFromNotice(
+  notice: HouseholdNotice,
+  t: TFunction,
+  now: Date,
+  gone: ReadonlySet<string>,
+): Notification {
+  const target = noticeTarget(notice, now);
+  const place = target?.place;
   const n: Notification = {
     id: notice.id,
     source: "notice",
@@ -101,12 +114,9 @@ function buildNotificationFromNotice(notice: HouseholdNotice, t: TFunction): Not
   if (typeof kind === "string") n.kind = kind;
   const open = notice.data?.open;
   if (typeof open === "string") n.open = open;
-  if (section) {
-    n.action = { label: t(`notifications.open.${section}`), route: section };
-    const sessionId = openSessionId(notice);
-    if (sessionId) n.action.sessionId = sessionId;
-    const watchId = openWatchId(notice);
-    if (watchId) n.action.watchId = watchId;
+  if (target && !(place?.kind === "schedule" && gone.has(schedulePlaceKey(place)))) {
+    const { label, section, ...where } = target;
+    n.action = { ...where, label: t(`notifications.open.${label}`), route: section };
   }
   return n;
 }
@@ -122,6 +132,9 @@ interface NRowProps {
  * a heavier title, never by a coloured edge or a tinted card; read rows step back to muted text. An
  * alert or a request names its kind in its own colour beside the title. A run of identical notices
  * is one row that says how many times it happened.
+ *
+ * Only a row that leads somewhere takes the focus and the pointer. One with no screen to open is
+ * plain text: a click still marks it read, and "Mark read" does it from the keyboard.
  */
 function NRow({ row, onOpen }: NRowProps) {
   const { t } = useTranslation();
@@ -141,13 +154,16 @@ function NRow({ row, onOpen }: NRowProps) {
       role="article"
       aria-label={unread ? `${n.title}, ${t("notifications.unreadLabel")}` : n.title}
       onClick={() => onOpen(row)}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          onOpen(row);
-        }
-      }}
-      tabIndex={0}
+      data-opens={String(n.action !== undefined)}
+      {...(n.action && {
+        tabIndex: 0,
+        onKeyDown: (e: KeyboardEvent) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onOpen(row);
+          }
+        },
+      })}
     >
       <span className="ncard__dot" aria-hidden="true" />
       <span className="ncard__icon" aria-hidden="true">
@@ -165,7 +181,7 @@ function NRow({ row, onOpen }: NRowProps) {
       </div>
       <div className="ncard__right">
         <time className="ncard__time" dateTime={n.timestamp}>{when}</time>
-        {n.action && (
+        {(n.action || unread) && (
           <button
             className="ncard__cta"
             onClick={(e) => {
@@ -173,8 +189,8 @@ function NRow({ row, onOpen }: NRowProps) {
               onOpen(row);
             }}
           >
-            {n.action.label}
-            <ChevronRight size={14} strokeWidth={2.25} aria-hidden="true" />
+            {n.action ? n.action.label : t("notifications.markRead")}
+            {n.action && <ChevronRight size={14} strokeWidth={2.25} aria-hidden="true" />}
           </button>
         )}
       </div>
@@ -185,23 +201,47 @@ function NRow({ row, onOpen }: NRowProps) {
 // ─── Notifications view ───────────────────────────────────────────────────────
 interface NotificationsViewProps {
   go?: (route: string, run?: ScheduleRunNotification) => void;
+  /** The density of a task's report opened here: the panel's touch sizes, or the desktop's. */
+  variant?: "classic" | "hub";
 }
 
-export function NotificationsView({ go }: NotificationsViewProps) {
+export function NotificationsView({ go, variant = "classic" }: NotificationsViewProps) {
   const { t } = useTranslation();
   const dispatch = useAppDispatch();
   const { serverOnline, scheduleRuns, householdNotices, noticeFeedFailed } = useAppState();
   const [saveFailed, setSaveFailed] = useState(false);
+  /** The task whose report is open in place of the list. */
+  const [taskId, setTaskId] = useState<string | null>(null);
+  const titleRef = useRef<HTMLDivElement>(null);
+  const reliabilityRef = useRef<HTMLDivElement>(null);
+  /** The Reliability card as the last outage notice asked for it: a new press is a new card, so a new reading. */
+  const [reliability, setReliability] = useState<{ press: number; days: ReliabilityDays }>({ press: 0, days: 7 });
+  /** Whether a press is still waiting for its reading. */
+  const landing = useRef(false);
+  const wasReading = useRef(false);
+  // Ticks, so a request that lapses while the page is open loses its arrow.
+  const now = useNow();
+  const listed = useMemo(() => listedNotices(householdNotices, scheduleRuns), [householdNotices, scheduleRuns]);
+  const gone = useGoneSchedules(
+    listed.flatMap((n) => {
+      const place = noticeTarget(n, now)?.place;
+      return place?.kind === "schedule" ? [place] : [];
+    }),
+  );
+
+  // Back on the list, focus returns to its title rather than the top of the document.
+  useEffect(() => {
+    if (wasReading.current && taskId === null) titleRef.current?.focus();
+    wasReading.current = taskId !== null;
+  }, [taskId]);
 
   // Both lists are kept fresh by AppContext, so nothing is fetched here.
   const items = useMemo<Notification[]>(() => {
     return [
       ...scheduleRuns.map(buildNotificationFromRun),
-      ...listedNotices(householdNotices, scheduleRuns).map((n) =>
-        buildNotificationFromNotice(n, t),
-      ),
+      ...listed.map((n) => buildNotificationFromNotice(n, t, now, gone)),
     ].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-  }, [scheduleRuns, householdNotices, t]);
+  }, [scheduleRuns, listed, t, now, gone]);
 
   const unreadCount = items.filter((n) => !n.read).length;
 
@@ -230,6 +270,13 @@ export function NotificationsView({ go }: NotificationsViewProps) {
     markNoticesRead(householdNotices.filter((n) => !n.read).map((n) => n.id));
   }, [dispatch, householdNotices, markNoticesRead]);
 
+  /** The page is short while the card reads, so the card is brought up again once it is drawn. */
+  const landOnReliability = useCallback(() => {
+    if (!landing.current) return;
+    landing.current = false;
+    reliabilityRef.current?.scrollIntoView?.({ block: "start" });
+  }, []);
+
   /** Opening a row reads everything it stands for, then goes where its newest member points. */
   function open(row: NotificationRow) {
     const unreadNotices: string[] = [];
@@ -241,9 +288,27 @@ export function NotificationsView({ go }: NotificationsViewProps) {
     markNoticesRead(unreadNotices);
     const n = row.notification;
     if (!n.action) return;
-    if (n.action.sessionId) dispatch({ type: "REQUEST_CONVERSATION", payload: n.action.sessionId });
-    if (n.action.watchId) dispatch({ type: "REQUEST_WATCH", payload: n.action.watchId });
-    go?.(n.action.route, n.action.run);
+    const { route, run, sessionId: conversation, watchId, place, here, settingsCategory } = n.action;
+    landing.current = here?.kind === "reliability";
+    if (here?.kind === "task") {
+      setTaskId(here.taskId);
+      return;
+    }
+    if (here?.kind === "reliability") {
+      setReliability(({ press }) => ({ press: press + 1, days: daysReaching(n.timestamp, new Date()) }));
+      reliabilityRef.current?.scrollIntoView?.({ block: "start" });
+      reliabilityRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    if (conversation) dispatch({ type: "REQUEST_CONVERSATION", payload: conversation });
+    if (watchId) dispatch({ type: "REQUEST_WATCH", payload: watchId });
+    if (place) dispatch({ type: "REQUEST_PLACE", payload: place });
+    if (settingsCategory) openSettingsAt(settingsCategory);
+    go?.(route, run);
+  }
+
+  if (taskId !== null) {
+    return <NoticeTask taskId={taskId} variant={variant} onBack={() => setTaskId(null)} />;
   }
 
   const groups: NotificationGroup[] = groupNotifications(items);
@@ -253,7 +318,7 @@ export function NotificationsView({ go }: NotificationsViewProps) {
       {/* head */}
       <div className="nfeed__head">
         <div>
-          <div className="nfeed__title">{t("notifications.title")}</div>
+          <div ref={titleRef} className="nfeed__title" tabIndex={-1}>{t("notifications.title")}</div>
           <div className="nfeed__sub">
             {unreadCount > 0
               ? t("notifications.unread", { count: unreadCount })
@@ -309,7 +374,9 @@ export function NotificationsView({ go }: NotificationsViewProps) {
         </section>
       ))}
 
-      <ReliabilityCard />
+      <div ref={reliabilityRef} className="nfeed__reliability" tabIndex={-1}>
+        <ReliabilityCard key={reliability.press} startDays={reliability.days} onDrawn={landOnReliability} />
+      </div>
     </div>
   );
 }

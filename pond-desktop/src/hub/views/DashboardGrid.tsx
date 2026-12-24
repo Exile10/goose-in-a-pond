@@ -54,13 +54,15 @@ export interface DashboardGridProps {
   onTalk: () => void;
   /** The chat session the suggestions belong to. Null before one is opened. */
   sessionId: string | null;
+  /** The suggestion a notice asked for, to open first among those waiting. */
+  askedProposalId?: string | null;
   /** Asks the pond and goes where the answer appears; without it the offers fold away. */
   onAsk?: (prompt: string) => void;
   /** The density of the idea cards: the panel's touch sizes, or the desktop's. */
   variant?: Variant;
 }
 
-export function DashboardGrid({ onNavigate, onTalk, sessionId, onAsk, variant = "hub" }: DashboardGridProps): ReactElement {
+export function DashboardGrid({ onNavigate, onTalk, sessionId, askedProposalId, onAsk, variant = "hub" }: DashboardGridProps): ReactElement {
   const home = useHomeData();
   const now = useNow();
   const layout = useDashboardLayout();
@@ -212,7 +214,7 @@ export function DashboardGrid({ onNavigate, onTalk, sessionId, onAsk, variant = 
             In flow under the column it is none of those things, at any height,
             and the failure mode it had is not expressible any more. */}
         <div className="dash__aside">
-          <SuggestionQueue sessionId={sessionId} onAsk={onAsk} />
+          <SuggestionQueue sessionId={sessionId} onAsk={onAsk} askedId={askedProposalId} />
           <div className="dash__dock">
             <button type="button" className="dash__voice" aria-label="Talk to Goose" onClick={onTalk}>
               {/* micEl, not HP_PATHS.mic: that entry is a compound sentinel

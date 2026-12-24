@@ -152,7 +152,8 @@ impl JsonRunHistory {
     }
 
     /// Drops every run of a schedule not in `live`: a deleted schedule's runs hold its prompt's
-    /// answers, and nothing can show them once it is gone.
+    /// answers, which are not kept past it. A one-off that has fired is not `live` either: its run
+    /// can still be read by id until this next runs.
     pub async fn keep_only(&self, live: &std::collections::HashSet<String>) -> Result<()> {
         let mut guard = self.state.lock().await;
         let before = guard.len();

@@ -450,3 +450,65 @@ describe("Schedules run history", () => {
     expect(api.getScheduleRuns).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("a schedule a notice asked for", () => {
+  const many: Schedule[] = Array.from({ length: 12 }, (_, i) => ({ ...activeSchedule, id: `s${i}`, name: `Schedule ${i}` }));
+  const runs = Array.from({ length: 8 }, (_, i) => ({
+    id: `r${i}`,
+    schedule_id: "s11",
+    status: "completed" as const,
+    started_at: "2026-12-20T07:00:00Z",
+    finished_at: "2026-12-20T07:00:05Z",
+    duration_ms: 5000,
+    result: `Result ${i}`,
+    error: null,
+  }));
+
+  it("opens its history at the run, past the first page and in the list view", async () => {
+    localStorage.setItem("schedules-view", "calendar");
+    vi.mocked(api.listSchedules).mockResolvedValue(many);
+    vi.mocked(api.getScheduleRuns).mockResolvedValue(runs as never);
+    app.state = { ...app.state, requestedPlace: { kind: "schedule", scheduleId: "s11", runId: "r7" } };
+    renderSchedules();
+
+    const card = await screen.findByRole("group", { name: "Schedule 11" });
+    await waitFor(() => expect(document.activeElement).toBe(card));
+    await waitFor(() => expect(card.querySelector(".is-expanded")?.textContent).toContain("Result 7"));
+    // The latest five and the named one, not everything read to find it.
+    expect(card.querySelectorAll(".sched-run-row")).toHaveLength(6);
+    expect(app.dispatch).toHaveBeenCalledWith({ type: "TAKE_PLACE_REQUEST" });
+    // Asked for by a notice, so not the person's own choice of view.
+    expect(localStorage.getItem("schedules-view")).toBe("calendar");
+    localStorage.removeItem("schedules-view");
+  });
+
+  it("says so when it is no longer there", async () => {
+    vi.mocked(api.listSchedules).mockResolvedValue([activeSchedule]);
+    vi.mocked(api.getScheduleRuns).mockResolvedValue([]);
+    app.state = { ...app.state, requestedPlace: { kind: "schedule", scheduleId: "gone", runId: null } };
+    renderSchedules();
+    expect(await screen.findByText("That schedule is no longer on the Pond.")).toBeTruthy();
+  });
+
+  it("shows the run itself when only its one-off schedule is gone", async () => {
+    vi.mocked(api.listSchedules).mockResolvedValue([]);
+    vi.mocked(api.getScheduleRuns).mockResolvedValue(runs as never);
+    app.state = { ...app.state, requestedPlace: { kind: "schedule", scheduleId: "once", runId: "r7" } };
+    renderSchedules();
+    const kept = await screen.findByRole("group", { name: "The run the notice was about" });
+    expect(kept.querySelector(".is-expanded")?.textContent).toContain("Result 7");
+    expect(kept.querySelectorAll(".sched-run-row")).toHaveLength(1);
+    expect(screen.getByRole("status").textContent).toContain("This is the run the notice was about");
+  });
+
+  it("says why when the run of a gone schedule could not be read, and tries again", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(api.listSchedules).mockResolvedValue([]);
+    vi.mocked(api.getScheduleRuns).mockRejectedValueOnce(new Error("timed out")).mockResolvedValueOnce(runs as never);
+    app.state = { ...app.state, requestedPlace: { kind: "schedule", scheduleId: "once", runId: "r7" } };
+    renderSchedules();
+    expect((await screen.findByRole("alert")).textContent).toContain("timed out");
+    fireEvent.click(screen.getByText("Try again"));
+    expect(await screen.findByRole("group", { name: "The run the notice was about" })).toBeTruthy();
+  });
+});

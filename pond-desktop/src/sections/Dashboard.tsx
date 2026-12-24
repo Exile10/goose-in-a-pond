@@ -2,16 +2,19 @@
 // `dashboard` section id: it's persisted as `giap-section`, so renaming it strands anyone reopening there.
 
 import { useAppState, useAppDispatch } from "../state/useAppContext";
+import { useRequestedPlace } from "../state/useRequestedPlace";
 import { DashboardGrid } from "../hub/views/DashboardGrid";
 import { sendTurn } from "../state/chatRunStore";
 
 export function Dashboard() {
   const state = useAppState();
   const dispatch = useAppDispatch();
+  const asked = useRequestedPlace("proposal");
 
   return (
     <DashboardGrid
       sessionId={state.sessionId}
+      askedProposalId={asked?.proposalId}
       variant="classic"
       onNavigate={(section) => dispatch({ type: "SET_SECTION", payload: section })}
       onTalk={() => dispatch({ type: "SET_MODE", payload: "voice" })}

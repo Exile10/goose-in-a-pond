@@ -3972,7 +3972,8 @@ async fn run_server(
                 boot_id: boot_id.clone(),
                 uptime_seconds: pond_infra::host_run::read_uptime_seconds(),
                 process_seconds: process_started.elapsed().as_secs(),
-                clock_synchronized: runtime.clock_synchronized(),
+                clock_synchronized: pond_server::host_clock::synchronized(),
+                clock: chrono::Utc::now(),
                 node_state: runtime.state(),
             },
         )

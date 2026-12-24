@@ -9,7 +9,7 @@ import type {
   DebriefContext,
   HouseholdNotice,
 } from "../api/types";
-import { mergeNotices } from "./householdNotices";
+import { mergeNotices, type RequestedPlace } from "./householdNotices";
 import { defaultServerUrl } from "../api/PondApiClient";
 import { isDesktopShell } from "../shell";
 import { markdownToPlainText } from "../lib/markdownBlocks";
@@ -91,6 +91,8 @@ export interface AppState {
   requestedConversation: string | null;
   /** A web watch a notification asked to open; the watches screen takes it once. */
   requestedWatch: string | null;
+  /** Anything else a notification asked to open; the screen it is on takes it once. */
+  requestedPlace: RequestedPlace | null;
 }
 
 export type AppAction =
@@ -141,6 +143,8 @@ export type AppAction =
   | { type: "TAKE_CONVERSATION_REQUEST" }
   | { type: "REQUEST_WATCH"; payload: string }
   | { type: "TAKE_WATCH_REQUEST" }
+  | { type: "REQUEST_PLACE"; payload: RequestedPlace }
+  | { type: "TAKE_PLACE_REQUEST" }
   | { type: "CLEAR_DEBRIEF_CONTEXT" };
 
 let _transcriptIdCounter = 0;
@@ -193,6 +197,7 @@ export function buildInitialState(): AppState {
     debriefContext: null,
     requestedConversation: null,
     requestedWatch: null,
+    requestedPlace: null,
   };
 }
 
@@ -445,6 +450,12 @@ export function reducer(state: AppState, action: AppAction): AppState {
 
     case "TAKE_WATCH_REQUEST":
       return state.requestedWatch === null ? state : { ...state, requestedWatch: null };
+
+    case "REQUEST_PLACE":
+      return { ...state, requestedPlace: action.payload };
+
+    case "TAKE_PLACE_REQUEST":
+      return state.requestedPlace === null ? state : { ...state, requestedPlace: null };
 
     default:
       return state;
