@@ -1,9 +1,61 @@
 # Autonomous On-Device Model Self-Improvement via QLoRA & Domestic SFT Mining
 
-**Status:** Proposed Architecture & Implementation Plan  
+**Status:** Proposed. The spike of 2026-12-24 (section 0) found that the Jetson cannot train the chat model it runs; read it before sections 2 to 6  
 **Target Device:** NVIDIA Jetson Orin Nano (8 GB Unified LPDDR5, ~7,620 MB usable ceiling)  
 **Target Engine:** `llama.cpp` GGUF backend (`goose-local-inference` / `GiapProviderShim`)  
 **Core Invariant:** Sovereign local learning without cloud API costs or privacy leakage.
+
+---
+
+## 0. Spike result (2026-12-24)
+
+Issue #955 asked for a trial before any build. It answered three questions from the source this
+repository vendors, from published measurements, and from the Pond's own database counts. Nothing was
+trained and no conversation was read.
+
+### Can the Jetson train? Not the model it runs
+
+- **The vendored llama.cpp (b11597) cannot train an adapter.** Its optimiser takes only unquantized
+  tensors, it has no backward pass for the activations Gemma 4 uses, and no LoRA training has been
+  merged upstream.
+- **A fork can, and does not fit.** Tether's `qvac-fabric` (MIT) trains adapters. Our estimate for
+  Gemma 4 E4B is about 7.5 GB at 256 tokens, 9.9 GB at 512 and 15.2 GB at 1,024. The board has
+  7.6 GB for everything.
+- **The smaller E2B is possible on paper and unproven:** an estimated 5.8 to 7.4 GB with the Pond
+  stopped.
+- **A Mac can.** An E4B run with MLX-LM is published at a peak of 8.96 GB on a 16 GB M4.
+
+The figures in section 2 (4.2 to 4.8 GB, 25 to 35 minutes) have no source and should not be used.
+
+### Can the Jetson use an adapter? Probably, at a cost not yet measured there
+
+- The bindings exist. Mounting needs about six edits in `goose-local-inference` and a small change in
+  the llama.cpp fork.
+- **The key-value cache and its snapshots on disk must carry the adapter's identity.** Without it, a
+  prefix read with one adapter is reused with another, and the answers are silently wrong.
+- On an M4 Mac, a rank 8 adapter on the query and value layers read prompts about 3% slower, and a
+  rank 16 adapter on every layer about 7%. Reply speed did not clearly change, and removing the
+  adapter gave back identical scores. The Orin is not measured. Draft tokens may also be accepted
+  less often, since the drafter would not know the adapter.
+
+### Is there anything to learn from? Almost nothing labelled
+
+The household's Pond holds 1,124 messages from people, 1,348 replies and 740 tool results. No reply
+has ever been voted on, and whether a tool call worked is not stored. Streams A and B in section 3
+have no labels to mine.
+
+### What follows
+
+1. Do not build the miner or the trainer yet.
+2. Store whether each tool call succeeded, and let people vote on a reply from the phone. Both are
+   useful without any training.
+3. Measure mounting on the Orin with a throwaway adapter: prompt speed, reply speed, draft
+   acceptance and memory.
+4. If training is ever built, train on a computer in the same home and mount on the Jetson, so the
+   data still never leaves the house. It stays off until a member turns it on for their own
+   conversations.
+5. Judge any adapter with `scripts/jetson/bakeoff` against the unadapted model. Its question list
+   needs refreshing first.
 
 ---
 
@@ -19,6 +71,8 @@ By training a lightweight, parameter-efficient LoRA adapter on local domestic in
 ---
 
 ## 2. Memory Budget & Mathematical Feasibility
+
+> Superseded by section 0: training Gemma 4 E4B does not fit on this board.
 
 ### The 8 GB Unified Memory Ceiling
 Full backpropagation across a 3.8B–8B model is completely impossible on the Jetson Orin Nano:
@@ -171,6 +225,8 @@ let adapter = LlamaAdapterLora::init(&model, &adapter_path)?;
 ---
 
 ## 6. Implementation Roadmap
+
+> On hold. Section 0 lists what comes first.
 
 ### Phase 1: Interaction Logger & Dataset Extractor (`pond-core`)
 - [ ] Add `training_interactions` table to `pond_system.db` tracking:
