@@ -2444,6 +2444,8 @@ export interface HouseholdProfile {
   id: string;
   display_name: string;
   avatar_emoji: string;
+  /** The version of their picture; null without one, absent from a Pond that keeps none. */
+  picture?: string | null;
   preferences: Record<string, string>;
   role: HouseholdRole;
   /** Only meaningful for `role: "guest"`; `null` means access never expires on its own. */

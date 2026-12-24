@@ -12,12 +12,15 @@ use uuid::Uuid;
 
 pub struct MockProfileRepository {
     store: Arc<RwLock<HashMap<String, Profile>>>,
+    /// Each member's picture and its version.
+    pictures: RwLock<HashMap<String, (Vec<u8>, String)>>,
 }
 
 impl MockProfileRepository {
     pub fn new() -> Self {
         Self {
             store: Arc::new(RwLock::new(HashMap::new())),
+            pictures: RwLock::default(),
         }
     }
 }
@@ -121,7 +124,32 @@ impl ProfileRepository for MockProfileRepository {
 
     async fn delete(&self, profile_id: &str) -> Result<()> {
         self.store.write().await.remove(profile_id);
+        self.pictures.write().await.remove(profile_id);
         Ok(())
+    }
+
+    async fn picture(&self, profile_id: &str) -> Result<Option<Vec<u8>>> {
+        let pictures = self.pictures.read().await;
+        Ok(pictures.get(profile_id).map(|(jpeg, _)| jpeg.clone()))
+    }
+
+    async fn set_picture(&self, profile_id: &str, jpeg: &[u8], version: &str) -> Result<()> {
+        let kept = (jpeg.to_vec(), version.to_string());
+        self.pictures.write().await.insert(profile_id.into(), kept);
+        Ok(())
+    }
+
+    async fn remove_picture(&self, profile_id: &str) -> Result<()> {
+        self.pictures.write().await.remove(profile_id);
+        Ok(())
+    }
+
+    async fn picture_versions(&self) -> Result<HashMap<String, String>> {
+        let pictures = self.pictures.read().await;
+        Ok(pictures
+            .iter()
+            .map(|(id, (_, version))| (id.clone(), version.clone()))
+            .collect())
     }
 }
 

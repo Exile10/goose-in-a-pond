@@ -585,7 +585,7 @@ async fn the_phone_that_claims_a_fresh_pond_sets_it_up_as_itself_and_becomes_the
     complete(&h, &token).await;
     assert_eq!(
         device_self(&h, &token).await,
-        json!({"device_id": "owner-phone", "profile": {"id": owner, "display_name": "Jerry"}}),
+        json!({"device_id": "owner-phone", "profile": {"id": owner, "display_name": "Jerry", "picture": null}}),
         "the claiming phone belongs to the owner once setup completes"
     );
 }

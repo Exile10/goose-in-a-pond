@@ -47,6 +47,7 @@ pub mod oauth_callback;
 pub mod pairing_lock;
 pub mod player;
 pub mod pond_admin;
+mod profile_pictures;
 mod questions;
 pub mod quiet_pass;
 mod report_export;

@@ -180,6 +180,12 @@ void i18n.use(initReactI18next).init({
     boundTo: 'A device that pairs with this code becomes {{name}}\'s, and the Pond knows it is {{name}} speaking. A phone that is already paired is linked by pairing it again with this code.',
     boundToNobody: 'A device that pairs with this code belongs to nobody. The Pond cannot tell who is speaking on it, and once the household has more than one member it treats them as a guest: nothing is remembered for them and nothing addressed to a member reaches it.',
     membersFailed: 'The household members could not be read, so this code can only be bound as the Pond decides. Reload this page to try again.',
+  }, memberPicture: {
+    add: 'Add picture', change: 'Change picture', remove: 'Remove picture', saving: 'Saving...',
+    addFor: 'Add a picture for {{name}}', changeFor: 'Change the picture for {{name}}',
+    removeFor: 'Remove the picture for {{name}}', choose: 'Choose a picture for {{name}}',
+    notYours: 'Only this person or the household\'s owner can change this picture.',
+    failed: 'The picture was not saved. Try a JPEG or PNG of up to 4 MB.',
   }, devices: {
     open: 'Open', notOpen: 'Not open',
   } } } },

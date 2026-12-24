@@ -4,6 +4,8 @@ import { Card, Row } from "./controls";
 import { HubIco } from "../../primitives/HubIco";
 import { api } from "../../../api/PondApiClient";
 import { openExternal } from "../../../api/followSignIn";
+import { MemberPicture, MemberPictureButtons } from "../../../household/MemberPicture";
+import { useMainMember } from "../../../household/memberPictures";
 import { useAppDispatch } from "../../../state/useAppContext";
 import type { Settings } from "../../../api/types";
 import type { Device } from "../../../api/types";
@@ -178,6 +180,7 @@ const ISSUES_URL = "https://github.com/jarida-io/goose-in-a-pond/issues";
 
 export function AccountDetail({ go }: AccountDetailProps) {
   const dispatch = useAppDispatch();
+  const { member, reload: reloadMember } = useMainMember();
   const [settings, setSettings] = useState<Partial<Settings>>({});
   const [devices, setDevices] = useState<Device[]>([]);
   const [loading, setLoading] = useState(true);
@@ -281,7 +284,7 @@ export function AccountDetail({ go }: AccountDetailProps) {
       {/* Profile hero */}
       <div className="acct-hero">
         <span className="acct-hero__avatar" aria-label={`Avatar for ${userName || "user"}`}>
-          {loading ? "…" : initials}
+          <MemberPicture member={member}>{loading ? "…" : initials}</MemberPicture>
         </span>
         <div>
           <div className="acct-hero__name" data-testid="acct-hero-name">
@@ -291,6 +294,7 @@ export function AccountDetail({ go }: AccountDetailProps) {
             {loading ? "" : `${homeName} · ${roomCount} ${roomCount === 1 ? "room" : "rooms"}`}
           </div>
         </div>
+        {member && <MemberPictureButtons member={member} onChanged={() => void reloadMember()} />}
         <span className="acct-hero__badge">On-device</span>
       </div>
 

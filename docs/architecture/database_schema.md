@@ -54,6 +54,7 @@ FK = enforced foreign key. Key columns, not full column lists; read the migratio
 | Table | Purpose | Key columns |
 |---|---|---|
 | `onboarding_state` | Singleton (`CHECK(id=1)`) holding the wizard's current `OnboardingStep` | `current_step` |
+| `profile_pictures` | One square JPEG per member who has a picture (migration 0126) | `profile_id`, `jpeg`, `version`, the hash of the bytes. Goes with the member |
 | `profiles` | Household members | `display_name`, `avatar_emoji`, `preferences` (JSON). Deleting a profile releases its sessions and expires its drafts and reminders (triggers `trg_profiles_delete_*`) |
 | `devices` | Paired clients and registered devices | `name`, `device_type`, `hostname`, `ip_address`, `capabilities` (JSON), `last_seen`, `room`, `profile_id` (FK, set null), `is_test` (a harness's device: no household notices, left out of the reliability report). `is_online` is stored but never read: `SqliteDeviceRegistry` derives it from `last_seen` within 300 s |
 | `pairing_codes` | Single-use pairing codes; only the SHA-256 hash is stored | `code_hash` (PK), `expires_at`, `consumed_at`, `profile_id` (FK, set null), `approved` (its phone passes the pairing lock), `is_test` |

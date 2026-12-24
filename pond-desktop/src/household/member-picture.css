@@ -1,0 +1,39 @@
+.member-picture {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.member-picture-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-1);
+}
+
+.member-picture-buttons__error {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--color-destructive-fg);
+}
+
+.household-face {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 64px;
+  height: 64px;
+  font-size: 36px;
+  line-height: 1;
+}
+
+.household-face--small {
+  display: inline-flex;
+  width: 1.6em;
+  height: 1.6em;
+  font-size: inherit;
+  vertical-align: middle;
+}

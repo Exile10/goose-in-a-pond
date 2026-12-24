@@ -2595,6 +2595,22 @@ export class PondApiClient {
     return this.get("/api/v1/profiles");
   }
 
+  /** Fetched here because the route needs the bearer token, which an `<img>` can't send. */
+  async getProfilePicture(profileId: string, version: string): Promise<Blob> {
+    const id = encodeURIComponent(profileId);
+    const res = await this.send("GET", `/api/v1/profiles/${id}/picture?v=${encodeURIComponent(version)}`);
+    return res.blob();
+  }
+
+  /** `image` is a JPEG, PNG or WebP in base64. 403 unless it is the caller's own, or the caller is the owner. */
+  setProfilePicture(profileId: string, image: string): Promise<{ picture: string }> {
+    return this.put(`/api/v1/profiles/${encodeURIComponent(profileId)}/picture`, { image });
+  }
+
+  removeProfilePicture(profileId: string): Promise<{ picture: null }> {
+    return this.del(`/api/v1/profiles/${encodeURIComponent(profileId)}/picture`);
+  }
+
   /** Owner-only; 409 if it would leave the household with no owner. */
   setProfileRole(
     profileId: string,

@@ -354,6 +354,9 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | GET | /profiles/{id} | token +onb | | One member |
 | DELETE | /profiles/{id} | token +onb | owner | Remove a member, report what went with them |
 | PUT | /profiles/{id}/role | token +onb | owner | Set a member's role; `owner` hands the main member's seat on |
+| GET | /profiles/{id}/picture | token +onb | | The member's picture |
+| PUT | /profiles/{id}/picture | token +onb | member | Set the member's picture; the owner may set anyone's |
+| DELETE | /profiles/{id}/picture | token +onb | member | Remove it; the owner may remove anyone's |
 | GET | /profiles/{id}/notes | token +onb | member | The member's own notes |
 | PUT | /profiles/{id}/notes/{key} | token +onb | member | Create or replace one of the member's notes |
 | DELETE | /profiles/{id}/notes/{key} | token +onb | member | Delete one of the member's notes |
@@ -1218,7 +1221,8 @@ A download or activation for a model whose engine this pond lacks is refused
 
 ## Profiles and session identity
 
-A profile is a household member: `Profile {id, display_name, avatar_emoji, preferences, role, guest_until, created_at, updated_at}`.
+A profile is a household member: `Profile {id, display_name, avatar_emoji, picture, preferences, role, guest_until, created_at, updated_at}`.
+`picture` is the version of the member's picture, or null when they have none.
 `role` is `owner`, `member`, `guest` or `developer`. The owner is the pairing lock's main member,
 and there is one: handing the seat on with `PUT /pairing/owner`, or naming another member `owner`
 with `PUT /profiles/{id}/role`, makes the old owner a `member`, and the server sets the roles to
@@ -1233,8 +1237,16 @@ nothing.
 | `GET /profiles/{id}` | | the profile, or `404` |
 | `DELETE /profiles/{id}` | | `{profile_id, display_name, deleted: {memories, face_embeddings, uber_accounts}, released: {sessions}, cleared_primary_profile}`; `403` unless the caller is the owner; `409` for the owner, who hands the seat on first |
 | `PUT /profiles/{id}/role` | `{role, guest_until?}` | the profile; `403` unless the caller is the owner; `409` to give the owner any other role |
+| `GET /profiles/{id}/picture?v={picture}` | | a 512 px square `image/jpeg`; `404` when they have none |
+| `PUT /profiles/{id}/picture` | `{image}`, a JPEG, PNG or WebP of up to 4 MB in base64 | `{picture}`, the new version; `403` unless the caller is the member or the owner; `413` when too large; `422` when it cannot be read |
+| `DELETE /profiles/{id}/picture` | | `{picture: null}`, also when there was none; `403` as above |
 
-Deleting a member removes their memories, face embeddings, Uber sign-in, notes and setup
+The Pond cuts a picture to its middle square and encodes it again, so nothing else in the file is
+kept, such as where a photo was taken. Screens may cache it for a month: put the version in the
+address, as `v`, so a new picture has a new one. `GET /devices/self` gives the caller's own version
+as `profile.picture`.
+
+Deleting a member removes their picture, memories, face embeddings, Uber sign-in, notes and setup
 interview, and releases their sessions (the conversation stays, unattributed). Household-scoped
 memories are untouched. If the member was `primary_profile_id`, it is cleared first.
 
@@ -1292,7 +1304,7 @@ itself must keep calling the heartbeat.
 
 | Route | Request | Response |
 |---|---|---|
-| `GET /devices/self` | | `{device_id, profile: {id, display_name} \| null}`; `404` when the request did not come from a paired device, `503` when attribution could not be read |
+| `GET /devices/self` | | `{device_id, profile: {id, display_name, picture} \| null}`; `404` when the request did not come from a paired device, `503` when attribution could not be read |
 | `POST /devices/{id}/push-token` | `{token, platform: "fcm" \| "apns" \| "expo"}` | `{ok}` |
 | `DELETE /devices/{id}/push-token` | | `{ok}` |
 | `GET /devices` | | `{devices: [...]}` |

@@ -5,6 +5,8 @@ import React from "react";
 import { HubIco } from "../primitives/HubIco";
 import { HP_PATHS } from "../primitives/icons";
 import { greetingForHour, useNow } from "../state/useNow";
+import { MemberPicture } from "../../household/MemberPicture";
+import type { HouseholdProfile } from "../../api/types";
 import "./home-status-bar.css";
 
 export interface HomeStatusBarProps {
@@ -20,6 +22,8 @@ export interface HomeStatusBarProps {
   hideTemp?: boolean;
   /** The name the pond knows, for the monogram. Empty string when it has none. */
   userName: string;
+  /** Who the pond belongs to, for their picture; null while unknown. */
+  member?: HouseholdProfile | null;
   /** The one-sentence line under the greeting -- weather and what's due, or quiet. */
   subtitle: string;
 }
@@ -31,6 +35,7 @@ export function HomeStatusBar({
   temp,
   hideTemp = false,
   userName,
+  member = null,
   subtitle,
 }: HomeStatusBarProps): React.ReactElement {
   // `useNow` re-ticks: a shelf panel is never reloaded, so a mount-time clock goes stale.
@@ -113,24 +118,23 @@ export function HomeStatusBar({
           </span>
         </div>
 
-        {/* Not a button: there is no profile screen behind it. And no user photo
-            exists anywhere in the pond -- a profile carries a display name and
-            an emoji, and emoji fail this package's build gate -- so a monogram
-            off the real name is the only honest avatar. The pattern already
-            ships in settings/Account.tsx. */}
+        {/* Not a button: there is no profile screen behind it. Without a picture, a monogram off
+            the real name, as in settings/Account.tsx. */}
         <span
           className="hbar__avatar"
           role="img"
           aria-label={name ? `Signed in as ${name}` : "No name set"}
         >
-          {monogram || (
-            <HubIco
-              d={HP_PATHS.person}
-              size={20}
-              color="var(--color-text-secondary)"
-              sw={1.9}
-            />
-          )}
+          <MemberPicture member={member}>
+            {monogram || (
+              <HubIco
+                d={HP_PATHS.person}
+                size={20}
+                color="var(--color-text-secondary)"
+                sw={1.9}
+              />
+            )}
+          </MemberPicture>
         </span>
       </div>
     </div>

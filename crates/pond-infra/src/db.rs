@@ -113,6 +113,7 @@ impl Database {
         "pairing_lock",
         "pairing_requests",
         "profile_interviews",
+        "profile_pictures",
         "profiles",
         // `0074_member_prompt_extras` let a row be one member's own (`profile_id` set), not just
         // the household's -- a factory reset must erase those, so the whole table goes with them

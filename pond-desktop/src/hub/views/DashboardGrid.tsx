@@ -16,6 +16,7 @@ import { SuggestionQueue } from "../primitives/SuggestionQueue";
 import { WeatherWidget } from "../primitives/WeatherWidget";
 import { HomeAlerts } from "./HomeAlerts";
 import { HomeComposer } from "./HomeComposer";
+import { useMainMember } from "../../household/memberPictures";
 import { HomeStatusBar } from "./HomeStatusBar";
 import { HomeControlsCard } from "./widgets/HomeControlsCard";
 import { MediaCard } from "./widgets/MediaCard";
@@ -62,6 +63,7 @@ export interface DashboardGridProps {
 
 export function DashboardGrid({ onNavigate, onTalk, sessionId, onAsk, variant = "hub" }: DashboardGridProps): ReactElement {
   const home = useHomeData();
+  const { member } = useMainMember();
   const now = useNow();
   const layout = useDashboardLayout();
 
@@ -166,6 +168,7 @@ export function DashboardGrid({ onNavigate, onTalk, sessionId, onAsk, variant = 
         temp={home.weatherEnabled ? home.weather.temp : null}
         hideTemp={weatherPlaced}
         userName={home.user}
+        member={member}
         subtitle={quietLine}
       />
 

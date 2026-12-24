@@ -793,6 +793,7 @@ pub fn api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
                 .delete(delete_profile_threshold_handler),
         )
         .merge(crate::me::routes())
+        .merge(crate::profile_pictures::routes())
         .merge(crate::browser::routes())
         .route("/faces/debug/pairwise", get(face_pairwise_debug))
         .route("/faces/debug/eval", get(face_eval_debug))
@@ -6531,7 +6532,11 @@ async fn device_self(
                 StatusCode::OK,
                 Json(json!({
                     "device_id": device_id,
-                    "profile": {"display_name": member.display_name, "id": member.id},
+                    "profile": {
+                        "display_name": member.display_name,
+                        "picture": crate::profile_pictures::versions(&state).await.get(&member.id),
+                        "id": member.id,
+                    },
                 })),
             ),
             // A member deleted mid-read (ON DELETE SET NULL): the device is now unclaimed.
@@ -10412,11 +10417,16 @@ async fn link_or_copy_blob(src: &std::path::Path, dest: &std::path::Path) -> any
 
 // ── Profile handlers ──────────────────────────────────────────────────────────
 
-fn profile_json(p: &pond_core::user_data::domain::profile::Profile) -> Value {
+/// `picture` is the version of the member's picture, or null.
+fn profile_json(
+    p: &pond_core::user_data::domain::profile::Profile,
+    picture: Option<&String>,
+) -> Value {
     json!({
         "id":           p.id,
         "display_name": p.display_name,
         "avatar_emoji": p.avatar_emoji,
+        "picture":      picture,
         "preferences":  p.preferences,
         "role":         p.role,
         "guest_until":  p.guest_until.map(|t| t.to_rfc3339()),
@@ -10434,7 +10444,11 @@ async fn list_profiles(
             Json(json!({"error": e.to_string()})),
         )
     })?;
-    let list: Vec<Value> = profiles.iter().map(profile_json).collect();
+    let pictures = crate::profile_pictures::versions(&state).await;
+    let list: Vec<Value> = profiles
+        .iter()
+        .map(|p| profile_json(p, pictures.get(&p.id)))
+        .collect();
     Ok(Json(json!({ "profiles": list })))
 }
 
@@ -10454,7 +10468,7 @@ async fn create_profile(
             Json(json!({"error": e.to_string()})),
         )
     })?;
-    Ok((StatusCode::CREATED, Json(profile_json(&profile))))
+    Ok((StatusCode::CREATED, Json(profile_json(&profile, None))))
 }
 
 async fn get_profile(
@@ -10468,7 +10482,10 @@ async fn get_profile(
         )
     })?;
     match profile {
-        Some(p) => Ok(Json(profile_json(&p))),
+        Some(p) => {
+            let pictures = crate::profile_pictures::versions(&state).await;
+            Ok(Json(profile_json(&p, pictures.get(&p.id))))
+        }
         None => Err((
             StatusCode::NOT_FOUND,
             Json(json!({"error": "profile not found"})),
@@ -10744,7 +10761,8 @@ async fn set_profile_role(
                     Json(json!({"error": "the new owner could not be read back"})),
                 )
             })?;
-        return Ok(Json(profile_json(&seated)));
+        let pictures = crate::profile_pictures::versions(&state).await;
+        return Ok(Json(profile_json(&seated, pictures.get(&id))));
     }
     if target_is_owner {
         return Err((
@@ -10766,11 +10784,12 @@ async fn set_profile_role(
                 Json(json!({"error": e.to_string()})),
             )
         })?;
-    Ok(Json(profile_json(&updated)))
+    let pictures = crate::profile_pictures::versions(&state).await;
+    Ok(Json(profile_json(&updated, pictures.get(&id))))
 }
 
 /// Owner-only gate shared by the three guest-device-access handlers below.
-async fn require_household_role_manager(
+pub(crate) async fn require_household_role_manager(
     state: &Arc<AppState>,
     principal: Option<&axum::Extension<pond_core::security::ports::policy::Principal>>,
 ) -> Result<(), (StatusCode, Json<Value>)> {
@@ -10788,7 +10807,7 @@ async fn require_household_role_manager(
     Ok(())
 }
 
-async fn require_profile_exists(
+pub(crate) async fn require_profile_exists(
     state: &Arc<AppState>,
     id: &str,
 ) -> Result<(), (StatusCode, Json<Value>)> {

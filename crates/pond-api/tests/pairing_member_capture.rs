@@ -573,12 +573,12 @@ async fn a_phone_paired_with_a_members_code_reads_that_member_back() {
     );
     assert_eq!(body["profile"]["id"], liz, "body: {body}");
     assert_eq!(body["profile"]["display_name"], "Liz", "body: {body}");
-    // Only what a greeting needs: no preferences, no avatar.
+    // Only what a greeting needs: no preferences, no role.
     let profile = body["profile"].as_object().expect("profile is an object");
     assert_eq!(
         profile.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["display_name", "id"],
-        "`/devices/self` returns the member's id and name and nothing else; body: {body}"
+        ["display_name", "id", "picture"],
+        "`/devices/self` returns the member's id, name and picture and nothing else; body: {body}"
     );
 }
 

@@ -27,4 +27,12 @@ pub trait ProfileRepository: Send + Sync {
     /// whoever holds the pairing lock's main member seat. Errs, changing nothing, for no such profile.
     async fn hand_ownership_to(&self, profile_id: &str) -> Result<()>;
     async fn delete(&self, profile_id: &str) -> Result<()>;
+
+    /// The member's picture as a JPEG; `None` when they have none.
+    async fn picture(&self, profile_id: &str) -> Result<Option<Vec<u8>>>;
+    /// Replaces the member's picture. `version` names these bytes.
+    async fn set_picture(&self, profile_id: &str, jpeg: &[u8], version: &str) -> Result<()>;
+    async fn remove_picture(&self, profile_id: &str) -> Result<()>;
+    /// The version of each picture there is, by member.
+    async fn picture_versions(&self) -> Result<HashMap<String, String>>;
 }
