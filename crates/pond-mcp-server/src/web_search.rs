@@ -1677,7 +1677,16 @@ fn context_copy(question: &str, context: &LlmContext, reach: Reach) -> Option<Co
         .collect();
 
     let limits = selection_limits(context.page_count(), reach);
-    let header = format!("Web results for: {}\n{WEB_TEXT_NOTICE}", echo(question));
+    let mut read: Vec<&str> = Vec::new();
+    for source in &context.sources {
+        read.extend(hit_texts(&source.hit));
+        read.extend(source.snippets.iter().map(String::as_str));
+    }
+    for place in &context.places {
+        read.extend([place.name.as_str(), address(&place.url)]);
+        read.extend(place.snippets.iter().map(String::as_str));
+    }
+    let header = copy_header(question, &read);
     let mut used = header.len();
     let mut out = header;
     let mut domains: Vec<String> = Vec::new();
@@ -2162,7 +2171,9 @@ fn model_copy_quoting(
         ranked.iter().map(|r| r.index).collect()
     };
 
-    let header = format!("Web results for: {}\n{WEB_TEXT_NOTICE}", echo(question));
+    let mut all_read: Vec<&str> = hits.iter().flat_map(hit_texts).collect();
+    all_read.extend(pages.iter().flatten().flatten().map(String::as_str));
+    let header = copy_header(question, &all_read);
     let mut chosen = choose_passages(
         &order,
         &texts,
@@ -2313,8 +2324,56 @@ fn source_line(hit: &WebHit) -> String {
     }
 }
 
+/// A page's address without its query, which often only repeats the question.
+fn address(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
+fn hit_texts(hit: &WebHit) -> impl Iterator<Item = &str> {
+    [
+        hit.title.as_str(),
+        address(&hit.url),
+        hit.description.as_str(),
+    ]
+    .into_iter()
+    .chain(hit.extra_snippets.iter().map(String::as_str))
+}
+
+/// The lines above the quoted text: the question, and whether everything `read` leaves out a name
+/// in it. A page about a similar name answers the rest of the question, so the model takes its
+/// facts for the asked one's unless told.
+fn copy_header(question: &str, read: &[&str]) -> String {
+    let missing = passages::unmentioned_names(question, read);
+    let note = match missing.as_slice() {
+        [] => String::new(),
+        [name] => format!(
+            "The text read from these results does not mention \"{name}\". A fact about a similar \
+             name is not an answer about it. If nothing below answers, say these results did not \
+             show it and check the name.\n"
+        ),
+        names => format!(
+            "The text read from these results does not mention \"{}\". A fact about a similar name \
+             is not an answer about them. If nothing below answers, say these results did not show \
+             them and check the names.\n",
+            names.join("\" or \"")
+        ),
+    };
+    if !missing.is_empty() {
+        tracing::info!(
+            target: "giap::trace",
+            kind = "web_search_names_missing",
+            names = missing.len(),
+            "no web result held a name in the question; the model was told"
+        );
+    }
+    format!(
+        "Web results for: {}\n{note}{WEB_TEXT_NOTICE}",
+        echo(question)
+    )
+}
+
 /// The question as one line within its echo budget.
-fn echo(question: &str) -> String {
+pub(crate) fn echo(question: &str) -> String {
     passages::clip(
         &defang(&question.split_whitespace().collect::<Vec<_>>().join(" ")),
         MAX_QUESTION_ECHO_BYTES,
@@ -3920,6 +3979,41 @@ mod tests {
             flat.iter().all(|p| p.len() <= MAX_PASSAGE_BYTES + 12),
             "{flat:?}"
         );
+    }
+
+    /// A distance for Ndiru was read out as Ndenderu's.
+    #[test]
+    fn both_copies_say_which_name_no_result_holds() {
+        const NOTE: &str =
+            "The text read from these results does not mention \"Ndenderu\". A fact about a \
+             similar name is not an answer about it. If nothing below answers, say these results \
+             did not show it and check the name.";
+        const QUESTION: &str = "distance between Ndenderu and Kisumu";
+        let hit = WebHit {
+            title: "Ndiru to Kisumu".into(),
+            url: "https://distancesfrom.com/ke/x?q=Ndenderu".into(),
+            description: "Distance from Ndiru to Kisumu is 169 km by road.".into(),
+            ..Default::default()
+        };
+        let page = vec![Some(vec![hit.description.clone()])];
+        let context = LlmContext {
+            sources: vec![ContextSource {
+                hit: hit.clone(),
+                snippets: vec![hit.description.clone()],
+                news: false,
+            }],
+            ..Default::default()
+        };
+        for copy in [
+            model_copy(QUESTION, std::slice::from_ref(&hit), &page).unwrap(),
+            context_copy(QUESTION, &context, TURN_REACH).unwrap().text,
+        ] {
+            let lines: Vec<&str> = copy.lines().collect();
+            assert_eq!(&lines[1..3], [NOTE, WEB_TEXT_NOTICE], "{copy}");
+            assert!(copy.contains("169 km"), "{copy}");
+        }
+        let held = model_copy("distance between Ndiru and Kisumu", &[hit], &page).unwrap();
+        assert_eq!(held.lines().nth(1), Some(WEB_TEXT_NOTICE), "{held}");
     }
 
     #[test]

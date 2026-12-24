@@ -1,6 +1,7 @@
 //! Knowledge MCP server: Wikipedia lookup, plus the Wolfram tool from [`crate::wolfram`], web
 //! search from [`crate::web_search`] and page reads from [`crate::web_page`].
 
+use pond_core::shared::services::passages::same_words;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
@@ -135,7 +136,7 @@ verbatim.")]
                 );
                 self.search_and_fetch_best(&topic)
                     .await
-                    .map(|text| knowledge_result(&topic, text))
+                    .map(|text| nearest_result(&topic, text))
             }
             Err(WikiFetchError::Mcp(e)) => Err(e),
         }
@@ -194,6 +195,30 @@ fn knowledge_result(topic: &str, text: String) -> CallToolResult {
         Some(card) => crate::format::with_card(text, "knowledge", &card),
         None => CallToolResult::success(vec![ContentBlock::text(text)]),
     }
+}
+
+/// The article a search found for a `topic` that no article is titled. The model is told it is only
+/// the nearest: without that it described Stanley Asimov to someone asking after a president.
+fn nearest_result(topic: &str, text: String) -> CallToolResult {
+    let Some(card) = knowledge_card(topic, &text) else {
+        return knowledge_result(topic, text);
+    };
+    let title = card["title"].as_str().unwrap_or_default();
+    if same_words(title, topic) {
+        return knowledge_result(topic, text);
+    }
+    tracing::info!(
+        target: "giap::trace",
+        kind = "wikipedia_nearest",
+        "no article has the title asked for; the nearest was given and named as that"
+    );
+    let asked = crate::web_search::echo(topic);
+    let told = format!(
+        "No article is titled \"{asked}\". The closest search match is \"{title}\", below. If that \
+         is not what was asked about, it is not the answer: try another title or tool, or ask \
+         what was meant.\n\n{text}"
+    );
+    crate::format::with_card(told, "knowledge", &card)
 }
 
 fn knowledge_card(topic: &str, text: &str) -> Option<serde_json::Value> {
@@ -560,6 +585,56 @@ mod tests {
 
     fn test_server() -> KnowledgeMcpServer {
         KnowledgeMcpServer::new(reqwest::Client::new())
+    }
+
+    fn blocks(result: &CallToolResult) -> Vec<String> {
+        let value = serde_json::to_value(result).unwrap();
+        value["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["text"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    const ASIMOV: &str = "# Stanley Asimov\n\nStanley Asimov was an American journalist.\n\n\
+                          Source: https://en.wikipedia.org/wiki/Stanley_Asimov";
+
+    #[test]
+    fn an_article_the_search_found_is_named_as_only_the_nearest() {
+        let told = blocks(&nearest_result("Stanley Russian president", ASIMOV.into()));
+        assert!(
+            told[0].starts_with(
+                "No article is titled \"Stanley Russian president\". The closest search match is \
+                 \"Stanley Asimov\", below."
+            ),
+            "{}",
+            told[0]
+        );
+        assert!(told[0].ends_with(ASIMOV), "{}", told[0]);
+        let plain = blocks(&knowledge_result(
+            "Stanley Russian president",
+            ASIMOV.into(),
+        ));
+        assert_eq!(told[1], plain[1], "the screen's card is the article's own");
+    }
+
+    #[test]
+    fn the_same_title_and_a_miss_are_given_as_they_were() {
+        for (topic, text) in [
+            ("stanley asimov!", ASIMOV),
+            (
+                "ngugi wa thiong'o",
+                "# Ng\u{169}g\u{129} wa Thiong'o\n\nA Kenyan writer.\n\n\
+                 Source: https://en.wikipedia.org/wiki/Ngugi",
+            ),
+            ("Stan", "I found no Wikipedia articles for 'Stan'."),
+        ] {
+            assert_eq!(
+                blocks(&nearest_result(topic, text.into())),
+                blocks(&knowledge_result(topic, text.into()))
+            );
+        }
     }
 
     #[test]
