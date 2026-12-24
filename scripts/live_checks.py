@@ -11,6 +11,7 @@ where every lookup returns None -- a check that passes because the request
 failed reports the opposite of the truth.
 """
 
+import base64
 import json
 import os
 import re
@@ -19,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 # What the egress gate says when it refuses a weather call: an open-meteo host, named as the
 # destination of the refused request.
@@ -514,6 +516,59 @@ def section_legacy_rows(jerry):
                 still_shared == 1,
                 "this is the whole point of Household being a positive classification",
             )
+
+
+def _tall_png(width, height):
+    """A plain PNG, taller than it is wide, so what comes back shows whether it was cut."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = (b"\0" + b"\xc8\x32\x32" * width) * height
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows))
+            + chunk(b"IEND", b""))
+
+
+def _picture_bytes(member, version):
+    """The picture as sent: `call` reads every answer as text. Returns (status and type, bytes)."""
+    with tempfile.NamedTemporaryFile() as kept:
+        seen = subprocess.run(
+            ["curl", "-s", "-o", kept.name, "-w", "%{http_code} %{content_type}",
+             "http://127.0.0.1:%s/api/v1/profiles/%s/picture?v=%s" % (api_port(), member, version)],
+            capture_output=True, text=True).stdout
+        return seen, kept.read()
+
+
+def section_profile_pictures(jerry):
+    """Leaves Jerry with a picture, for the restart pass."""
+    print("\n=== a member's picture ===")
+    if not jerry or not OWNER_TOKEN:
+        return
+    path = "/api/v1/profiles/%s/picture" % jerry
+    code, body = call("GET", path)
+    expect("a member starts with no picture", code, 404, body)
+    code, body = call("PUT", path, {"image": "bm90IGEgcGljdHVyZQ=="}, token=OWNER_TOKEN)
+    expect("what is not a picture is refused", code, 422, body)
+    image = base64.b64encode(_tall_png(40, 90)).decode()
+    code, body = call("PUT", path, {"image": image}, token=OWNER_TOKEN)
+    if not expect("the member's phone sets one", code, 200, body,
+                  ("and is told its version", lambda b: bool(b.get("picture")))):
+        return
+    seen, sent = _picture_bytes(jerry, body["picture"])
+    check("a screen reads it back as a JPEG", seen == "200 image/jpeg" and sent[:2] == b"\xff\xd8",
+          "%s, %d bytes" % (seen, len(sent)))
+
+
+def section_profile_pictures_after_restart():
+    print("\n=== a member's picture survived the restart ===")
+    code, body = call("GET", "/api/v1/profiles")
+    if not expect("people are listed after a restart", code, 200, body):
+        return
+    pictured = [p for p in body["profiles"] if p.get("picture")]
+    check("one of them still has a picture", len(pictured) == 1, str(body["profiles"]))
+    for person in pictured:
+        seen, _ = _picture_bytes(person["id"], person["picture"])
+        check("and it is still served", seen == "200 image/jpeg", seen)
 
 
 def section_secret_store():
@@ -2470,6 +2525,7 @@ def main():
     """
     if len(sys.argv) > 1 and sys.argv[1] == "restart":
         section_secret_store_after_restart()
+        section_profile_pictures_after_restart()
         section_web_search_after_restart()
         section_network_mode_after_restart()
         section_audio_devices_after_restart()
@@ -2483,6 +2539,7 @@ def main():
         section_schema()
         jerry, liz = section_identity()
         section_deletion(jerry, liz)
+        section_profile_pictures(jerry)
         section_legacy_rows(jerry)
         section_secret_store()
         _wait_for_embedder(60)
