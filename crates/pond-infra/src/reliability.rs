@@ -36,7 +36,9 @@ pub async fn report(
         .await
         .context("reading what became of notices")?;
 
-    // A reply is any assistant message stored after the person's, in the same conversation.
+    // A reply is any assistant message stored after the person's, in the same conversation. One the
+    // person cut before it was answered did not go without a reply; one the pond's own stop dropped
+    // did, and carries no such mark.
     let turns = sqlx::query(
         "SELECT COUNT(*) AS asked, \
                 COALESCE(SUM(EXISTS (SELECT 1 FROM session_messages a \
@@ -44,6 +46,9 @@ pub async fn report(
                                        AND a.rowid > m.rowid)), 0) AS answered \
          FROM session_messages m JOIN sessions s ON s.id = m.session_id \
          WHERE m.role = 'user' AND m.created_at >= ? AND s.id NOT LIKE 'sched-%' \
+           AND NOT CASE WHEN json_valid(m.note_json) \
+                        THEN COALESCE(json_extract(m.note_json, '$.interrupted'), 0) \
+                        ELSE 0 END \
            AND (s.surface_device_id IS NULL \
                 OR s.surface_device_id NOT IN (SELECT id FROM devices WHERE is_test = 1))",
     )
@@ -186,6 +191,21 @@ mod tests {
             .await
             .unwrap();
         }
+        for (id, note) in [
+            ("m4", r#"{"interrupted":true}"#),
+            ("m5", "not json"),
+            ("m6", r#"{"spoken":true}"#),
+        ] {
+            sqlx::query(
+                "INSERT INTO session_messages (id, session_id, role, content, created_at, note_json) \
+                 VALUES (?, 's1', 'user', 'x', datetime('now'), ?)",
+            )
+            .bind(id)
+            .bind(note)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
         sqlx::query("INSERT INTO event_log (source, message, metadata) VALUES ('giap::trace', 'stop', '{\"kind\":\"shutdown\"}')")
             .execute(&db.logs)
             .await
@@ -205,7 +225,11 @@ mod tests {
             (2, 1, 1),
             "the harness's notice is left out"
         );
-        assert_eq!((report.turns.asked, report.turns.answered), (2, 1));
+        assert_eq!(
+            (report.turns.asked, report.turns.answered),
+            (4, 1),
+            "only the request the person cut is not counted as left without a reply"
+        );
         assert_eq!(
             (
                 report.phones.paired,

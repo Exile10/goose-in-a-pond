@@ -1118,6 +1118,8 @@ A message may carry `note`, which is stored with it and never derived from its w
 |---|---|---|
 | `from` | `{kind, label, ref_id?}`; `kind` is `schedule`, `reminder`, `task`, `lookup`, `watch`, `heartbeat` or `suggestion` | What produced a message the pond wrote by itself |
 | `receipts` | `[{kind, outcome: "set" \| "not_set", what, id?, reason?}]`; `kind` is `reminder`, `todo`, `timer`, `schedule`, `watch`, `task` or `standing` | What the turn's tools set, and what they did not, as the tools reported it |
+| `interrupted` | `true`, absent otherwise | A spoken turn was ended before its reply was heard out. It is on the reply, which holds what had been written, or on the request when nothing had been said. A request the pond's own stop left without a word does not carry it |
+| `spoken` | `true`, absent otherwise | The request was spoken to the pond itself, so its text is the transcriber's; it is not answered again after a restart |
 | `suggestion` | `{noticed, action, prompt, state: "open" \| "done" \| "dismissed", suggestion_id?}` | An offer: what Goose noticed, the button's words, and what taking it asks |
 
 A live turn's `tool_result` frame carries the same entry as `receipt`. A reply that says something

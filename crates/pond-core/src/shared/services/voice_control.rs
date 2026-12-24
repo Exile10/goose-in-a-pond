@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, watch};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlCommand {
-    /// Stop speaking and end the turn in flight, persisting nothing. Ignored outside a turn.
+    /// Stop speaking and end the turn in flight, kept as interrupted. Ignored outside a turn.
     Interrupt,
     /// End the session: abandon any turn in flight, release the microphone, exit 0.
     Stop,
@@ -51,13 +51,15 @@ pub enum StopReason {
     Requested,
     /// Stdin closed while it carried only commands.
     StdinEof,
+    /// The pond itself is stopping, for a restart or an update; nobody asked for quiet.
+    Shutdown,
 }
 
 impl StopReason {
     /// The NDJSON `exit` reason.
     pub fn as_exit_reason(self) -> &'static str {
         match self {
-            Self::Requested => "stopped",
+            Self::Requested | Self::Shutdown => "stopped",
             Self::StdinEof => "stdin_eof",
         }
     }
@@ -275,6 +277,7 @@ mod tests {
     fn exit_reasons_match_the_ndjson_contract() {
         assert_eq!(StopReason::Requested.as_exit_reason(), "stopped");
         assert_eq!(StopReason::StdinEof.as_exit_reason(), "stdin_eof");
+        assert_eq!(StopReason::Shutdown.as_exit_reason(), "stopped");
     }
 
     #[tokio::test]

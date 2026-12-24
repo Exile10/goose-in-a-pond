@@ -13,6 +13,11 @@ describe("readNote", () => {
     expect(note?.suggestion?.state).toBe("open");
   });
 
+  it("keeps a note that only says the turn was interrupted", () => {
+    expect(readNote({ interrupted: true })).toEqual({ interrupted: true });
+    expect(readNote({ interrupted: "yes" })).toBeUndefined();
+  });
+
   it("drops what it does not know instead of throwing", () => {
     expect(readNote(null)).toBeUndefined();
     expect(readNote({ from: { kind: "bogus", label: "x" }, receipts: [{ kind: "reminder", outcome: "maybe", what: "x" }], suggestion: { noticed: "a" } })).toBeUndefined();

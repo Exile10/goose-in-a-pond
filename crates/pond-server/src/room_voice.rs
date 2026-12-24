@@ -618,6 +618,16 @@ impl Inner {
         }
         let _ = self.events.send(RoomEvent::Loop(event.clone()));
     }
+
+    /// Whether somebody switched the room off or the pond is going down under it: a request cut by
+    /// the second is one the pond dropped, not one the person did.
+    fn why_switched_off(&self) -> StopReason {
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            StopReason::Shutdown
+        } else {
+            StopReason::Requested
+        }
+    }
 }
 
 async fn supervise(inner: Arc<Inner>) {
@@ -911,7 +921,7 @@ async fn run_once(
         tokio::select! {
             result = &mut run => Ran::Ended(result),
             () = switched_off(enabled) => {
-                control.stop(StopReason::Requested);
+                control.stop(inner.why_switched_off());
                 let _ = tokio::time::timeout(Duration::from_secs(10), &mut run).await;
                 Ran::Stopped
             }
@@ -1163,7 +1173,9 @@ mod tests {
         let off = room.set_enabled(false).await;
         assert!(!off.enabled);
         assert_eq!(off.state, RoomState::Off);
+        assert_eq!(room.inner.why_switched_off(), StopReason::Requested);
         room.shutdown().await;
+        assert_eq!(room.inner.why_switched_off(), StopReason::Shutdown);
     }
 
     #[tokio::test]

@@ -1078,6 +1078,36 @@ describe("Chat history, a result the pond did not keep", () => {
   });
 });
 
+describe("Chat history, a turn that failed after its tools ran", () => {
+  it("shows what was set under the question, though Goose wrote nothing", async () => {
+    vi.mocked(api.getSessionMessages).mockResolvedValue([
+      userRow({ content: "remind me to get glue" }),
+      {
+        id: "a1", session_id: "sess-1", role: "assistant", content: "", created_at: "",
+        note: { receipts: [{ kind: "reminder", outcome: "set", what: "Get glue" }] },
+      },
+    ] as never);
+    await openSession("sess-1");
+    render(<Chat />);
+
+    expect(await screen.findByText("remind me to get glue")).toBeTruthy();
+    expect(document.querySelectorAll(".ch-row--goose")).toHaveLength(1);
+    expect(screen.getByText(/Get glue/)).toBeTruthy();
+  });
+
+  it("draws nothing for an empty reply with no note", async () => {
+    vi.mocked(api.getSessionMessages).mockResolvedValue([
+      userRow({ content: "remind me to get glue" }),
+      { id: "a1", session_id: "sess-1", role: "assistant", content: "", created_at: "" },
+    ] as never);
+    await openSession("sess-1");
+    render(<Chat />);
+
+    expect(await screen.findByText("remind me to get glue")).toBeTruthy();
+    expect(document.querySelector(".ch-row--goose")).toBeNull();
+  });
+});
+
 describe("Chat: waiting for the pond", () => {
   it("shows the waiting line, then the answer once the wait ends", async () => {
     let release!: () => void;

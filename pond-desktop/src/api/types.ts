@@ -1701,6 +1701,8 @@ export interface MessageNote {
   from?: { kind: NoteFromKind; label: string; ref_id?: string };
   receipts?: NoteReceipt[];
   suggestion?: NoteSuggestion;
+  /** The turn was ended before its reply was heard out. */
+  interrupted?: boolean;
 }
 
 export interface OfferAnswer {

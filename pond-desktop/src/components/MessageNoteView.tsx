@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { AlertTriangle, Check, Loader2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { api } from "../api/PondApiClient";
 import { ApiError } from "../api/types";
 import type { MessageNote, NoteReceipt } from "../api/types";
@@ -10,6 +11,13 @@ import { OFFER_CLOSED_LABEL, fromLine, receiptLine } from "../state/messageNote"
 export function NoteFromLine({ note }: { note: MessageNote | undefined }) {
   if (!note?.from) return null;
   return <p className="msg-note__from">{fromLine(note.from)}</p>;
+}
+
+/** Under a message whose turn was cut short: a reply not heard out, or a request with none. */
+export function InterruptedLine({ note, answered }: { note: MessageNote | undefined; answered: boolean }) {
+  const { t } = useTranslation();
+  if (!note?.interrupted) return null;
+  return <p className="msg-note__from">{t(answered ? "chat.interrupted" : "chat.interruptedUnanswered")}</p>;
 }
 
 function Chip({ receipt }: { receipt: NoteReceipt }) {

@@ -55,7 +55,9 @@ export function readNote(raw: unknown): MessageNote | undefined {
     };
   }
 
-  return note.from || note.receipts || note.suggestion ? note : undefined;
+  if (n.interrupted === true) note.interrupted = true;
+
+  return note.from || note.receipts || note.suggestion || note.interrupted ? note : undefined;
 }
 
 /** One chip per call: the same receipt arriving twice, as a replayed frame would, shows once. */

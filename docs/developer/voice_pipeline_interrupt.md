@@ -19,16 +19,40 @@ tokio::select! {
 ```
 
 `biased` puts the finished turn first, so a turn that completed in the same tick as a stop or an
-interrupt is persisted rather than abandoned. Nothing is persisted until the turn task returns
-normally (`finalize_confirmed_turn`), so every early end leaves no half-turn in history and sends
-no `turn_complete`.
+interrupt is saved as finished.
+
+## What is kept
+
+The confirmed request is saved before its reply is awaited (`keep_request`, after the `thinking`
+state). A turn that finishes adds its reply under it (`finalize_confirmed_turn`) and sends
+`turn_complete`. A turn that ends early sends none, and `keep_cut_turn` saves what there was, with
+`interrupted` in the message's note:
+
+| What had happened | What is stored |
+|---|---|
+| Goose had written something, or a tool had set something | The request, then the reply as far as it was written, marked |
+| Nothing yet | The request alone, marked |
+| Nothing yet, and the pond itself was stopping (`StopReason::Shutdown`) | The request alone, not marked: the pond dropped it, so `pond-server reliability` counts it as left without a reply |
+| The engine failed | The request, not marked, as for a typed message; and, when a tool had already set or failed to set something, an empty reply under it that holds only that, which the chat shows as chips |
+
+The stored reply is what was written, which can be more than was heard aloud. A turn ended by the
+desktop or by the wake-word detector is asked to stop and has `REPLY_ENDS_WITHIN` (500 ms) to hand
+back its text before it is cancelled. If the database was too busy to save the request, or to make
+its session on the first turn, within `REQUEST_SAVED_WITHIN` (250 ms), the turn's end tries once
+more. The chat shows "Interrupted" under a marked message.
+
+After a restart the pond answers again a message a stop left without a reply (`answer_cut_turns`).
+It leaves alone a marked one, and any spoken to the voice loop (`spoken` in its note): only the
+transcriber's guess at those words is stored, not the recording Goose heard.
+
+## How a turn can end
 
 | Way it ends | Trigger | What follows |
 |---|---|---|
-| Wake word | `WhisperKeywordDetector` fires during the turn | Turn abandoned; the new speech is captured (wake-word clip plus the rest of the sentence) and becomes the next request |
+| Wake word | `WhisperKeywordDetector` fires during the turn | Turn ends; the new speech is captured (wake-word clip plus the rest of the sentence) and becomes the next request |
 | Talking over the reply (barge-in) | Mic level above 0.15 RMS for three 100 ms windows while audio is playing | Turn ends; capture starts from 200 ms before the user began talking, and that becomes the next request |
-| `{"cmd":"interrupt"}` (desktop Interrupt button) | `VoiceControl::interrupt` | Turn abandoned; back to waiting for the wake word, nothing recorded |
-| `{"cmd":"stop"}` or stdin EOF | `VoiceControl::stop` | Turn abandoned; session ends with `exit: stopped` or `stdin_eof` |
+| `{"cmd":"interrupt"}` (desktop Interrupt button) | `VoiceControl::interrupt` | Turn ends; back to waiting for the wake word, nothing recorded |
+| `{"cmd":"stop"}` or stdin EOF | `VoiceControl::stop` | Turn ends; session ends with `exit: stopped` or `stdin_eof` |
 
 The commands exist only under `--json-events` ([desktop contract](voice-desktop-child-process.md)).
 
@@ -73,8 +97,8 @@ a sample that a turn takes the bus from.
   `sink.stop()`.
 - Audio whose generation is older than the current one is dropped at the next poll, which covers a
   cancel raised just before a new turn cleared the flag.
-- `stop_thinking_tone()` ends the working tone; `abandon_turn` also aborts the turn task, which
-  drops Goose's stream within a token.
+- `stop_thinking_tone()` ends the working tone; `end_turn` also ends the turn task, which drops
+  Goose's stream within a token.
 
 ## Speculative replies
 
@@ -82,7 +106,7 @@ On follow-up turns the capture starts a transcription at the first silent frame,
 silence confirms the end of speech, and `listen_with_speculative_chat` starts a reply from it. If
 speech resumes, the job is aborted and silenced (`SpeculativeSignal::Invalidated`). If the final
 transcript differs from the speculative one, the speculative reply is aborted and a fresh turn
-runs, so there is still one persisted turn per request.
+runs, so there is still one persisted turn per request, and nothing of a discarded reply is kept.
 
 ## Response time
 

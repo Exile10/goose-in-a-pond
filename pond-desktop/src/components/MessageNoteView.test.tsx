@@ -4,7 +4,8 @@ import { api } from "../api/PondApiClient";
 import { ApiError } from "../api/types";
 import type { MessageNote } from "../api/types";
 import * as store from "../state/chatRunStore";
-import { NoteFromLine, ReceiptChips, SuggestionOffer } from "./MessageNoteView";
+import "../i18n";
+import { InterruptedLine, NoteFromLine, ReceiptChips, SuggestionOffer } from "./MessageNoteView";
 
 vi.mock("../api/PondApiClient", () => ({ api: { answerOffer: vi.fn() } }));
 vi.mock("../state/chatRunStore", () => ({ openSession: vi.fn(), patchMessage: vi.fn(), sendTurn: vi.fn() }));
@@ -31,6 +32,15 @@ describe("the note views", () => {
     expect(screen.getByText("Set: call Sam")).toBeTruthy();
     expect(screen.getByText("Not set: 10 minutes")).toBeTruthy();
     expect(screen.getByText("No time was given")).toBeTruthy();
+  });
+
+  it("says a turn was interrupted, and whether Goose had answered", () => {
+    const { container, rerender } = render(<InterruptedLine note={{ interrupted: true }} answered />);
+    expect(container.textContent).toBe("Interrupted");
+    rerender(<InterruptedLine note={{ interrupted: true }} answered={false} />);
+    expect(container.textContent).toBe("Interrupted before Goose answered");
+    rerender(<InterruptedLine note={{}} answered />);
+    expect(container.innerHTML).toBe("");
   });
 
   it("shows nothing without a note", () => {

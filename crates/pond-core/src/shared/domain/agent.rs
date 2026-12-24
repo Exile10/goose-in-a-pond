@@ -390,7 +390,7 @@ pub enum WorkflowEvent {
     AudioLevel { rms: f32 },
     /// The wake word was heard; `who` is the member Voice Match recognised, if any.
     Wake { who: Option<VoiceSpeaker> },
-    /// The turn in flight was ended early, persisting nothing.
+    /// The turn in flight was ended early; what there was of it is kept, marked interrupted.
     Interrupt { why: InterruptReason },
     /// The turn waits before its reply can start; `message` is for the household.
     Waiting { reason: TurnWait, message: String },

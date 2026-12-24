@@ -23,8 +23,8 @@ session is active; it only relays events and writes two commands.
 
 Capture, recognition, inference and speech in one process cross no transport boundary
 (cpal -> whisper-rs -> GooseAdapter -> Kokoro -> rodio). Cancellation is a `tokio::select!` over
-the turn, and a turn is persisted once, only when it completes (`persist_confirmed_turn` in
-`ChatService`). An HTTP pipeline per turn would have to rebuild all three across process hops.
+the turn, and a turn is persisted once, whether it completes or is cut short
+([what is kept](voice_pipeline_interrupt.md#what-is-kept)). An HTTP pipeline per turn would have to rebuild all three across process hops.
 
 ## Components
 
@@ -84,10 +84,10 @@ enforces it.
 
 Read only under `--json-events`; the terminal `chat` keeps Ctrl-C.
 
-- `interrupt` ends the turn in flight: speech stops, the agent stream is aborted, nothing is
-  persisted and no `turn_complete` is sent. The child goes back to waiting for the wake word
+- `interrupt` ends the turn in flight: speech stops, the agent stream is dropped, what was said is
+  kept as interrupted and no `turn_complete` is sent. The child goes back to waiting for the wake word
   (`state: wait`). An interrupt that arrives between turns is dropped, not saved for the next.
-- `stop` ends the session from any state: a turn in flight is abandoned like an interrupt, a
+- `stop` ends the session from any state: a turn in flight is ended like an interrupt, a
   wake-word wait or a recording is cancelled and releases the mic, and the child emits
   `exit: stopped` and exits 0. A turn that already finished is persisted first; a stop that lands
   during a persist or a farewell waits for it.
@@ -159,9 +159,11 @@ macOS:
    (the orb leaves the connecting state).
 3. Say the wake word; confirm the ping, the live transcript, the spoken reply, and the turn in the
    chat sidebar under the voice session id.
-4. Talk over a reply: speech stops within about a second, the cut-off reply is not in the chat
-   history, and what you said is answered. Then press Interrupt mid-reply: speech stops, the orb
-   returns to the wake word, and the cut-off turn is not in the history.
+4. Talk over a reply: speech stops within about a second, the cut-off reply is in the chat history
+   as far as it was written with "Interrupted" under it, and what you said is answered. Then press
+   Interrupt mid-reply: speech stops, the orb returns to the wake word, and that turn is in the
+   history marked the same way. Interrupt before Goose has written anything: the request alone is
+   there, with "Interrupted before Goose answered".
 5. Press Stop session, then leave voice mode; the shell log shows
    `voice child exited cleanly after stop` (not `killing`), no `pond-server chat` process remains,
    and the mic indicator goes out. `kill -9` the shell and confirm no orphaned child survives the

@@ -425,7 +425,8 @@ pond-server reliability [--days <N>] [--json]
 Reads the pond's own record, read-only, whether or not the server is running: of the notices
 queued for phones in the last `N` days (default 7), how many were woken, fetched (and how many
 within a minute, or after an hour), shown, opened, or said in the room because no phone fetched
-them; how many messages were left without a reply; how many phones are paired, hold a push token or
+them; how many messages were left without a reply, not counting a spoken one the person
+interrupted; how many phones are paired, hold a push token or
 have gone quiet; how many times the pond stopped; and whether the Android and Apple push keys are
 in `<data_dir>/secrets/`. Test devices are left out. `--json` prints the same as
 `GET /api/v1/admin/reliability`.

@@ -21,7 +21,7 @@ import { ToolCallChip } from "../components/ToolCallChip";
 import { AskQuestionsCard } from "../components/AskQuestionsCard";
 import { ASK_TOOL } from "../mygoose/questionShape";
 import { KeptResultNote } from "../components/KeptResultNote";
-import { NoteFromLine, ReceiptChips, SuggestionOffer } from "../components/MessageNoteView";
+import { InterruptedLine, NoteFromLine, ReceiptChips, SuggestionOffer } from "../components/MessageNoteView";
 import { ChatHistory, type OpenOrigin } from "./ChatHistory";
 import { WaitingLine } from "../components/WaitingLine";
 import { ThinkingPlaceholder } from "../components/ThinkingPlaceholder";
@@ -741,7 +741,7 @@ export function Chat() {
           const hasCards    = (msg.cards?.length ?? 0) > 0;
           const hasThinking = (msg.thinkingBlocks?.length ?? 0) > 0;
           const hasTasks    = (msg.longTaskIds?.length ?? 0) > 0;
-          if (msg.role === "agent" && !hasText && !hasCards && !hasThinking && !hasTasks && !msg.streaming) return null;
+          if (msg.role === "agent" && !hasText && !hasCards && !hasThinking && !hasTasks && !msg.streaming && !msg.note?.interrupted && !msg.note?.receipts?.length) return null;
           return (
             <div key={msg.id} className={`ch-row ${msg.role === "user" ? "ch-row--user" : "ch-row--goose"}`}>
               <div className="ch-bubble-wrap">
@@ -850,6 +850,7 @@ export function Chat() {
                   )}
                 </div>
                 {msg.role === "agent" && <ReceiptChips note={msg.note} />}
+                <InterruptedLine note={msg.note} answered={msg.role === "agent"} />
                 {msg.role === "agent" && !msg.streaming && (
                   <SuggestionOffer localId={msg.id} messageId={msg.backendId} sessionId={run.sessionId} note={msg.note} />
                 )}

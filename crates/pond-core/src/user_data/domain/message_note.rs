@@ -12,11 +12,23 @@ pub struct MessageNote {
     pub receipts: Vec<Receipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<SuggestionOffer>,
+    /// The turn was ended before its reply was heard out: on the reply, or on the request when
+    /// nothing had been said yet, unless it was the pond's own stop that ended it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+    /// The request was spoken to the voice loop. Its text is only what the transcriber made of it,
+    /// so it is never asked again from that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spoken: bool,
 }
 
 impl MessageNote {
     pub fn is_empty(&self) -> bool {
-        self.from.is_none() && self.receipts.is_empty() && self.suggestion.is_none()
+        self.from.is_none()
+            && self.receipts.is_empty()
+            && self.suggestion.is_none()
+            && !self.interrupted
+            && !self.spoken
     }
 
     pub fn from_source(kind: SourceKind, label: impl Into<String>, ref_id: Option<String>) -> Self {
@@ -197,6 +209,28 @@ mod tests {
         ));
         let stored = note.to_stored().expect("a note with content is stored");
         assert_eq!(MessageNote::from_stored(Some(&stored)), Some(note));
+    }
+
+    #[test]
+    fn a_note_that_only_says_interrupted_is_kept_and_an_older_note_is_not_interrupted() {
+        let note = MessageNote {
+            interrupted: true,
+            ..MessageNote::default()
+        };
+        let stored = note.to_stored().expect("the mark is stored");
+        assert_eq!(stored, r#"{"interrupted":true}"#);
+        assert_eq!(MessageNote::from_stored(Some(&stored)), Some(note));
+
+        let spoken = MessageNote {
+            spoken: true,
+            ..MessageNote::default()
+        };
+        assert_eq!(spoken.to_stored().as_deref(), Some(r#"{"spoken":true}"#));
+
+        let older = MessageNote::from_source(SourceKind::Task, "Oil change", None);
+        let stored = older.to_stored().unwrap();
+        assert!(!stored.contains("interrupted"), "{stored}");
+        assert!(!MessageNote::from_stored(Some(&stored)).unwrap().interrupted);
     }
 
     #[test]

@@ -23,7 +23,7 @@ import { SubagentTree } from "../../components/SubagentTree";
 import { LongTaskCards, LongTaskStrays } from "../../longtasks/LongTaskCards";
 import { useLongTasks } from "../../longtasks/useLongTasks";
 import { KeptResultNote } from "../../components/KeptResultNote";
-import { NoteFromLine, ReceiptChips, SuggestionOffer } from "../../components/MessageNoteView";
+import { InterruptedLine, NoteFromLine, ReceiptChips, SuggestionOffer } from "../../components/MessageNoteView";
 import type { KeptResult } from "../../state/keptResults";
 import type { SubagentRun } from "../../components/subagentRuns";
 import { AttachmentTray } from "../../components/AttachmentTray";
@@ -450,6 +450,7 @@ export function ChatHubView() {
                 <KeptResultNote key={`${kept.callId}-${i}`} result={kept} />
               ))}
               {m.who === "goose" && <ReceiptChips note={m.note} />}
+              <InterruptedLine note={m.note} answered={m.who === "goose"} />
               {m.who === "goose" && !m.streaming && m.localId !== undefined && (
                 <SuggestionOffer localId={m.localId} messageId={m.backendId} sessionId={run.sessionId} note={m.note} />
               )}
