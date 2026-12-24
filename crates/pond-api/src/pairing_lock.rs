@@ -358,11 +358,16 @@ pub struct RecoverPinWithCardBody {
 }
 
 /// `POST /pairing/recovery-pin/recover`: reset a forgotten passcode using the giap.sh admin card.
+/// A guest's device is refused before the card is read, so it spends no try; everyone else who may
+/// offer it is in [`may_offer_the_card`](crate::pond_admin::may_offer_the_card).
 pub async fn recover_pin_with_admin_card(
     State(state): State<Arc<AppState>>,
     principal: Option<Extension<Principal>>,
     Json(body): Json<RecoverPinWithCardBody>,
 ) -> Response {
+    if let Err(refusal) = crate::pond_admin::may_offer_the_card(&state, principal.as_ref()).await {
+        return refusal;
+    }
     if !pin_is_acceptable(&body.pin) {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, "pin_invalid");
     }

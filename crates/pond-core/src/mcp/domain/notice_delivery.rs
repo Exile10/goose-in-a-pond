@@ -4,7 +4,7 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
-use crate::mcp::ports::notification::Notification;
+use crate::mcp::ports::notification::{per_device_notification_id, Notification};
 
 /// The `data` key a producer sets on a notice that should be said aloud in the room when no phone
 /// fetches it, such as a reminder that has come due.
@@ -18,6 +18,13 @@ pub const QUIET_PASS_KEY: &str = "quiet_pass";
 /// one line in it: why the Pond was out of reach overnight is the morning's news, and a list of
 /// titles would drop how long it lasted.
 pub const LEADS_MORNING_KEY: &str = "leads_morning";
+
+/// The `data` key that says whom a phone's copy was for, with [`HOUSEHOLD_AUDIENCE`] on every copy
+/// of a household notice and nothing on one addressed to a member or a device. A copy names one
+/// phone as its target either way, so without it a phone that becomes a guest's could not tell
+/// which of the notices it holds to hide. The sender sets it; producers never do.
+pub const AUDIENCE_KEY: &str = "audience";
+pub const HOUSEHOLD_AUDIENCE: &str = "household";
 
 /// Whether a notice goes out in quiet hours: an alert, or one its producer marked.
 pub fn passes_quiet_hours(notification: &Notification) -> bool {
@@ -33,24 +40,62 @@ fn flag(notification: &Notification, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// `data` with `key` set, for a producer marking a notice. A payload that is not an object is
-/// replaced: there is nowhere in it to put a key.
+/// `data` with `key` set, for a producer marking a notice.
 pub fn marked(data: Option<serde_json::Value>, key: &str) -> Option<serde_json::Value> {
+    with_field(data, key, serde_json::Value::Bool(true))
+}
+
+/// `data` marked as a household notice's ([`AUDIENCE_KEY`]).
+pub fn for_household(data: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    with_field(data, AUDIENCE_KEY, HOUSEHOLD_AUDIENCE.into())
+}
+
+/// A payload that is not an object is replaced: there is nowhere in it to put a key.
+fn with_field(
+    data: Option<serde_json::Value>,
+    key: &str,
+    value: serde_json::Value,
+) -> Option<serde_json::Value> {
     let mut fields = match data {
         Some(serde_json::Value::Object(fields)) => fields,
         _ => serde_json::Map::new(),
     };
-    fields.insert(key.to_string(), serde_json::Value::Bool(true));
+    fields.insert(key.to_string(), value);
     Some(serde_json::Value::Object(fields))
+}
+
+/// A notice quiet hours held back for one phone.
+#[derive(Debug, Clone)]
+pub struct HeldNotice {
+    pub notification: Notification,
+    /// Whether it is this phone's copy of a household notice, rather than addressed to it or its
+    /// member.
+    pub household: bool,
 }
 
 /// The one notice a phone gets for what was held in quiet hours. A held notice marked
 /// [`LEADS_MORNING_KEY`] gives it its title, body and tap; the rest are listed under it.
-pub fn morning_notice(device_id: &str, held: &[Notification], at: DateTime<Utc>) -> Notification {
+///
+/// It repeats what was held, so its id and its [`AUDIENCE_KEY`] say whether any of that was the
+/// household's: such an id ends in `:{device_id}`, as a household copy's does (`is_household_copy`),
+/// and the summary is hidden from a phone that becomes a guest's.
+pub fn morning_notice(device_id: &str, held: &[HeldNotice], at: DateTime<Utc>) -> Notification {
     const NAMED: usize = 6;
-    let lead = held.iter().rev().find(|n| flag(n, LEADS_MORNING_KEY));
+    let stamp = at.format("%Y%m%d%H%M");
+    let household = held.iter().any(|h| h.household);
+    let id = match household {
+        true => per_device_notification_id(&format!("quiet-{stamp}"), device_id),
+        false => format!("quiet-own-{stamp}-{device_id}"),
+    };
+    let held: Vec<&Notification> = held.iter().map(|h| &h.notification).collect();
+    let lead = held
+        .iter()
+        .copied()
+        .rev()
+        .find(|n| flag(n, LEADS_MORNING_KEY));
     let rest: Vec<&Notification> = held
         .iter()
+        .copied()
         .filter(|n| lead.is_none_or(|lead| !std::ptr::eq(*n, lead)))
         .collect();
     let mut lines: Vec<String> = rest.iter().take(NAMED).map(|n| n.title.clone()).collect();
@@ -80,13 +125,16 @@ pub fn morning_notice(device_id: &str, held: &[Notification], at: DateTime<Utc>)
         ),
     };
     Notification {
-        id: format!("quiet-{}:{device_id}", at.format("%Y%m%d%H%M")),
+        id,
         target: device_id.to_string(),
         category: "info".to_string(),
         title,
         body,
         timestamp: at.to_rfc3339(),
-        data,
+        data: match household {
+            true => for_household(data),
+            false => data,
+        },
     }
 }
 
@@ -326,14 +374,40 @@ mod tests {
         assert!(passes_quiet_hours(&n));
     }
 
+    fn household(notification: Notification) -> HeldNotice {
+        HeldNotice {
+            notification,
+            household: true,
+        }
+    }
+
+    /// A phone that becomes a guest's must not keep a summary that repeats household notices.
+    #[test]
+    fn the_morning_notice_says_whether_it_repeats_the_households_words() {
+        use crate::mcp::domain::notification_history::is_household_copy;
+        let theirs = HeldNotice {
+            household: false,
+            ..household(notice(0, 0, None).notification)
+        };
+        let own = morning_notice("phone", std::slice::from_ref(&theirs), now());
+        assert!(!is_household_copy(&own.id, "phone"), "{}", own.id);
+        assert!(own.data.unwrap().get(AUDIENCE_KEY).is_none());
+
+        // The newest gives it its data, and here that is the phone's own.
+        let mixed = [household(notice(0, 0, None).notification), theirs];
+        let both = morning_notice("phone", &mixed, now());
+        assert!(is_household_copy(&both.id, "phone"), "{}", both.id);
+        assert_eq!(both.data.unwrap()[AUDIENCE_KEY], HOUSEHOLD_AUDIENCE);
+    }
+
     #[test]
     fn the_morning_notice_names_what_was_held() {
-        let held: Vec<Notification> = (1..=8)
+        let held: Vec<HeldNotice> = (1..=8)
             .map(|i| {
                 let mut n = notice(0, 0, None).notification;
                 n.title = format!("Notice {i}");
                 n.data = Some(json!({"open": "chat", "session_id": format!("s{i}")}));
-                n
+                household(n)
             })
             .collect();
         let morning = morning_notice("phone", &held, now());
@@ -359,7 +433,7 @@ mod tests {
             n.title = title.into();
             n.body = format!("{title}, in full.");
             n.data = Some(data);
-            n
+            household(n)
         };
         let held = vec![
             titled("Daily Brief check", json!({"open": "schedule"})),

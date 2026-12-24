@@ -556,6 +556,9 @@ invariant 3's interruption cascade to the child at all. `review_authority` is on
 their session ids ever drifted the symptom would again be silent universal refusal —
 `a_review_publishes_the_same_authority_the_orchestrator_will_look_for` pins it.
 
+**A guest is never the audience (2026-12-24).** The brief says what the cameras and sensors saw, so a guest
+who spoke last is passed over for the member who spoke before them, and with no member there is no review.
+
 **The reviewer's audience window is SIX HOURS and must stay longer than the idle threshold.** The
 obvious implementation was to reuse `attribution_candidates`, which is what the presence observer
 uses to decide who is here. It is bounded by `INACTIVITY_THRESHOLD_SECS` — the same fifteen minutes

@@ -16,6 +16,7 @@ pub mod household_files;
 pub mod logging_device_control;
 pub mod mock_handshake;
 pub mod news_audio;
+pub(crate) mod notice_reach;
 pub mod onboarding;
 pub mod pairing_cpace;
 pub mod personal_data_wipe;

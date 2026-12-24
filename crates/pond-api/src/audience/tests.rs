@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::{enforced, route_name, HOUSEHOLD, OWNER};
+use super::{enforced, route_name, HOUSEHOLD, MEMBERS, OWNER};
 use axum::http::Method;
 
 /// The handler asks who is calling: it answers from that member's own rows, or checks a role, the
@@ -54,7 +54,9 @@ const CALLER_CHECKED: &[&str] = &[
     "POST /devices/{id}/push-token",
     "POST /extension/egress",
     "DELETE /faces/profile/{profile_id}",
+    "GET /faces/profile/{profile_id}",
     "DELETE /faces/profile/{profile_id}/threshold",
+    "GET /faces/profile/{profile_id}/threshold",
     "PUT /faces/profile/{profile_id}/threshold",
     "POST /faces/register",
     "POST /faces/register-from-camera",
@@ -254,7 +256,9 @@ const CALLER_CHECKED: &[&str] = &[
     "POST /rides/{id}/decline",
     "GET /rooms",
     "PUT /rooms/{id}/guest-access",
+    "GET /rules",
     "DELETE /rules/{id}",
+    "GET /rules/{id}",
     "PUT /rules/{id}",
     "POST /rules/{id}/pause",
     "POST /rules/{id}/resume",
@@ -306,6 +310,7 @@ const CALLER_CHECKED: &[&str] = &[
     "DELETE /users/{profile_id}/biometrics",
     "DELETE /voice/calibrate",
     "POST /voice/calibrate",
+    "GET /voice/prints",
     "DELETE /voice/prints/{profile_id}",
     "GET /voice/room",
     "GET /voice/room/events",
@@ -326,8 +331,6 @@ const CALLER_CHECKED: &[&str] = &[
 /// Anyone paired, guests included, and whoever `PUBLIC_ROUTES` lets in without a token. Nothing here
 /// may name one member, or hold what only they should see.
 const PAIRED: &[&str] = &[
-    "GET /activity",
-    "GET /activity/summary",
     "GET /admin/factory-reset/status",
     "GET /agent/extras",
     "GET /agent/tools",
@@ -336,15 +339,7 @@ const PAIRED: &[&str] = &[
     "GET /audio/devices",
     "POST /audio/devices/test",
     "GET /browser",
-    "GET /camera/events",
     "POST /camera/events",
-    "PATCH /camera/events/{id}/acknowledge",
-    "GET /camera/events/{id}/snapshot",
-    "GET /camera/snapshot",
-    "GET /camera/stream",
-    "GET /camera/{camera_id}/snapshot",
-    "GET /camera/{camera_id}/stream",
-    "GET /cameras",
     "GET /connections/bluetooth/devices",
     "GET /connections/wifi/networks",
     "GET /context/index/health",
@@ -356,13 +351,10 @@ const PAIRED: &[&str] = &[
     "POST /devices/{id}/heartbeat",
     "POST /devices/{id}/offline",
     "GET /extensions",
-    "GET /faces",
     "POST /faces/enroll-quality",
     "POST /faces/identify",
     "POST /faces/identify-burst",
     "GET /faces/models",
-    "GET /faces/profile/{profile_id}",
-    "GET /faces/profile/{profile_id}/threshold",
     "POST /handshake/refresh",
     "POST /hooks/in/{token}",
     "GET /lane",
@@ -411,11 +403,7 @@ const PAIRED: &[&str] = &[
     "GET /report-images/{key}",
     "GET /rooms/{id}",
     "GET /rooms/{id}/devices",
-    "GET /rules",
-    "GET /rules/{id}",
-    "GET /schedules/events",
     "POST /sensors",
-    "GET /sensors/{device_id}",
     "GET /settings",
     "GET /skills",
     "POST /suggestions/{id}/taken",
@@ -423,10 +411,6 @@ const PAIRED: &[&str] = &[
     "GET /time/zones",
     "POST /transcribe",
     "GET /usage/summary",
-    "GET /vision/config",
-    "GET /vision/events/stream",
-    "GET /vision/status",
-    "GET /voice/prints",
     "GET /voice/prints/model/file",
     "POST /voice/room/interrupt",
     "POST /voice/room/pause",
@@ -535,7 +519,7 @@ fn every_route_names_its_audience() {
         served.len()
     );
     let mut listed = BTreeSet::new();
-    for route in [OWNER, HOUSEHOLD, CALLER_CHECKED, PAIRED].concat() {
+    for route in [OWNER, HOUSEHOLD, MEMBERS, CALLER_CHECKED, PAIRED].concat() {
         assert!(listed.insert(route.to_owned()), "{route} is listed twice");
     }
     let unlisted: Vec<_> = served.difference(&listed).collect();

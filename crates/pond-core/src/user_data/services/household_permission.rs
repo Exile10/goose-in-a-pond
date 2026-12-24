@@ -33,6 +33,7 @@ pub const REASON_OWNER_ONLY_LOGS: &str = "only the owner may read this Pond's lo
 pub const REASON_OWNER_ONLY_SHARED_MEMORY: &str =
     "only the owner may delete a memory the whole household shares";
 pub const REASON_NOT_FOR_GUESTS: &str = "a guest may not change how this household is set up";
+pub const REASON_MEMBERS_ONLY: &str = "only a member of this household may see this";
 pub const REASON_NOT_THEIR_OWN: &str = "only this member or the owner may see or change their data";
 pub const REASON_NOT_THEIR_SCHEDULE: &str =
     "only the member who made this schedule or the owner may change it";
@@ -105,6 +106,19 @@ pub fn may_change_household(role: Option<Role>) -> PermissionDecision {
     }
 }
 
+/// The cameras and the activity list: anybody's who lives here, which `lives_here` answers for the
+/// caller. Never a guest's or a caller's linked to nobody in a home of several.
+pub fn may_see_household(lives_here: bool) -> PermissionDecision {
+    if lives_here {
+        PermissionDecision::Allowed
+    } else {
+        PermissionDecision::Denied {
+            reason: REASON_MEMBERS_ONLY,
+            grantable_by: Role::Owner,
+        }
+    }
+}
+
 /// Changing, pausing or deleting a schedule or rule: its maker's or the owner's. One nobody made is
 /// the household's, so any member's. Never a guest's, who may have made it before becoming one.
 pub fn may_change_schedule(
@@ -169,6 +183,12 @@ mod tests {
                 grantable_by: Role::Owner,
             }
         );
+    }
+
+    #[test]
+    fn only_those_who_live_here_see_the_household() {
+        allowed(may_see_household(true));
+        denied_with(may_see_household(false), REASON_MEMBERS_ONLY);
     }
 
     #[test]

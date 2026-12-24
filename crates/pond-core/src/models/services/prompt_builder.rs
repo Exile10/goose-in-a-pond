@@ -42,6 +42,14 @@ pub const UNKNOWN_SPEAKER_RULE: &str = "You do not know who is speaking this tur
                                         app on a phone paired with this home, or to say who they \
                                         are. Answer everything else as usual.";
 
+/// Told to the model on a turn from a visitor's device (`AgentRequest::from_visitor`). The prompt
+/// names whose Pond this is, and a small model takes that for the name of whoever is asking.
+pub const VISITOR_RULE: &str = "The person asking is a guest in this home, or is on a phone linked \
+                                to nobody here. They are not the person this Pond belongs to: never \
+                                call them by that name or tell them about the people who live here. \
+                                The cameras and the sensor history are for the household only. If \
+                                they ask for those, say so in one sentence.";
+
 /// Build the partitioned prompt; date and time go to the suffix only.
 pub fn build_prompt_partition(
     settings: &Settings,
@@ -161,6 +169,13 @@ mod tests {
             "say who they are",
         ] {
             assert!(super::UNKNOWN_SPEAKER_RULE.contains(must), "{must}");
+        }
+    }
+
+    #[test]
+    fn a_visitor_is_not_called_by_the_owners_name_or_shown_the_cameras() {
+        for must in ["never call them by that name", "cameras", "household only"] {
+            assert!(super::VISITOR_RULE.contains(must), "{must}");
         }
     }
 

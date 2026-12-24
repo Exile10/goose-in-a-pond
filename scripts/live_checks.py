@@ -92,8 +92,9 @@ def api_port():
     return _PORT
 
 
-def call(method, path, body=None, token=None, headers=None, lan=None):
-    """`lan` is what `lan_listener` found, to call as a phone elsewhere in the house does."""
+def call(method, path, body=None, token=None, headers=None, lan=None, limit=None):
+    """`lan` is what `lan_listener` found, to call as a phone elsewhere in the house does. After
+    `limit` seconds it answers with the status so far, as a stream's body has no end."""
     url = (lan["url"] if lan else "http://127.0.0.1:%s" % api_port()) + path
     cmd = ["curl", "-s", "-o", "/dev/stdout", "-w", "\n%{http_code}", "-X", method, url]
     if lan:
@@ -103,6 +104,8 @@ def call(method, path, body=None, token=None, headers=None, lan=None):
         cmd += ["-H", "Authorization: Bearer " + token]
     for name, value in (headers or {}).items():
         cmd += ["-H", "%s: %s" % (name, value)]
+    if limit:
+        cmd += ["-m", str(limit)]
     if body is not None:
         cmd += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
     out = subprocess.run(cmd, capture_output=True, text=True).stdout
@@ -601,13 +604,36 @@ def section_what_each_phone_may_do(liz_token):
     }
 
     def ask(who, method, path, body=None):
-        return call(method, "/api/v1" + path, body, token=phones[who], lan=lan)
+        return call(method, "/api/v1" + path, body, token=phones[who], lan=lan, limit=60)
 
+    # The row a broadcast leaves. Nothing here raises one: a phone paired with a test code, as every
+    # one of this script's is, is announced to nobody.
+    con = db()
+    con.execute("INSERT INTO notification_history (id, audience, category, title, body, timestamp)"
+                " VALUES ('live-household', 'household', 'info', 'live test: the household''s', '',"
+                " strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))")
+    con.commit()
+    con.close()
     for who in phones:
         code, body = ask(who, "GET", "/devices/self")
         role = None if who == "nobody's" else who[:-2]
         expect("%s phone reads its role" % who, code, 200, body,
                ("as %s" % role, lambda b: "role" in b and b["role"] == role))
+        lives_here = who in ("owner's", "member's")
+        # The app greets by this name when it knows no member.
+        code, body = ask(who, "GET", "/settings")
+        expect("%s phone reads the settings" % who, code, 200, body,
+               ("naming the main member only to who lives here",
+                lambda b: bool(b["user_name"]) == lives_here))
+        code, body = ask(who, "GET", "/notifications/history")
+        expect("%s phone reads its notices" % who, code, 200, body,
+               ("with the household's only for who lives here",
+                lambda b: any(n["id"] == "live-household" for n in b["notifications"])
+                == lives_here))
+    con = db()
+    con.execute("DELETE FROM notification_history WHERE id = 'live-household'")
+    con.commit()
+    con.close()
 
     yearly = {"name": "live test: roles", "prompt": "Hi", "cron": "0 0 3 1 1 *", "timezone": "UTC"}
     rule = {
@@ -632,7 +658,8 @@ def section_what_each_phone_may_do(liz_token):
     none = "live-none"
     schedule, its_rule = "/schedules/%s" % made.get("schedule"), "/rules/%s" % made.get("rule")
     # Asked from the right-hand column to the left, so the owner is last and may delete what the
-    # others were refused. None is not asked: that caller is allowed, and the work would start.
+    # others were refused. None is not asked: that caller is allowed, and the work would start, or
+    # the answer has no end or depends on whether this pond's cameras are on.
     table = (
         # method, path, body, and the answer for: owner, member, guest, nobody
         ("GET", "/logs", None, 200, ASK, ASK, ASK),
@@ -656,6 +683,8 @@ def section_what_each_phone_may_do(liz_token):
         ("DELETE", "/profiles/" + none, None, 404, ASK, ASK, ASK),
         ("PUT", "/profiles/%s/role" % none, {"role": "member"}, 404, ASK, ASK, ASK),
         ("PUT", "/rooms/%s/guest-access" % none, {"accessible": True}, 404, ASK, ASK, ASK),
+        # What its runs said is what their notices say, which a visitor's phone is not sent.
+        ("GET", schedule + "/runs", None, 200, 200, ASK, ASK),
         ("POST", schedule + "/pause", None, 200, ASK, ASK, ASK),
         ("DELETE", schedule, None, 200, ASK, ASK, ASK),
         ("PUT", its_rule, rule, 200, ASK, ASK, ASK),
@@ -678,6 +707,22 @@ def section_what_each_phone_may_do(liz_token):
         ("POST", "/memory/consolidate/stop", None, 200, 200, ASK, ASK),
         ("DELETE", "/activity?category=" + none, None, 400, 400, ASK, ASK),
         ("GET", "/security/policy-report", None, 200, 200, ASK, ASK),
+        ("GET", "/activity", None, 200, 200, ASK, ASK),
+        ("GET", "/activity/summary", None, 200, 200, ASK, ASK),
+        ("GET", "/cameras", None, 200, 200, ASK, ASK),
+        ("GET", "/camera/events", None, 200, 200, ASK, ASK),
+        ("PATCH", "/camera/events/0/acknowledge", None, 200, 200, ASK, ASK),
+        ("GET", "/camera/events/0/snapshot", None, None, None, ASK, ASK),
+        ("GET", "/camera/snapshot", None, None, None, ASK, ASK),
+        ("GET", "/camera/stream", None, None, None, ASK, ASK),
+        ("GET", "/camera/%s/snapshot" % none, None, None, None, ASK, ASK),
+        ("GET", "/camera/%s/stream" % none, None, None, None, ASK, ASK),
+        ("GET", "/vision/config", None, 200, 200, ASK, ASK),
+        ("GET", "/vision/status", None, 200, 200, ASK, ASK),
+        ("GET", "/vision/events/stream", None, None, None, ASK, ASK),
+        ("GET", "/faces", None, 200, 200, ASK, ASK),
+        ("GET", "/sensors/" + none, None, 200, 200, ASK, ASK),
+        ("GET", "/schedules/events", None, None, None, ASK, ASK),
         ("POST", "/schedules", {}, 400, 400, ASK, ASK),
         ("POST", "/rules", {}, 400, 400, ASK, ASK),
         # What is the guest's own is theirs and the owner's, and not another member's.

@@ -93,6 +93,11 @@ impl ContextRepository for MockContextRepository {
             .collect())
     }
 
+    /// Every source: this mock knows no roles, so nobody in it is a guest.
+    async fn sources_to_feed(&self) -> Result<Vec<ContextSource>> {
+        self.list_sources(&ProfileScope::Household).await
+    }
+
     async fn disconnect_source(&self, id: &str, scope: &ProfileScope) -> Result<u64> {
         let mut sources = self.sources.lock().unwrap();
         if !sources

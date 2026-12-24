@@ -2316,6 +2316,10 @@ struct ChatRequest {
     /// body.
     #[serde(skip)]
     speaker: TurnSpeaker,
+    /// Whether a member's phone, or the pond's own screen, sent the turn: settled by the handler
+    /// from the caller and never read from the body. Unused for a turn the pond runs itself.
+    #[serde(skip)]
+    sent_by_member: bool,
 }
 
 /// Whom a turn takes for its speaker when its device is linked to nobody.
@@ -2396,9 +2400,13 @@ async fn chat(
     // Scope resolved exactly as /chat/stream does, so both endpoints agree on the speaker.
     let scope =
         resolve_turn_scope(&state, &session_id, &device, &speaker, req.device_locked).await?;
+    let sent_by_member = crate::member_access::sent_by_member(&state, &caller).await;
+    let from_visitor =
+        crate::member_access::turn_is_a_visitors(&state, &scope, sent_by_member).await;
     let service = ChatService::new(state.agent.clone(), session_id.clone(), storage.clone())
         .with_profile_scope(scope)
-        .with_device_locked(req.device_locked);
+        .with_device_locked(req.device_locked)
+        .with_visitor(from_visitor);
 
     let response_text = service.chat_once(req.message).await.map_err(|e| {
         (
@@ -2796,6 +2804,7 @@ async fn chat_stream(
         req.session_id = Some(session_id);
         req.speaker = speaker;
     }
+    req.sent_by_member = crate::member_access::sent_by_member(&state, &caller).await;
     if req.device_locked {
         // A research task would run as the phone's member, which a locked phone does not prove.
         req.deep_research = false;
@@ -4102,6 +4111,12 @@ async fn drive_turn(
             return;
         }
     };
+    let sent_by_member = match req.speaker {
+        TurnSpeaker::Stored => crate::member_access::begun_by_member(state, &session_id).await,
+        TurnSpeaker::DeviceOnly | TurnSpeaker::NamedHere(_) => req.sent_by_member,
+    };
+    let from_visitor =
+        crate::member_access::turn_is_a_visitors(state, &turn_scope, sent_by_member).await;
 
     let mut chat_service = pond_core::shared::services::chat::ChatService::new(
         state.agent.clone(),
@@ -4307,6 +4322,7 @@ async fn drive_turn(
         interview: interview.map(|turn| turn.context),
         device_place: req.device_place.clone(),
         device_locked: req.device_locked,
+        from_visitor,
     };
 
     let mut turn = TurnAccumulator::new(if settings.show_thinking && !req.voice_mode {
@@ -7484,7 +7500,8 @@ async fn get_settings(
     Ok(Json(settings_for(&state, &caller, settings).await))
 }
 
-/// The settings as `caller` may read them: without the camera's login for a guest.
+/// The settings as `caller` may read them: without the camera's login for a guest, and without the
+/// main member's name for a guest or a phone linked to nobody, whose app would greet them by it.
 async fn settings_for(
     state: &Arc<AppState>,
     caller: &crate::member_access::Caller,
@@ -7497,6 +7514,13 @@ async fn settings_for(
     if may_change_household(role) != PermissionDecision::Allowed {
         settings.vision_camera_url =
             pond_adapters_vision::redact_source(&settings.vision_camera_url);
+    }
+    // A caller the pond cannot place, which it has logged, is not told whose it is.
+    if !crate::member_access::lives_here(state, caller)
+        .await
+        .unwrap_or(false)
+    {
+        settings.user_name = String::new();
     }
     serde_json::to_value(settings).unwrap_or(json!({}))
 }
@@ -13135,7 +13159,8 @@ async fn list_schedules(
         );
     };
     match scheduler.list_tasks().await {
-        Ok(tasks) => {
+        Ok(mut tasks) => {
+            withhold_firings(&state, &caller, &mut tasks).await;
             let reader = reminder_reader(&state, &caller).await;
             let shown = shown_to(reader.as_deref(), tasks);
             (StatusCode::OK, Json(json!(shown)))
@@ -13333,6 +13358,38 @@ fn shown_to(reader: Option<&str>, mut tasks: Vec<Schedule>) -> Vec<Schedule> {
     tasks
 }
 
+/// Takes when each rule last fired out of `tasks` for a caller who does not live here: a rule
+/// fires on what a camera or a sensor saw, so its times are theirs.
+async fn withhold_firings(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+    tasks: &mut [Schedule],
+) {
+    if matches!(
+        crate::member_access::lives_here(state, caller).await,
+        Ok(true)
+    ) {
+        return;
+    }
+    let mut withheld = 0usize;
+    for task in tasks {
+        if matches!(task.kind, TaskKind::SensorTrigger(_)) {
+            withheld += usize::from(task.last_run.is_some() || task.currently_running);
+            task.last_run = None;
+            task.currently_running = false;
+        }
+    }
+    if withheld > 0 {
+        tracing::info!(
+            target: "giap::trace",
+            kind = "rule_firings_withheld",
+            device = caller.device().unwrap_or("none"),
+            rules = withheld,
+            "a caller who does not live here was not told when the rules fired"
+        );
+    }
+}
+
 /// The member whose private reminders this caller may read: their linked device's, or the only
 /// member there is. The pond's own screen reads nobody's, since anyone in the room can see it.
 async fn reminder_reader(
@@ -13389,7 +13446,10 @@ enum ScheduleUse {
 
 /// Refuses a use of schedule or rule `id` that is not the caller's to make. A private reminder is
 /// its member's alone, the owner included. Another schedule is changed by its maker or the owner,
-/// and run by any member but a guest. An unknown `id` passes, for the handler to answer.
+/// and run by any member but a guest. What its runs said was a notice to the household, so it is
+/// read by those who live here and its own maker, a removed one's too; a rule's runs also say when a
+/// camera or a sensor saw something, so its maker reads them only while they live here. An unknown
+/// `id` otherwise passes, for the handler to answer.
 async fn refuse_anothers_schedule(
     state: &Arc<AppState>,
     scheduler: &Arc<dyn SchedulerPort>,
@@ -13398,7 +13458,7 @@ async fn refuse_anothers_schedule(
     wanted: ScheduleUse,
 ) -> Result<(), (StatusCode, Json<Value>)> {
     use pond_core::user_data::services::household_permission::{
-        may_change_household, may_change_schedule, PermissionDecision,
+        may_change_household, may_change_schedule, may_see_household, PermissionDecision,
     };
 
     let tasks = scheduler.list_tasks().await.map_err(|e| {
@@ -13407,10 +13467,8 @@ async fn refuse_anothers_schedule(
             Json(json!({"error": format!("could not read the schedules: {e}")})),
         )
     })?;
-    let Some(task) = tasks.iter().find(|t| t.id == id) else {
-        return Ok(());
-    };
-    if let Some(member) = task.kind.member() {
+    let task = tasks.iter().find(|t| t.id == id);
+    if let Some(member) = task.and_then(|task| task.kind.member()) {
         if reminder_reader(state, caller).await.as_deref() == Some(member) {
             return Ok(());
         }
@@ -13427,12 +13485,23 @@ async fn refuse_anothers_schedule(
             })),
         ));
     }
-    let decision = match wanted {
-        ScheduleUse::Read => return Ok(()),
-        ScheduleUse::Run => {
+    let decision = match (wanted, task) {
+        (ScheduleUse::Read, _) => {
+            let maker = task
+                .filter(|task| !matches!(task.kind, TaskKind::SensorTrigger(_)))
+                .and_then(Schedule::keeper);
+            let made_it = maker.is_some()
+                && crate::member_access::member_of(state, caller)
+                    .await
+                    .as_deref()
+                    == maker;
+            may_see_household(made_it || crate::member_access::lives_here(state, caller).await?)
+        }
+        (_, None) => return Ok(()),
+        (ScheduleUse::Run, Some(_)) => {
             may_change_household(crate::member_access::caller_role(state, caller).await)
         }
-        ScheduleUse::Change => may_change_schedule(
+        (ScheduleUse::Change, Some(task)) => may_change_schedule(
             task.keeper(),
             crate::member_access::member_of(state, caller)
                 .await
@@ -13452,7 +13521,7 @@ async fn refuse_anothers_schedule(
         schedule_id = id,
         device = caller.device().unwrap_or("none"),
         reason,
-        "a caller tried to use a schedule that is not theirs to change or run"
+        "a caller tried to use a schedule that is not theirs to change, run or read"
     );
     Err(permission_denied(state, reason, grantable_by).await)
 }
@@ -13763,7 +13832,8 @@ async fn list_upcoming_schedules(
         .and_then(|v: &String| v.parse().ok())
         .unwrap_or(10);
     match scheduler.list_upcoming(limit).await {
-        Ok(tasks) => {
+        Ok(mut tasks) => {
+            withhold_firings(&state, &caller, &mut tasks).await;
             let reader = reminder_reader(&state, &caller).await;
             let shown = shown_to(reader.as_deref(), tasks);
             (StatusCode::OK, Json(json!(shown)))
@@ -13887,13 +13957,17 @@ fn require_scheduler(
 }
 
 /// `GET /api/v1/rules` — every sensor rule, cron schedules excluded.
-async fn list_rules(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+async fn list_rules(
+    State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
+) -> (StatusCode, Json<Value>) {
     let scheduler = match require_scheduler(&state) {
         Ok(s) => s,
         Err(r) => return r,
     };
     match scheduler.list_tasks().await {
-        Ok(tasks) => {
+        Ok(mut tasks) => {
+            withhold_firings(&state, &caller, &mut tasks).await;
             let rules: Vec<Value> = tasks.iter().filter_map(rule_view).collect();
             (StatusCode::OK, Json(json!(rules)))
         }
@@ -13968,6 +14042,7 @@ async fn create_rule(
 /// `GET /api/v1/rules/{id}` — one rule.
 async fn get_rule(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     let scheduler = match require_scheduler(&state) {
@@ -13975,13 +14050,16 @@ async fn get_rule(
         Err(r) => return r,
     };
     match find_rule(&scheduler, &id).await {
-        Ok(rule) => match rule_view(&rule) {
-            Some(v) => (StatusCode::OK, Json(v)),
-            None => (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": format!("rule '{id}' not found")})),
-            ),
-        },
+        Ok(mut rule) => {
+            withhold_firings(&state, &caller, std::slice::from_mut(&mut rule)).await;
+            match rule_view(&rule) {
+                Some(v) => (StatusCode::OK, Json(v)),
+                None => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": format!("rule '{id}' not found")})),
+                ),
+            }
+        }
         Err(r) => r,
     }
 }
@@ -14237,9 +14315,14 @@ struct NotificationStreamParams {
 /// Every connection therefore re-sends each copy the phone has not acknowledged. Any other
 /// device has no ack path, so the stream marks what it sends delivered, as it always has.
 ///
+/// A device that is a guest's or nobody's is sent only the notices addressed to it or its member.
+/// That is looked at again for each notice, so a role that changes counts from the next one on an
+/// open stream.
+///
 /// [`PHONE_CLIENT_TYPE`]: pond_core::mcp::ports::notification_recipients::PHONE_CLIENT_TYPE
 async fn notifications_stream(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     axum::Extension(principal): axum::Extension<pond_core::security::ports::policy::Principal>,
     axum::extract::Query(params): axum::extract::Query<NotificationStreamParams>,
 ) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)>
@@ -14275,6 +14358,7 @@ async fn notifications_stream(
             Json(json!({ "error": "unknown device" })),
         ));
     };
+    let reach = crate::member_access::notice_reach(&state, &caller).await?;
     let ack_required =
         device.device_type == pond_core::mcp::ports::notification_recipients::PHONE_CLIENT_TYPE;
 
@@ -14298,7 +14382,7 @@ async fn notifications_stream(
         // once here and once live. Each flushed id skips its first live repeat.
         let mut flushed = std::collections::HashSet::new();
 
-        match queue.list_undelivered(&device_id).await {
+        match queue.list_undelivered(&device_id, reach).await {
             Ok(pending) => {
                 let mut ids = Vec::with_capacity(pending.len());
                 for n in &pending {
@@ -14338,6 +14422,9 @@ async fn notifications_stream(
                         if targeted && flushed.remove(&n.id) {
                             continue;
                         }
+                        if !may_be_streamed(&state, &caller, queue.as_ref(), &n, &device_id).await {
+                            continue;
+                        }
                         if !targeted && has_own_copy(queue.as_ref(), &n.id, &device_id).await {
                             continue;
                         }
@@ -14365,6 +14452,47 @@ async fn notifications_stream(
     };
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// Whether a live notice is one this device may be shown now. A device the pond cannot place, or a
+/// notice it cannot read the audience of, gets nothing live: a queued copy waits, and is served once
+/// it can be told whose it is.
+async fn may_be_streamed(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+    queue: &dyn pond_core::mcp::ports::notification_queue::NotificationQueueRepository,
+    notice: &pond_core::mcp::ports::notification::Notification,
+    device_id: &str,
+) -> bool {
+    use pond_core::mcp::domain::notification_history::NoticeReach;
+    let reach = crate::member_access::notice_reach(state, caller)
+        .await
+        .unwrap_or(NoticeReach::OwnOnly);
+    if reach == NoticeReach::Household {
+        return true;
+    }
+    let own = notice.target == device_id
+        && queue
+            .is_addressed_to(&notice.id, device_id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    kind = "notification_audience_lookup_failed",
+                    error = %e,
+                    "notifications: could not read whom a notice was for; not streaming it"
+                );
+                false
+            });
+    if !own {
+        tracing::info!(
+            target: "giap::trace",
+            kind = "household_notice_withheld",
+            notification_id = %notice.id,
+            device = %device_id,
+            "a household notice was not streamed to a phone that is a guest's or nobody's"
+        );
+    }
+    own
 }
 
 /// Whether `device_id` has its own queued copy of broadcast `notification_id`. A failed read
@@ -14429,17 +14557,21 @@ fn caller_queue(
 
 /// `GET /api/v1/notifications/pending` — the calling device's undelivered notifications, oldest
 /// first, as `{"notifications": [Notification, ...]}`. The device comes from the token, never a
-/// parameter. Read-only: the app acknowledges each one it shows with `POST .../{id}/ack`.
+/// parameter; a guest's, or one linked to nobody, gets only its own. Read-only: the app acknowledges each one it shows with `POST .../{id}/ack`.
 async fn notifications_pending(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
 ) -> (StatusCode, Json<Value>) {
-    let (device_id, queue) = match caller_queue(&state, principal.as_ref(), "notifications_pending")
+    let (device_id, queue) = match caller_queue(&state, caller.principal(), "notifications_pending")
     {
         Ok(found) => found,
         Err(refusal) => return refusal,
     };
-    match queue.list_undelivered(&device_id).await {
+    let reach = match crate::member_access::notice_reach(&state, &caller).await {
+        Ok(reach) => reach,
+        Err(cannot_tell) => return cannot_tell,
+    };
+    match queue.list_undelivered(&device_id, reach).await {
         Ok(pending) => {
             tracing::debug!(
                 kind = "notifications_pending_served",
@@ -14599,17 +14731,22 @@ const NOTIFICATION_HISTORY_DEFAULT_LIMIT: usize = 100;
 /// `device_id` is the caller's own device, from its token: the id its notification stream must
 /// name, and the suffix its own queued copies carry (`per_device_notification_id`), so a client
 /// can map a copy's id back to the history id. A member's notice is listed only to the devices it
-/// was queued for; live-only status is never listed. `limit` defaults to 100, at most 200.
+/// was queued for, and a household one not to a guest's device or one linked to nobody; live-only
+/// status is never listed. `limit` defaults to 100, at most 200.
 async fn notifications_history(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     axum::extract::Query(params): axum::extract::Query<NotificationHistoryParams>,
 ) -> (StatusCode, Json<Value>) {
     let (device_id, history) =
-        match caller_history(&state, principal.as_ref(), "notifications_history") {
+        match caller_history(&state, caller.principal(), "notifications_history") {
             Ok(found) => found,
             Err(refusal) => return refusal,
         };
+    let reach = match crate::member_access::notice_reach(&state, &caller).await {
+        Ok(reach) => reach,
+        Err(cannot_tell) => return cannot_tell,
+    };
     let limit = params
         .limit
         .unwrap_or(NOTIFICATION_HISTORY_DEFAULT_LIMIT)
@@ -14617,7 +14754,7 @@ async fn notifications_history(
             1,
             pond_core::mcp::domain::notification_history::HISTORY_LIST_MAX,
         );
-    match history.list_for_device(&device_id, limit).await {
+    match history.list_for_device(&device_id, limit, reach).await {
         Ok(entries) => {
             tracing::debug!(
                 kind = "notification_history_served",
@@ -14651,14 +14788,18 @@ struct MarkHistoryReadRequest {
 /// the newly marked; at most 500 ids per request (`400` beyond).
 async fn mark_notification_history_read(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    caller: crate::member_access::Caller,
     Json(request): Json<MarkHistoryReadRequest>,
 ) -> (StatusCode, Json<Value>) {
     let (device_id, history) =
-        match caller_history(&state, principal.as_ref(), "mark_notification_history_read") {
+        match caller_history(&state, caller.principal(), "mark_notification_history_read") {
             Ok(found) => found,
             Err(refusal) => return refusal,
         };
+    let reach = match crate::member_access::notice_reach(&state, &caller).await {
+        Ok(reach) => reach,
+        Err(cannot_tell) => return cannot_tell,
+    };
     let max = pond_core::mcp::domain::notification_history::HISTORY_MARK_READ_MAX;
     if request.ids.len() > max {
         tracing::info!(
@@ -14671,7 +14812,7 @@ async fn mark_notification_history_read(
             Json(json!({"error": format!("at most {max} ids per request")})),
         );
     }
-    match history.mark_read(&device_id, &request.ids).await {
+    match history.mark_read(&device_id, &request.ids, reach).await {
         Ok(marked) => {
             tracing::info!(
                 kind = "notification_history_marked_read",
@@ -15061,6 +15202,8 @@ async fn agent_chat_stream(
         Err(resp) => return resp.into_response(),
     };
 
+    let sent_by_member = crate::member_access::sent_by_member(&state, &caller).await;
+
     let agent = state.agent.clone();
     let storage = state.session_storage.clone();
     // Moved into the stream: it lives as long as the turn, not as long as this handler.
@@ -15094,6 +15237,8 @@ async fn agent_chat_stream(
                     return;
                 }
             };
+        let from_visitor =
+            crate::member_access::turn_is_a_visitors(&state, &turn_scope, sent_by_member).await;
 
         let mut chat_service = pond_core::shared::services::chat::ChatService::new(
             agent.clone(),
@@ -15158,6 +15303,7 @@ async fn agent_chat_stream(
             interview: None,
             device_place: None,
             device_locked,
+            from_visitor,
         };
 
         let mut agent_stream = match agent.chat_stream(request).await {
@@ -20835,6 +20981,7 @@ async fn run_recipe(
         deep_research_for: None,
         device_place: None,
         device_locked: false,
+        sent_by_member: crate::member_access::sent_by_member(&state, &caller).await,
     };
 
     Ok(chat_stream_inner(state, permit, chat_req, device))
@@ -21073,8 +21220,10 @@ async fn identify_face_handler(
 /// GET /api/v1/faces/profile/:profile_id — enrollment metadata only; never the raw vector.
 async fn list_face_enrollments(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(profile_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_household_or_self(&state, &caller, &profile_id).await?;
     let face = face_service(&state)?;
     let rows = face.list_embeddings(&profile_id).await.map_err(|e| {
         (
@@ -22081,8 +22230,10 @@ async fn enroll_quality_handler(
 /// GET /api/v1/faces/profile/:profile_id/threshold — the override, or null if global applies.
 async fn get_profile_threshold_handler(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(profile_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::member_access::require_household_or_self(&state, &caller, &profile_id).await?;
     let face = face_service(&state)?;
     let override_t = face.get_profile_threshold(&profile_id).await.map_err(|e| {
         (
@@ -22837,7 +22988,7 @@ pub(crate) fn proven_device(
 /// Maps an already-resolved scope to a role. `Guest` (an unidentified voice) has no profile,
 /// hence no role; `Household` (a sole-member pond) is trusted as the owner, the same "no one
 /// else to defer to" trust `ProfileScope::Household` already carries elsewhere.
-pub(crate) async fn resolve_role(state: &Arc<AppState>, scope: &ProfileScope) -> Option<Role> {
+pub(crate) async fn resolve_role(state: &AppState, scope: &ProfileScope) -> Option<Role> {
     match scope {
         ProfileScope::Owner(id) => {
             let stored = state.profile_repo.get(id).await.ok().flatten()?.role;
@@ -23009,7 +23160,9 @@ pub(crate) struct ConnectCredentials {
 }
 
 /// The source owner: resolved, never supplied, and fixed for good (migration 0044).
-/// `Guest` is refused: a guest who could create a source would write into a member's corpus.
+/// An unidentified caller (`ProfileScope::Guest`) is refused: they would write into a member's
+/// corpus. A guest with a profile is a member of their own here; what they may connect is
+/// [`refuse_a_guest_the_home`]'s to say.
 async fn context_source_owner(
     state: &Arc<AppState>,
     session_id: &str,
@@ -23049,6 +23202,38 @@ async fn context_source_owner(
     ))
 }
 
+/// Refuses a camera or a sensor to a guest: following one would file what the home sees under them,
+/// for their chat to read back. Their own mail and calendar are theirs to connect.
+async fn refuse_a_guest_the_home(
+    state: &Arc<AppState>,
+    owner: &str,
+    kind: pond_core::context::domain::SourceKind,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    use pond_core::user_data::services::household_permission::{
+        may_see_household, PermissionDecision,
+    };
+    if !kind.shows_the_home() {
+        return Ok(());
+    }
+    let guest =
+        crate::member_access::is_a_guest(state, &ProfileScope::Owner(owner.to_string())).await;
+    let PermissionDecision::Denied {
+        reason,
+        grantable_by,
+    } = may_see_household(!guest)
+    else {
+        return Ok(());
+    };
+    tracing::warn!(
+        target: "giap::trace",
+        kind = "context_source_refused",
+        source_kind = kind.as_str(),
+        profile_id = owner,
+        "a guest asked to follow a camera or a sensor"
+    );
+    Err(permission_denied(state, reason, grantable_by).await)
+}
+
 /// `POST /api/v1/context/sources` -- connect a sensor or camera as personal context.
 pub(crate) async fn connect_context_source(
     State(state): State<Arc<AppState>>,
@@ -23065,6 +23250,7 @@ pub(crate) async fn connect_context_source(
             Json(json!({"error": format!("unknown source kind: {}", body.kind)})),
         ));
     };
+    refuse_a_guest_the_home(&state, &owner, kind).await?;
     // Refuse here: a source with no connector would look connected and never produce anything.
     let availability = kind.availability();
     if availability != pond_core::context::domain::SourceAvailability::Landed {

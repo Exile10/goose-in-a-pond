@@ -26,6 +26,7 @@ use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::ports::recipe::AgentRecipeRepository;
 use pond_core::user_data::ports::scheduler::SchedulerPort;
 use pond_core::user_data::ports::settings::SettingsRepository;
+use pond_core::user_data::services::run_say::held_to_a_guest;
 use pond_infra::broadcast_notification_sender::BroadcastNotificationSender;
 
 /// How often schedules and daily times are checked; a run may start up to this late.
@@ -243,6 +244,13 @@ async fn queue(
         FiringReason::Schedule { .. } | FiringReason::Daily { .. } => None,
     };
     let owner = activations::activation_owner(member.as_deref(), agent.owner_profile_id.as_deref());
+    // The run says what a camera, a sensor or a device just did, which a guest is not told. The
+    // agent may be from when its owner lived here.
+    if let (FiringReason::Event(matched), Some(owner)) = (&firing.reason, owner.as_deref()) {
+        if matched.source.is_some() && held_to_a_guest(owner, Some(deps.profiles.as_ref())).await {
+            return;
+        }
+    }
     let members = match deps.profiles.list().await {
         Ok(members) => members,
         Err(e) => {
@@ -370,7 +378,15 @@ impl BeforeHookSources {
             context.weather = self.weather_line().await;
         }
         if hooks.contains(&BeforeHook::Presence) && !private {
-            context.presence = self.presence_lines(&timezone, now).await;
+            context.presence_withheld = match scope {
+                ProfileScope::Owner(member) => {
+                    held_to_a_guest(member, Some(self.profiles.as_ref())).await
+                }
+                ProfileScope::Household | ProfileScope::Guest => false,
+            };
+            if !context.presence_withheld {
+                context.presence = self.presence_lines(&timezone, now).await;
+            }
         }
         context
     }
@@ -596,3 +612,6 @@ pub fn agent_notification(task: &LongTask, agent: &str, summary: &str) -> Notifi
         data: Some(OpenScreen::chat(task.origin_session_id()).merged_into(fields)),
     }
 }
+
+#[cfg(test)]
+mod tests;

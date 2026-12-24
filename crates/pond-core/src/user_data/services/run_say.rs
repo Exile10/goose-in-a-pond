@@ -1,4 +1,4 @@
-//! Whose say a schedule's run has, when nobody is present to ask.
+//! Whose say work done with nobody present has: a schedule's run, a long task's, a job left waiting.
 
 use crate::user_data::domain::profile::Role;
 use crate::user_data::domain::schedule::{Schedule, TIMER_ID_PREFIX};
@@ -14,6 +14,36 @@ pub enum RunSay {
         made_by: Option<String>,
         role: Option<Role>,
     },
+}
+
+/// Whether work done for `member` is held to a guest's by the role they have now, so it reads no
+/// camera event and no sensor history. One who is gone, or whose role cannot be read, is.
+pub async fn held_to_a_guest(
+    member: &str,
+    members: Option<&(dyn ProfileRepository + Send + Sync)>,
+) -> bool {
+    let found = match members {
+        Some(members) => members.get(member).await,
+        None => Err(anyhow::anyhow!("no member store is installed")),
+    };
+    let role = match found {
+        Ok(found) => found.map(|profile| profile.role),
+        Err(e) => {
+            tracing::warn!(error = %e, member, "could not read a member's role; holding their work to a guest's");
+            None
+        }
+    };
+    let held = matches!(role, None | Some(Role::Guest));
+    if held {
+        tracing::info!(
+            target: "giap::trace",
+            kind = "work_held_to_a_guest",
+            member,
+            ?role,
+            "work done for a guest reads no camera event and no sensor history"
+        );
+    }
+    held
 }
 
 /// The household's, which set `schedule` up, unless who made it is a guest now, whose run may do no
@@ -56,5 +86,37 @@ pub async fn say_of(
     RunSay::Guests {
         made_by: Some(maker),
         role,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::user_data::domain::profile::CreateProfileRequest;
+    use crate::user_data::mocks::mock_profile::MockProfileRepository;
+
+    #[tokio::test]
+    async fn work_is_held_to_a_guest_by_the_role_its_member_has_now() {
+        let members = MockProfileRepository::new();
+        let ada = members
+            .create(CreateProfileRequest {
+                display_name: "Ada".into(),
+                avatar_emoji: String::new(),
+            })
+            .await
+            .unwrap()
+            .id;
+
+        assert!(!held_to_a_guest(&ada, Some(&members)).await);
+        members.set_role(&ada, Role::Guest, None).await.unwrap();
+        assert!(held_to_a_guest(&ada, Some(&members)).await);
+        members.set_role(&ada, Role::Member, None).await.unwrap();
+        assert!(!held_to_a_guest(&ada, Some(&members)).await);
+
+        assert!(held_to_a_guest("removed", Some(&members)).await);
+        assert!(
+            held_to_a_guest(&ada, None).await,
+            "nobody can say who she is"
+        );
     }
 }

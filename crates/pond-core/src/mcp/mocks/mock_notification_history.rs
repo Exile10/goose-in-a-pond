@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 
-use crate::mcp::domain::notification_history::{HistoryAudience, HistoryEntry};
+use crate::mcp::domain::notification_history::{HistoryAudience, HistoryEntry, NoticeReach};
 use crate::mcp::ports::notification::Notification;
 use crate::mcp::ports::notification_history::NotificationHistory;
 
@@ -58,7 +58,12 @@ impl NotificationHistory for MockNotificationHistory {
         Ok(())
     }
 
-    async fn list_for_device(&self, device_id: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
+    async fn list_for_device(
+        &self,
+        device_id: &str,
+        limit: usize,
+        reach: NoticeReach,
+    ) -> Result<Vec<HistoryEntry>> {
         self.refuse()?;
         let read = self.read.lock().unwrap();
         Ok(self
@@ -67,7 +72,7 @@ impl NotificationHistory for MockNotificationHistory {
             .unwrap()
             .iter()
             .rev()
-            .filter(|(_, audience)| audience.admits(device_id))
+            .filter(|(n, audience)| audience.admits(&n.id, device_id, reach))
             .take(limit)
             .map(|(n, _)| HistoryEntry {
                 id: n.id.clone(),
@@ -81,7 +86,7 @@ impl NotificationHistory for MockNotificationHistory {
             .collect())
     }
 
-    async fn mark_read(&self, device_id: &str, ids: &[String]) -> Result<u64> {
+    async fn mark_read(&self, device_id: &str, ids: &[String], reach: NoticeReach) -> Result<u64> {
         self.refuse()?;
         let records = self.records.lock().unwrap();
         let mut read = self.read.lock().unwrap();
@@ -89,7 +94,7 @@ impl NotificationHistory for MockNotificationHistory {
         for id in ids {
             let visible = records
                 .iter()
-                .any(|(n, audience)| &n.id == id && audience.admits(device_id));
+                .any(|(n, audience)| &n.id == id && audience.admits(id, device_id, reach));
             if visible && read.insert((id.clone(), device_id.to_string())) {
                 marked += 1;
             }

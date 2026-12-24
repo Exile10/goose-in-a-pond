@@ -233,7 +233,10 @@ field, and for a timer, so whoever hears one can stop it.
   maker, any member.
 - **Run**, or answer a missed run: any member.
 - **A guest** does none of this, over REST or in chat, not even to one they made before they were a
-  guest. Nor, over REST, does a device linked to nobody in a home of several.
+  guest. Nor, over REST, does a device linked to nobody in a home of several. The run of a schedule whose
+  maker is a guest now, or cannot be read, is a visitor's turn: it reads no camera event and no sensor
+  history (`RunReach`), and nor does a guest's own reminder. What a run said is read by those who live here
+  and by its maker.
 - **In chat**, someone Goose cannot tell apart (a voice nobody recognised, a phone linked to nobody)
   may still make a schedule and change one with no maker: it may well be a member. Anyone at all
   stops a timer.

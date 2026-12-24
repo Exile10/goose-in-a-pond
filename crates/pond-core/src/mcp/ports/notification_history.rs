@@ -8,7 +8,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 
-use crate::mcp::domain::notification_history::{HistoryAudience, HistoryEntry};
+use crate::mcp::domain::notification_history::{HistoryAudience, HistoryEntry, NoticeReach};
 use crate::mcp::ports::notification::Notification;
 
 #[async_trait]
@@ -17,12 +17,17 @@ pub trait NotificationHistory: Send + Sync {
     /// and keeps every device's read state; its audience is the one first recorded.
     async fn record(&self, notification: &Notification, audience: &HistoryAudience) -> Result<()>;
 
-    /// The newest `limit` notices `device_id` may read ([`HistoryAudience::admits`]), newest
-    /// first, each with that device's read state.
-    async fn list_for_device(&self, device_id: &str, limit: usize) -> Result<Vec<HistoryEntry>>;
+    /// The newest `limit` notices `device_id` may read at `reach` ([`HistoryAudience::admits`]),
+    /// newest first, each with that device's read state.
+    async fn list_for_device(
+        &self,
+        device_id: &str,
+        limit: usize,
+        reach: NoticeReach,
+    ) -> Result<Vec<HistoryEntry>>;
 
     /// Mark these notices read for `device_id`. An id the device may not read, or that does not
     /// exist, is skipped, never an error, so a client cannot learn which ids exist. Returns how
     /// many were newly marked.
-    async fn mark_read(&self, device_id: &str, ids: &[String]) -> Result<u64>;
+    async fn mark_read(&self, device_id: &str, ids: &[String], reach: NoticeReach) -> Result<u64>;
 }

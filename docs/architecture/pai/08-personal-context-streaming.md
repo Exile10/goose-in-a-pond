@@ -185,7 +185,10 @@ lives, and GOTG already has an authenticated, rate-limited, paired channel.
   `(source_id, external_id)`.
 - `POST /api/v1/context/webhook/{source_id}` — for push-capable providers, with per-source secret
   verification. The first inbound webhook receiver in the product.
-- `GET|POST|DELETE /api/v1/context/sources` — connect, list, disconnect.
+- `GET|POST|DELETE /api/v1/context/sources` — connect, list, disconnect. A guest connects no camera
+  or sensor: what those see is the home's (`SourceKind::shows_the_home`). One from when they were a
+  member is fed nothing and read by nobody while they are a guest (`sqlite_context.rs :: home_sql`,
+  and the vector index's own `scope_sql`).
 - A `giap-context` MCP extension: `search_context`, `get_recent_context`. Read-only, joining the
   tool-group catalog so [PAI-3](./03-context-governor.md)'s narrowing applies.
 

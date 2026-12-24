@@ -430,7 +430,11 @@ Place = { "id", "label", "lat", "lng", "radius_m" }
 - `DELETE /me/todos/{id}` → 204
 - `POST /me/todos/{id}/answer` `{"answer":"done|not_yet|drop", "snooze_minutes"?}` → Todo
 - `GET /me/hooks/sources` → `{"places":[Place], "sources":[{"id", "kind":
-  "presence|camera|device|sensor|web_watch|cart|connector", "label", "events":[{"id","label"}]}]}`
+  "presence|camera|device|sensor|web_watch|cart|connector", "label", "events":[{"id","label"}]}]}`.
+  A guest, or a member whose role cannot be read, is offered no camera and no sensor, and a to-do
+  given a new hook on one is `403`. A hook left from when they were a member stays on its to-do, which
+  they can still edit, and does not fire while they are a guest (2026-12-24); times, places and their
+  own arrivals still do
 - `POST /me/places` `{label, lat, lng, radius_m?}` → Place; `DELETE /me/places/{id}` → 204
 - `POST /me/places/{id}/event` `{"transition":"arrive|leave"}` → 202 (the phone's geofence)
 - `POST /hooks/in/{token}` (public; the token is the credential) → 202: a webhook connector's

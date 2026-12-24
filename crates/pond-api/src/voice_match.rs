@@ -353,8 +353,14 @@ pub(crate) async fn post_take(
     })))
 }
 
-/// `GET /api/v1/voice/prints`
-pub(crate) async fn get_prints(State(state): State<Arc<AppState>>) -> Result<Json<Value>, Refusal> {
+/// `GET /api/v1/voice/prints`: every member's, or only their own for a guest, and none for a phone
+/// linked to nobody.
+pub(crate) async fn get_prints(
+    State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
+) -> Result<Json<Value>, Refusal> {
+    let everyone = crate::member_access::lives_here(&state, &caller).await?;
+    let own = crate::member_access::member_of(&state, &caller).await;
     let engine = engine(&state)?;
     let status = engine.model_status();
     let prints = voice_prints(&state)
@@ -365,6 +371,7 @@ pub(crate) async fn get_prints(State(state): State<Arc<AppState>>) -> Result<Jso
     let profiles = state.profile_repo.list().await.map_err(failed)?;
     let rows: Vec<Value> = profiles
         .iter()
+        .filter(|profile| everyone || own.as_ref() == Some(&profile.id))
         .map(|profile| {
             let mine = by_member.iter().find(|m| m.profile_id == profile.id);
             json!({

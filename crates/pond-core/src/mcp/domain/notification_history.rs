@@ -22,15 +22,39 @@ pub enum HistoryAudience {
     Devices(Vec<String>),
 }
 
+/// How much of the household's notices the holder of a device may read, decided from who it belongs
+/// to each time it asks, so a changed role or a new link counts at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeReach {
+    /// Somebody who lives here: the household's notices, and those sent to this device.
+    Household,
+    /// A guest, or nobody the Pond knows: only what was addressed to this device or its member.
+    OwnOnly,
+}
+
 impl HistoryAudience {
-    /// Whether `device_id` may read a notice with this audience. The store applies the same rule
-    /// in its query; this is the rule's single statement, for the mock and for the tests.
-    pub fn admits(&self, device_id: &str) -> bool {
+    /// Whether `device_id` may read notice `notice_id` with this audience. The store applies the
+    /// same rule in its query; this is the rule's single statement, for the mock and for the tests.
+    pub fn admits(&self, notice_id: &str, device_id: &str, reach: NoticeReach) -> bool {
         match self {
-            Self::Household { except_device } => except_device.as_deref() != Some(device_id),
-            Self::Devices(devices) => devices.iter().any(|d| d == device_id),
+            Self::Household { except_device } => {
+                reach == NoticeReach::Household && except_device.as_deref() != Some(device_id)
+            }
+            Self::Devices(devices) => {
+                devices.iter().any(|d| d == device_id)
+                    && (reach == NoticeReach::Household || !is_household_copy(notice_id, device_id))
+            }
         }
     }
+}
+
+/// Whether a notice recorded for `device_id` alone is one phone's copy of household words: its own
+/// id ends in the device's. A notice meant for one member or device is recorded under its own id,
+/// and only its queued copies carry the device's.
+pub fn is_household_copy(notice_id: &str, device_id: &str) -> bool {
+    notice_id
+        .strip_suffix(device_id)
+        .is_some_and(|rest| rest.ends_with(':'))
 }
 
 /// One notice as a device reads it from the history: the notice under its household id (never a
@@ -69,28 +93,45 @@ mod tests {
         let everyone = HistoryAudience::Household {
             except_device: None,
         };
-        assert!(everyone.admits("dashboard"));
-        assert!(everyone.admits("phone-a"));
+        assert!(everyone.admits("n1", "dashboard", NoticeReach::Household));
+        assert!(everyone.admits("n1", "phone-a", NoticeReach::Household));
 
         let not_the_actor = HistoryAudience::Household {
             except_device: Some("phone-a".into()),
         };
-        assert!(!not_the_actor.admits("phone-a"));
-        assert!(not_the_actor.admits("phone-b"));
-        assert!(not_the_actor.admits("dashboard"));
+        assert!(!not_the_actor.admits("n1", "phone-a", NoticeReach::Household));
+        assert!(not_the_actor.admits("n1", "phone-b", NoticeReach::Household));
+        assert!(not_the_actor.admits("n1", "dashboard", NoticeReach::Household));
     }
 
     #[test]
     fn an_addressed_notice_reaches_only_its_devices() {
         let liz = HistoryAudience::Devices(vec!["phone-liz".into(), "dashboard-liz".into()]);
-        assert!(liz.admits("phone-liz"));
-        assert!(liz.admits("dashboard-liz"));
-        assert!(!liz.admits("phone-jerry"));
-        assert!(!liz.admits("kitchen-tablet"));
+        for reach in [NoticeReach::Household, NoticeReach::OwnOnly] {
+            assert!(liz.admits("n1", "phone-liz", reach));
+            assert!(liz.admits("n1", "dashboard-liz", reach));
+            assert!(!liz.admits("n1", "phone-jerry", reach));
+            assert!(!liz.admits("n1", "kitchen-tablet", reach));
+        }
 
         assert!(
-            !HistoryAudience::Devices(Vec::new()).admits("anyone"),
+            !HistoryAudience::Devices(Vec::new()).admits("n1", "anyone", NoticeReach::Household),
             "a member with no device has nobody reading their notice, not everybody"
         );
+    }
+
+    #[test]
+    fn a_guest_reads_no_household_notice_however_it_was_recorded() {
+        let everyone = HistoryAudience::Household {
+            except_device: None,
+        };
+        assert!(!everyone.admits("n1", "phone-ada", NoticeReach::OwnOnly));
+
+        // A digest of household notices is recorded for one phone, under an id naming it.
+        let one_phone = HistoryAudience::Devices(vec!["phone-ada".into()]);
+        assert!(!one_phone.admits("quiet-1:phone-ada", "phone-ada", NoticeReach::OwnOnly));
+        assert!(one_phone.admits("quiet-1:phone-ada", "phone-ada", NoticeReach::Household));
+        assert!(one_phone.admits("reminder-1", "phone-ada", NoticeReach::OwnOnly));
+        assert!(one_phone.admits("about-phone-ada", "phone-ada", NoticeReach::OwnOnly));
     }
 }

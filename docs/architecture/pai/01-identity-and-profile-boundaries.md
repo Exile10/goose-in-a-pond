@@ -13,6 +13,7 @@ Verified against code 2026-08-03.
 > and the chat routes were closed 2026-11-05 (section 4f); what one member may change of another's,
 > 2026-12-22 (sections 4g and 4h). **2026-12-23:** sections 4i to 4k and 4o are done here, 4l and 4m
 > are on branches of their own, and what needs a decision is in one list, section 4n.
+> **2026-12-24:** a guest is not shown the home (section 4p).
 > Programme summary: [checklist section 0](./00-checklist.md).
 
 ---
@@ -1055,6 +1056,7 @@ hardware.
 
 - Any member may still reword or re-tier a shared memory, which can empty it of its meaning.
 - Every paired device, a guest's included, reads the household's event log (`GET /activity`).
+  **2026-12-24:** closed (4p).
 
 **2026-12-23:** both still open, and both need a decision (section 4n).
 
@@ -1251,8 +1253,8 @@ passes the check; a member's and an unlinked one do not. Recovery still checks n
 ## 4n. Open, and each needs a decision (2026-12-23)
 
 Each was read in the code on 2026-12-23. Five were also reproduced that day on a scratch pond on the
-Mac, and say so. The rest were only read. Six were closed later that day and say so; the other five
-are open.
+Mac, and say so. The rest were only read. Six were closed later that day and one on 2026-12-24, and say
+so; the other four are open.
 
 - **A guest's timer acts for the household.** `set_timer` asks who is speaking only for a private
   one, and `create_schedule` refuses only a guest the pond can name, not a voice or phone it does
@@ -1282,7 +1284,7 @@ are open.
   `activate_model` is the owner's.
 - **A shared memory can be reworded or re-tiered by any member**, and by a guest with a profile:
   `update_memory` checks only that the caller can read it. Deleting one is the owner's.
-- **Every paired device reads `GET /activity`**, a guest's included.
+- **Every paired device reads `GET /activity`**, a guest's included. **2026-12-24:** closed (4p).
 - **Removing a member does not sign their phones out.** `delete_profile` revokes no token; the phone
   stays paired and linked to nobody.
 - **Recovering remote access checks no role.** `recovery::request` asks for the home network, a valid
@@ -1314,8 +1316,8 @@ guest could set a timer to do what they were refused. Chat named every device to
   address without its login, as `GET /vision/status` gives everyone (`redact_source`). A login among the
   address's settings (`?usr=…&pwd=…`) is hidden too; one that is a plain part of the path cannot be told
   from the stream's name. A form that sends the address back keeps the stored login. One edited while
-  its login is hidden is refused, or the login would be lost. The activity list, which every paired
-  phone reads, records that the address changed and never what to, for older entries too
+  its login is hidden is refused, or the login would be lost. The activity list, which any
+  member reads (4p), records that the address changed and never what to, for older entries too
   (`without_withheld_values`).
 - In chat, a known guest changes neither the camera settings (`configure_vision_bus`) nor the
   microphone and speaker (`set_audio_device`). They may still ask what those are.
@@ -1370,6 +1372,106 @@ and with members added part way, and refuses a second phone that is not the one 
 - A routine or rule that switches a device itself, without asking the model, is not checked against its
   maker. A guest can make none; one who became a guest later keeps those they made.
 - A dashboard on another computer, linked to nobody in a home of several, no longer saves settings.
+
+## 4p. A guest is not shown the home (2026-12-24)
+
+### What the pond did
+
+Seen on a real phone linked to nobody, in a home of several: the live camera, event pictures with the
+owner's name, every household notice (the owner's Daily Brief and "My Pond unlocked" among them) and the
+activity list. A new chat greeted it by the owner's first name, and `get_user_profile` told the model the
+speaker was the owner. The owner decided that neither a guest's phone nor one linked to nobody may see
+any of it.
+
+### What changed
+
+"Lives here" is what `is_member` already meant: a member, the owner, a developer, the pond's own screen,
+and in a home of one a phone linked to nobody. First-run setup is unchanged: the phone setting the pond up
+is let through (`member_access::lives_here`).
+
+- **Cameras, activity, sensor history.** `audience.rs :: MEMBERS` lists every read that shows the home:
+  pictures, streams, camera events and dismissing one, the camera list and status, the enrolled faces, the
+  activity list and its summary, a sensor's readings, and the results of schedules as they finish. Anyone
+  else gets the usual 403 naming the owner, or 503 when the pond cannot tell who asks. An open stream is
+  checked again every 5 s and ends (`stream_ended_for_visitor`).
+- **One's own face and voice stay one's own to look at.** A guest reads their own enrolment
+  (`require_household_or_self`), and `GET /voice/prints` lists only theirs.
+- **The room's voice stream** opens without words for a visitor, as before. One a member has open now ends
+  when they become one; asking again opens it without the words.
+- **Notices.** A visitor's phone is sent, woken for, shown and counted only what is addressed to its member
+  or to it. How a copy is told apart, and what happens to those stored already, is in
+  [notifications](../notifications.md).
+- **Chat.** `AgentRequest::from_visitor` marks such a turn. The camera and sensor-history groups are
+  withheld from it (`groups_denied_to_visitors`), it is not told what the house has been doing, and
+  `VISITOR_RULE` tells the model not to take the speaker for the main member, whose name is in the house's
+  own prompt.
+- **Who is asking.** `get_user_profile` answered every member with `settings.user_name`, the main member's
+  name; a member who asked "Who am I" was told he was the owner. It names the member the turn is for now, a
+  guest with a profile included, and says "not known" to a phone linked to nobody (`system.rs ::
+  who_is_asking`). A locked phone is told "not known" too, the main member's own included, since nothing
+  says who holds it (`DelegationAuthority::device_locked`). The main member's name is the answer only for a
+  turn no phone sent: a voice in the room, or a run with nobody present. The
+  voice's "Hi {name}" on starting names nobody in a home of several.
+- **Runs left behind.** A guest's own reminder runs as them, so until now it read the cameras and sensors
+  their chat may not. The starter's role now decides, at each run: a reminder's, and a schedule's whose
+  maker is a guest, are a visitor's turn, and a long task's helpers hold no camera or sensor tool
+  (`run_say.rs :: held_to_a_guest`, `long_task_authority`). A role that cannot be read is a guest's.
+- **Goose's own look around the house.** A guest is never the one a review is written for, however recently
+  they spoke (`audience_for_review`), as its brief says what the cameras saw. A job left waiting for a
+  member who has become a guest does not fire on a camera or sensor, and looks nothing up.
+- **To-do hooks.** A guest is offered no camera or sensor to hang a to-do on, and giving one such a
+  hook is refused, a source left off the list included (`home_hook_refused`). One made while they were a
+  member stays, can still be edited, and does not fire (`TodoHookEngine::pass`). Hooks on a time, a place or their own
+  arrival work as before.
+- **Agents.** An agent whose owner is a guest now does not start on a camera, sensor or device event
+  (`agent_activations.rs :: queue`), and a run it starts at a time is not told who is home.
+- **When a rule fired.** A rule on a camera fires when the camera sees something, so `last_fired` and
+  `last_run` were a list of its sightings. A visitor reads neither (`withhold_firings`), and a guest who
+  made the rule as a member no longer reads its runs.
+- **Context and recall.** What a camera or sensor source kept for a guest is read by nobody while they are
+  one, and no household notice is recalled into a guest's turn (`notice_reach.rs`).
+- **What a schedule said** (`GET /schedules/{id}/runs`) is read by those who live here and by its maker.
+- **My Pond.** A guest's phone is refused with `admin_members_only` before a passcode is read, and an unlock
+  or a kept key stops counting the moment its member becomes a guest. The same phone is refused
+  `POST /pairing/recovery-pin/recover` before the card is read. A phone linked to nobody still may offer
+  the card there, on purpose: it is the household's last way back in, and the main member's replacement
+  phone may not be linked yet.
+- `GET /settings` leaves `user_name` blank for them, which is what the apps greet by.
+
+**Other callers are untouched.** The REST chat routes set `from_visitor` from the device that sent the
+turn, and the schedule executor sets it on a run a guest left behind. A voice the room does not recognise,
+the household's own schedules, one a member made and any other unattended turn have no visitor behind them,
+so it stays false and they may do what they could before. So may a member's locked phone, and a
+member a face named on a shared screen. A turn a restart cut off is a visitor's when the conversation was
+begun on a visitor's phone.
+
+### Tests
+
+`pond-api` `visitors_see_no_household.rs`, through the router with an owner, a member, a guest and an
+unlinked phone: each read, a role changed or a phone linked later, an open stream, notices sent and stored,
+chat on every route, and a home of one. `pond_admin_routes.rs` and `schedule_owners.rs` for My Pond and
+what a schedule said. `pond-infra` `notice_reach.rs`, `sqlite_context.rs`, `sqlite_vector_index.rs` and the
+queue, history and recipients tests. `pond-core` `tool_selection.rs`, `run_say.rs`, `long_task_runner` and
+`proactive_review.rs`, `todo_hooks` and `agent_activations`, `pond-server` `schedule_executors.rs`,
+`intention_runner` and `agent_activations`, `pond-mcp-server`
+`session_meta.rs` and `system.rs`,
+`pond-adapters-goose` `goose_agent.rs`. `scripts/live_checks.py ::
+section_what_each_phone_may_do` asks the same of a running pond.
+
+### Still open
+
+- A visitor still reads the rooms, devices and their states, the members' names, the rules (a camera's
+  among them) and the names of the household's schedules.
+- `POST /faces/identify` and `/faces/identify-burst` still name whom a picture shows, for a shared screen
+  linked to nobody.
+- `GET /settings` gives every member `user_name`, the main member's. The phone greets by its own member's
+  name first; the dashboard, which is the pond's own screen, greets by this one.
+- `GET /lane` tells any paired phone how long ago somebody last used the pond, and `GET /usage/summary` the
+  tokens every conversation has used. Neither names anyone or says what was asked.
+- `POST /camera/events` and `POST /sensors` take a reading from any paired device, a guest's phone too, so a
+  guest can set off the household's rules with one that never happened. It shows them nothing.
+- What a member was told before they became a guest stays theirs to read: the suggestions, notices and answers
+  in their own Goose thread, some of which say what a camera saw.
 
 ---
 
@@ -1506,6 +1608,8 @@ On the Mac, on the code of section 4o:
   model copied in, and passed; inside the script it still gives up waiting for that download on a slow link.
 * The first pass with the role section is long enough for the pond to run a long-task step of its own,
   which failed "a job that never ran still says so". That check now asks the database which jobs ran.
+
+The code of section 4p (2026-12-24) has its tests and live checks written and no run recorded here yet.
 
 **Not proved.** No run yet on the Orin with two linked phones and a guest. Until then these sections
 rest on tests and on a scratch pond on the Mac. 4l and 4m are on other branches and are not covered.

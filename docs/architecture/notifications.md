@@ -58,14 +58,43 @@ Each producer picks how far its notice goes, through one `NotificationSender` me
 | Method | Reaches | Queued and pushed to phones | In the household's history |
 |---|---|---|---|
 | `publish_live` | screens connected right now | never: transient status (the model warming up) | never; marked `data.transient = true` |
-| `broadcast` | the household: connected screens, and every paired phone's own copy | yes | every device |
-| `broadcast_except(device)` | every paired phone but `device`, which caused it | yes; no live broadcast copy, since the stream would hand that to `device` too | every device but `device` |
+| `broadcast` | the household: connected screens, and every paired phone's own copy, a visitor's aside (below) | yes | every device of those who live here |
+| `broadcast_except(device)` | every paired phone but `device`, which caused it | yes; no live broadcast copy, since the stream would hand that to `device` too | the same, but `device` |
 | `send` | one device | yes | that device |
 | `MemberNotifier::notify_member` | one member's own devices, never a broadcast | yes | that member's devices at the time |
 
 Before 2026-10-27 the warm-up status ("Pond is getting ready", "Pond is ready") went through
 `broadcast`, so once broadcasts became durable every restart queued and pushed both to every paired
 phone. It is `publish_live` now; a test pins that a warm-up is never queued for a phone.
+
+## A visitor's phone gets only its own (2026-12-24)
+
+A guest's phone, and one linked to nobody in a home of several, is a visitor's. It gets a notice
+addressed to its own member (their reminder, their agent's answer) or to itself (a reply to a
+conversation begun on it), and none of the household's.
+
+- **Sending.** `SqliteNotificationRecipients` leaves visitors' phones out of a broadcast, so no copy is
+  queued and no push wakes them. A household notice held for quiet hours is dropped for a phone that
+  became a visitor's meanwhile, and no second wake is sent for one.
+- **Reading.** `pending`, the history, marking read and the stream all ask who the caller is now
+  (`member_access::notice_reach`), and the stream asks again for each notice. A household copy stored
+  while the phone was a member's stays stored and is not served; made a member again, it is.
+- **Telling the two apart on the Pond.** The history says whom a queued copy was for: a copy is
+  the phone's own only when the history has it as addressed to that device (`notice_reach.rs` in
+  `pond-infra`). One it does not know is taken for the household's. A notice recorded for one device
+  under an id that ends in the device's is a copy of household words, such as the quiet-hours digest.
+- **Telling the two apart on the phone.** Every copy of a household notice, queued, streamed or in the
+  history, carries `data.audience = "household"`, the quiet-hours digest too when it repeats one. A
+  notice addressed to a member or a device carries no such key. So a phone that becomes a visitor's can
+  hide what it already holds: a notice is the household's when `data.audience` is `"household"` or its
+  `target` is `"broadcast"`. `BroadcastNotificationSender` sets the key; producers do not. Copies queued
+  before 2026-12-24 have none, and go with the queue's 30 days. The push that wakes a phone carries
+  neither the key nor the notice's words.
+- A live-only status (the warm-up) does not reach a visitor's open stream either.
+- A caller the pond cannot place gets `503`, never an empty list.
+
+The low-battery alert used to be queued for each paired phone by itself. It is a household broadcast
+now, so it follows these rules and reaches the dashboard's history.
 
 ## How a notice reaches a phone (2026-10-20)
 

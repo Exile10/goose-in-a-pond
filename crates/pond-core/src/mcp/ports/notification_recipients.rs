@@ -13,6 +13,8 @@ pub const PHONE_CLIENT_TYPE: &str = "gotg";
 #[async_trait]
 pub trait NotificationRecipients: Send + Sync {
     /// Ids of the phones ([`PHONE_CLIENT_TYPE`]) that hold a live pairing (an unrevoked
-    /// session token), oldest pairing first. A failed read is an error, never an empty list.
+    /// session token) and belong to somebody who lives here, oldest pairing first. A guest's phone,
+    /// or one linked to nobody in a home of several, gets no household notice and no wake for one.
+    /// A failed read is an error, never an empty list.
     async fn paired_phones(&self) -> Result<Vec<String>>;
 }

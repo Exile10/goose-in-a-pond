@@ -133,9 +133,11 @@ caller's own device routes. The rest of the API waits for onboarding.
 ### Checks inside handlers
 
 The route summary's "Also" column names these. Every route is also in one list of
-`crates/pond-api/src/audience.rs` or its tests: the owner's, any member's but a guest's, one whose
-handler checks the caller, or anyone paired. The first two are enforced in front of the handlers,
-and a test fails for a route in none of the lists.
+`crates/pond-api/src/audience.rs` or its tests: the owner's, any member's but a guest's, what only
+those who live here may see (`MEMBERS`: the cameras, the activity list, sensor history), one whose
+handler checks the caller, or anyone paired. The first three are enforced in front of the handlers,
+and a test fails for a route in none of the lists. A stream among them is checked again every 5 s,
+and ends for a caller who stops being a member.
 
 | Check | Rule | Refusal |
 |---|---|---|
@@ -242,6 +244,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | PUT | /pairing/lock | token +onb | main member | Lock or unlock pairing |
 | PUT | /pairing/recovery-pin | token +onb | main member | Set the recovery PIN |
 | DELETE | /pairing/recovery-pin | token +onb | main member | Remove it |
+| POST | /pairing/recovery-pin/recover | token +onb | the administrator card, not from a guest's device | Set a forgotten recovery PIN |
 | PUT | /pairing/owner | token +onb | main member | Hand the main member's seat, and the owner role, to another member |
 | GET | /pairing/requests | token +onb | main member | The phones waiting to be let in |
 | POST | /pairing/requests/{id}/approve | token +onb | main member | Let a waiting phone in |
@@ -272,7 +275,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
-| GET | /settings | token | a camera's address comes without its login for a guest, or a device linked to nobody in a home of several | The whole `Settings` record |
+| GET | /settings | token | a camera's address comes without its login for a guest, or a device linked to nobody in a home of several, `user_name` comes blank for the same | The whole `Settings` record |
 | PUT | /settings | wizard | not a guest, unless setting the pond up; owner, to change `primary_profile_id`, `chat_model` or `chat_provider` | Partial update; answers with the merged record, read by the same rule as `GET /settings` |
 
 ### Chat and runs
@@ -316,7 +319,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | POST | /voice/calibrate | wizard | not a guest, unless setting the pond up | Add a wake-phrase calibration sample |
 | DELETE | /voice/calibrate | wizard | not a guest, unless setting the pond up | Clear wake-phrase calibration, or with `?variant=` forget one variant |
 | POST | /voice/takes | token +onb | self or owner | Teach Voice Match from one recorded take |
-| GET | /voice/prints | token +onb | | Every member's Voice Match state |
+| GET | /voice/prints | token +onb | a guest gets their own only | Every member's Voice Match state |
 | DELETE | /voice/prints/{profile_id} | token +onb | self or owner | Forget a member's voice; their face stays |
 | POST | /voice/prints/model | token +onb | not a guest | Fetch the speaker model again |
 | GET | /voice/prints/model/file | token +onb | | The speaker model, for a phone that checks its own wake phrase |
@@ -385,11 +388,11 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | GET | /devices/self | token | paired device | The caller's device, its member and its role |
 | POST | /devices/{id}/push-token | token | own device | Set the device's push token |
 | DELETE | /devices/{id}/push-token | token | own device | Remove it |
-| GET | /notifications/stream | token | own device | Notifications for one device (SSE) |
-| GET | /notifications/pending | token | paired device | The caller's unacknowledged notifications |
+| GET | /notifications/stream | token | own device, a guest gets their own only | Notifications for one device (SSE) |
+| GET | /notifications/pending | token | paired device, a guest gets their own only | The caller's unacknowledged notifications |
 | POST | /notifications/{id}/ack | token | paired device | Mark one of the caller's notifications delivered |
 | POST | /notifications/{id}/opened | token | paired device | Record that the person opened one of the caller's notifications |
-| GET | /notifications/history | token | paired device | The household notices the caller may read, with its read state |
+| GET | /notifications/history | token | paired device, a guest gets their own only | The household notices the caller may read, with its read state |
 | POST | /notifications/history/read | token | paired device | Mark history notices read for the caller |
 | GET | /devices | token +onb | | All registered devices |
 | POST | /devices | token +onb | not a guest | Register a device |
@@ -411,23 +414,23 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
 | POST | /sensors | token +onb | | Record a reading |
-| GET | /sensors/{device_id} | token +onb | | Recent readings, optionally aggregated |
+| GET | /sensors/{device_id} | token +onb | not a guest, unless setting the pond up | Recent readings, optionally aggregated |
 | POST | /camera/events | token +onb | | Record a camera event |
-| GET | /camera/events | token +onb | | List camera events |
-| PATCH | /camera/events/{id}/acknowledge | token +onb | | Dismiss a camera alert |
-| GET | /camera/events/{id}/snapshot | token +onb | `?token=`, consent | One event's JPEG |
-| GET | /cameras | token +onb | | Known cameras and whether each is live |
-| GET | /camera/snapshot | token +onb | `?token=`, consent | The configured camera's latest JPEG |
-| GET | /camera/{camera_id}/snapshot | token +onb | `?token=`, consent | A camera's latest JPEG |
-| GET | /camera/stream | token +onb | `?token=`, consent | The configured camera as MJPEG |
-| GET | /camera/{camera_id}/stream | token +onb | `?token=`, consent | A camera as MJPEG |
-| GET | /vision/status | token +onb | | What the camera pipeline is doing, and why when it is not |
-| GET | /vision/config | token +onb | | The vision settings as the pipeline applies them |
+| GET | /camera/events | token +onb | not a guest, unless setting the pond up | List camera events |
+| PATCH | /camera/events/{id}/acknowledge | token +onb | not a guest, unless setting the pond up | Dismiss a camera alert |
+| GET | /camera/events/{id}/snapshot | token +onb | `?token=`, consent, not a guest, unless setting the pond up | One event's JPEG |
+| GET | /cameras | token +onb | not a guest, unless setting the pond up | Known cameras and whether each is live |
+| GET | /camera/snapshot | token +onb | `?token=`, consent, not a guest, unless setting the pond up | The configured camera's latest JPEG |
+| GET | /camera/{camera_id}/snapshot | token +onb | `?token=`, consent, not a guest, unless setting the pond up | A camera's latest JPEG |
+| GET | /camera/stream | token +onb | `?token=`, consent, not a guest, unless setting the pond up | The configured camera as MJPEG |
+| GET | /camera/{camera_id}/stream | token +onb | `?token=`, consent, not a guest, unless setting the pond up | A camera as MJPEG |
+| GET | /vision/status | token +onb | not a guest, unless setting the pond up | What the camera pipeline is doing, and why when it is not |
+| GET | /vision/config | token +onb | not a guest, unless setting the pond up | The vision settings as the pipeline applies them |
 | PUT | /vision/config | token +onb | not a guest | Change and save vision settings |
-| GET | /vision/events/stream | token +onb | consent | Camera events as they happen (SSE) |
-| GET | /rules | token +onb | | Every sensor rule |
+| GET | /vision/events/stream | token +onb | consent, not a guest, unless setting the pond up | Camera events as they happen (SSE) |
+| GET | /rules | token +onb | | Every sensor rule. `last_fired` is null for a guest or an unlinked phone |
 | POST | /rules | token +onb | not a guest | Create a sensor rule |
-| GET | /rules/{id} | token +onb | | One rule |
+| GET | /rules/{id} | token +onb | | One rule, `last_fired` as above |
 | PUT | /rules/{id} | token +onb | its maker or the owner | Replace a rule's name and spec |
 | DELETE | /rules/{id} | token +onb | its maker or the owner | Remove a rule |
 | POST | /rules/{id}/pause | token +onb | its maker or the owner | Stop it firing |
@@ -437,16 +440,16 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
-| GET | /schedules | token +onb | | All scheduled tasks |
+| GET | /schedules | token +onb | | All scheduled tasks. A rule's `last_run` is null for a guest or an unlinked phone |
 | POST | /schedules | token +onb | not a guest | Create a task |
-| GET | /schedules/upcoming | token +onb | | Active tasks by next fire |
+| GET | /schedules/upcoming | token +onb | | Active tasks by next fire, a rule's `last_run` as above |
 | PUT | /schedules/{id} | token +onb | its maker or the owner | Update a task |
 | DELETE | /schedules/{id} | token +onb | its maker or the owner | Delete a task |
 | POST | /schedules/{id}/pause | token +onb | its maker or the owner | Pause |
 | POST | /schedules/{id}/resume | token +onb | its maker or the owner | Resume |
 | POST | /schedules/{id}/run-now | token +onb | not a guest; its member, for a reminder | Fire now |
-| GET | /schedules/{id}/runs | token +onb | its member, for a reminder | Run history |
-| GET | /schedules/events | token +onb | | Completion events (SSE) |
+| GET | /schedules/{id}/runs | token +onb | not a guest, unless they made it and it is no rule; its member, for a reminder | Run history |
+| GET | /schedules/events | token +onb | not a guest, unless setting the pond up | Completion events (SSE) |
 
 ### Memory, reminders, suggestions and proposals
 
@@ -471,10 +474,10 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
 | GET | /context/sources | token +onb | scoped | Sources this caller may see |
-| POST | /context/sources | token +onb | scoped | Connect a source |
+| POST | /context/sources | token +onb | scoped; not a guest, for a camera or a sensor | Connect a source |
 | DELETE | /context/sources/{id} | token +onb | scoped | Disconnect a source |
 | POST | /context/sync | token +onb | not a guest | Pull every connected account now |
-| GET | /context/items | token +onb | scoped | What the pond has read, keyword search |
+| GET | /context/items | token +onb | scoped; a guest's without what a camera or a sensor saw | What the pond has read, keyword search |
 | GET | /context/index/health | token +onb | | The vector index's coverage |
 | POST | /context/index/rebuild | token +onb | not a guest | Empty the index for the sweep to refill |
 
@@ -482,9 +485,9 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
-| GET | /activity | token +onb | | Recent events, newest first |
+| GET | /activity | token +onb | not a guest, unless setting the pond up | Recent events, newest first |
 | DELETE | /activity | token +onb | not a guest | Clear the event log, or a filtered part |
-| GET | /activity/summary | token +onb | | Per-category counts |
+| GET | /activity/summary | token +onb | not a guest, unless setting the pond up | Per-category counts |
 | GET | /security/policy-report | token +onb | not a guest | What the policy would deny under enforcement |
 | GET | /logs | token +onb | owner | Recent `event_log` rows |
 | GET | /logs/export | token +onb | owner | The event log as CSV |
@@ -625,15 +628,15 @@ Contract and refusals: [pond administrator](architecture/pond-administrator.md#w
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
-| GET | /faces | token +onb | | Every household member and their face enrolment |
+| GET | /faces | token +onb | not a guest, unless setting the pond up | Every household member and their face enrolment |
 | POST | /faces/register | token +onb | self or owner | Enroll a face sample |
 | POST | /faces/register-from-camera | token +onb | consent, self or owner | Enroll from the pond's own camera |
 | POST | /faces/identify | token +onb | | Best-matching member above threshold |
 | POST | /faces/identify-burst | token +onb | | Multi-frame consensus with liveness |
 | POST | /faces/enroll-quality | token +onb | | Would this frame enroll? Persists nothing |
-| GET | /faces/profile/{profile_id} | token +onb | | Enrollment metadata |
+| GET | /faces/profile/{profile_id} | token +onb | not a guest, but for their own | Enrollment metadata |
 | DELETE | /faces/profile/{profile_id} | token +onb | self or owner | Forget a member's face samples |
-| GET | /faces/profile/{profile_id}/threshold | token +onb | | Per-member threshold override |
+| GET | /faces/profile/{profile_id}/threshold | token +onb | not a guest, but for their own | Per-member threshold override |
 | PUT | /faces/profile/{profile_id}/threshold | token +onb | self or owner | Set the override |
 | DELETE | /faces/profile/{profile_id}/threshold | token +onb | self or owner | Clear the override |
 | GET | /faces/models | token +onb | | Face model files on disk |
@@ -854,6 +857,7 @@ pairing_request: {request_id, claim_secret, expires_at}}` with no tokens. The ph
 | `GET /pairing/lock` | | `{locked, enforced, owner_profile_id, has_recovery_pin, owner_has_a_phone, min_pin_digits, can_change}` |
 | `PUT /pairing/lock` | `{locked}` | The lock's state |
 | `PUT /pairing/recovery-pin` | `{pin}`, 6 to 12 digits | `400 pin_not_six_to_twelve_digits` otherwise |
+| `POST /pairing/recovery-pin/recover` | `{admin_card, pin}` | `{has_recovery_pin: true}`; `403 admin_card_invalid`; `429 cooling` with `retry_after`; `403 admin_members_only` from a guest's device, or one whose member or role cannot be read, before the card is read and so without a try spent. A device linked to nobody may, since it can be the main member's replacement phone |
 | `GET /pairing/requests` | | `{requests: [{id, client_id, client_type, device_name, profile_id, created_at, expires_at}]}` |
 | `POST /pairing/requests/{id}/approve` | `{profile_id?}` | The device becomes that member's, else the code's |
 | `POST /pairing/requests/{id}/decline` | | |
@@ -1040,7 +1044,8 @@ drops a past turn's `<system-context>` when the next turn starts. Home, where th
 `device_locked: true` says the asking phone is locked: the app's voice orb opened over its lock
 screen. The turn then runs as an unidentified speaker's (`ProfileScope::Guest`, `locked_turn_scope`
 in `routes.rs`), whoever the phone belongs to, since a voice over a lock screen does not prove who
-holds the phone: no memories or notes, no connected accounts, cameras, sensor history, rides or
+holds the phone: `get_user_profile` says who is speaking is not known, the main member's own phone
+included, and there are no memories or notes, no connected accounts, cameras, sensor history, rides or
 long tasks. Its `<system-context>` carries `LOCKED_DEVICE_NOTE`, so the model says to unlock for
 those. The server logs `kind=turn_device_locked`. A locked turn never claims the conversation
 for the phone's member, and does not continue one that is a member's own, which would replay their
@@ -1050,6 +1055,11 @@ nobody's carries on. `deep_research` is ignored, since the task would run as the
 (not streamed) honours all of it too.
 Creates the session when `session_id` is absent. Answers
 `{session_id, response, model_role}`. Turn persistence goes through `ChatService`.
+
+A turn from a guest's phone, or from one linked to nobody in a home of several, is a visitor's
+(`AgentRequest::from_visitor`, 2026-12-24), on `/chat/stream` and `/agent/chat/stream` too. It holds
+no camera or sensor-history tool, `get_user_profile` names the guest, or nobody for a phone linked to
+nobody, and the model is told not to take the speaker for the main member. The pond works it out; the body cannot say it.
 
 ### `POST /chat/stream`
 
@@ -1356,6 +1366,11 @@ How a notice reaches a phone, what the Pond notifies about, and how often, is in
 device's token in every onboarding state, never answer a tokenless caller, and act only on the
 caller's own device, named by its token.
 
+A guest's phone, and one linked to nobody in a home of several, gets only what was addressed to its
+own member or to it, in all of them (2026-12-24): no household notice, one stored before included,
+and none is counted or marked read for it. Who the phone belongs to is read each time, so a changed
+role or a new link counts from the next notice. `503` when the pond cannot tell.
+
 **`GET /notifications/stream?device_id=X`** first sends the device's undelivered queue, oldest first,
 then follows live notifications addressed to it or to `"broadcast"`; dedupe by `id`. `device_id`
 must be the caller's own (`403 device_mismatch`). For a phone (`device_type = "gotg"`) the stream
@@ -1370,6 +1385,7 @@ for any other device the stream marks what it sends delivered. Each SSE `data` i
 | `action` | `form_confirm` (with `id`, `site`, `label`) | a POST form waiting for the member's yes; see [Web forms](#web-forms-and-spoken-watch-alerts) |
 | `open` | `schedule` (with `schedule_id`, `run_id`), `devices`, `chat`, `models`, `extensions`, `remote_access` | schedule runs, pairing outcomes, Matter, proposals, system notices |
 | `kind` | a system notice's catalogue name, e.g. `model_downloaded`; `pond_warmup` for the live-only warm-up status | system notices, warm-up |
+| `audience` | `household` | every copy of a household notice, the quiet-hours digest too when it repeats one; absent on a notice addressed to one member or device. A phone that becomes a guest's hides what carries it, or has `target` `"broadcast"` |
 | `transient` | `true` | every live-only status (`publish_live`, the warm-up): never queued, never in the history; a notification centre leaves it out |
 
 `open` is written only through `OpenScreen` (`crates/pond-core/src/mcp/ports/notification.rs`) and
@@ -1441,6 +1457,12 @@ a second, five times at most); both carry its `track_id`, and `changed_fraction`
 frame also moved. A person unseen for 3 s is gone, so coming back is a new track. While anyone is
 followed no other motion event is raised; otherwise motion is named by the same look (`pet`,
 `package`, else `motion`) under the cooldown.
+
+Every route here that shows the home (the camera, vision and `GET /sensors` reads, and
+`PATCH /camera/events/{id}/acknowledge`) is for those who live here: a guest, and a caller linked to
+nobody in a home of several, get `403 {"error", "who_can_grant": "owner", "owners"}`, whatever
+`cameras_enabled` says (2026-12-24). `POST /sensors` and `POST /camera/events` stay open to every paired
+device, since devices report through them, and answer nothing back but an id.
 
 With `cameras_enabled` off, the snapshot, stream, event-snapshot and SSE routes and
 `POST /faces/register-from-camera` answer `403 {"error", "reason": "cameras_disabled"}`, read from
@@ -1578,7 +1600,10 @@ whose text held a credential is stored redacted and without a vector, for the sw
 ## Personal context
 
 See [architecture/personal-context-index.md](architecture/personal-context-index.md). Reads and
-writes are scoped to the member the caller resolves to; a guest cannot create a source.
+writes are scoped to the member the caller resolves to; a caller who resolves to nobody creates no
+source. What a `camera` or `sensor` source records is the home's: a guest is refused one with `403`
+naming the owner, and one from when they were a member is fed nothing, and its items shown to nobody,
+while they are a guest. Their mail and calendar are unaffected.
 
 | Route | Request | Response |
 |---|---|---|

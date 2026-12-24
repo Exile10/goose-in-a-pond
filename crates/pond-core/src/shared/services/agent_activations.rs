@@ -771,6 +771,8 @@ pub struct BeforeHookContext {
     /// One line; `None` when the weather could not be read.
     pub weather: Option<String>,
     pub presence: Vec<PresenceLine>,
+    /// The run is a guest's, who is not told who comes and goes.
+    pub presence_withheld: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -818,6 +820,8 @@ pub fn render_before_hooks(
             BeforeHook::Presence => {
                 if private {
                     "Who is home: withheld, since this run sees no personal data.".to_string()
+                } else if context.presence_withheld {
+                    "Who is home: withheld, since this run is for a guest.".to_string()
                 } else if context.presence.is_empty() {
                     "Who is home: nobody has been seen arriving or leaving since the pond started."
                         .to_string()

@@ -394,17 +394,22 @@ pub fn reviewable(event: &BusEvent) -> Option<BusEventRef> {
 
 /// The member of the most recent attributed human session in [`AUDIENCE_WINDOW`], else the
 /// sole member of `members` if anyone was here; else `None` (no broadcast, no row-order pick).
+/// Never one of `guests`, whoever spoke last: a review is told what the cameras and sensors saw,
+/// and its suggestions quote it on their phone.
 pub fn audience_for_review(
     sessions: &[Session],
     now: DateTime<Utc>,
     members: &[String],
+    guests: &[String],
 ) -> Option<ProposalAudience> {
     let cutoff = now - AUDIENCE_WINDOW;
+    let is_a_guest = |profile_id: &str| guests.iter().any(|guest| guest == profile_id);
     let attributed = sessions
         .iter()
         .filter(|s| SessionOrigin::of(&s.id).is_human())
         .filter(|s| s.updated_at > cutoff)
         .filter_map(|s| s.profile_id.as_deref().map(|p| (s.updated_at, p)))
+        .filter(|(_, profile_id)| !is_a_guest(profile_id))
         .max_by_key(|(at, _)| *at)
         .map(|(_, profile_id)| profile_id.to_string());
 
@@ -420,7 +425,7 @@ pub fn audience_for_review(
             if !anyone_here {
                 return None;
             }
-            member_attribution::sole_member(members)?
+            member_attribution::sole_member(members).filter(|only| !is_a_guest(only))?
         }
     };
 
@@ -2640,11 +2645,37 @@ mod tests {
             ),
             session("chat-anon", None, now - Duration::minutes(1)),
         ];
-        let audience = audience_for_review(&sessions, now, &[]).expect("somebody was here");
+        let audience = audience_for_review(&sessions, now, &[], &[]).expect("somebody was here");
         assert_eq!(
             audience.profile_id(),
             EXEMPLAR_OWNER_ID,
             "an unattributed conversation is newer, but it names nobody to address"
+        );
+    }
+
+    /// The brief names what the cameras saw, and its suggestions go to the audience's phone.
+    #[test]
+    fn a_guest_is_never_the_audience_however_recently_they_spoke() {
+        let now = Utc::now();
+        let hers = session("chat-ada", Some("ada"), now - Duration::minutes(1));
+        let his = session(
+            "chat-jerry",
+            Some(EXEMPLAR_OWNER_ID),
+            now - Duration::hours(1),
+        );
+        let roster = vec![EXEMPLAR_OWNER_ID.to_string(), "ada".to_string()];
+        let guests = vec!["ada".to_string()];
+        let sessions = [hers.clone(), his];
+
+        let addressed = |guests: &[String]| {
+            audience_for_review(&sessions, now, &roster, guests)
+                .map(|audience| audience.profile_id().to_string())
+        };
+        assert_eq!(addressed(&[]).as_deref(), Some("ada"), "she spoke last");
+        assert_eq!(addressed(&guests).as_deref(), Some(EXEMPLAR_OWNER_ID));
+        assert!(
+            audience_for_review(&[hers], now, &roster, &guests).is_none(),
+            "nobody but the guest was here, so there is nobody to address"
         );
     }
 
@@ -2657,12 +2688,12 @@ mod tests {
 
         // Control: with no roster the same pond answers None.
         assert!(
-            audience_for_review(&[unattributed.clone()], now, &[]).is_none(),
+            audience_for_review(std::slice::from_ref(&unattributed), now, &[], &[]).is_none(),
             "with no roster there is nobody to fall through to"
         );
 
         assert_eq!(
-            audience_for_review(&[unattributed], now, &roster)
+            audience_for_review(&[unattributed], now, &roster, &[])
                 .expect("a one-member pond has exactly one possible answer")
                 .profile_id(),
             EXEMPLAR_OWNER_ID,
@@ -2676,7 +2707,7 @@ mod tests {
         let unattributed = session("chat-1", None, now - Duration::minutes(2));
 
         assert!(
-            audience_for_review(&[unattributed], now, &roster).is_none(),
+            audience_for_review(&[unattributed], now, &roster, &[]).is_none(),
             "with two members, choosing one would be attribution by row order"
         );
     }
@@ -2692,7 +2723,7 @@ mod tests {
         );
 
         assert_eq!(
-            audience_for_review(&[theirs], now, &roster)
+            audience_for_review(&[theirs], now, &roster, &[])
                 .expect("an attributed conversation names its member")
                 .profile_id(),
             EXEMPLAR_OWNER_ID,
@@ -2707,7 +2738,7 @@ mod tests {
         let stale = session("chat-1", None, now - AUDIENCE_WINDOW - Duration::minutes(1));
 
         assert!(
-            audience_for_review(&[stale], now, &roster).is_none(),
+            audience_for_review(&[stale], now, &roster, &[]).is_none(),
             "nobody has been here inside the window, so there is nothing to review",
         );
     }
@@ -2723,7 +2754,7 @@ mod tests {
         );
         assert!(!SessionOrigin::of(&mine.id).is_human());
         assert!(
-            audience_for_review(&[mine], now, &[]).is_none(),
+            audience_for_review(&[mine], now, &[], &[]).is_none(),
             "a review addressed to the member its own previous run was scoped to is the pond \
              talking to itself"
         );
@@ -2735,7 +2766,7 @@ mod tests {
             now - Duration::minutes(1),
         );
         assert_eq!(
-            audience_for_review(&[theirs], now, &[])
+            audience_for_review(&[theirs], now, &[], &[])
                 .expect("a human conversation names its member")
                 .profile_id(),
             EXEMPLAR_OWNER_ID
@@ -2750,8 +2781,8 @@ mod tests {
             Some(EXEMPLAR_OWNER_ID),
             now - AUDIENCE_WINDOW - Duration::seconds(1),
         );
-        assert!(audience_for_review(&[stale], now, &[]).is_none());
-        assert!(audience_for_review(&[], now, &[]).is_none());
+        assert!(audience_for_review(&[stale], now, &[], &[]).is_none());
+        assert!(audience_for_review(&[], now, &[], &[]).is_none());
     }
 
     #[test]

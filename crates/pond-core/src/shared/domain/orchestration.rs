@@ -563,6 +563,10 @@ pub struct DelegationAuthority {
     /// Single tools from [`HOUSEHOLD_READ_TOOLS`] a child may hold though their group is denied.
     read_tools: BTreeSet<String>,
     depth: DelegationDepth,
+    /// The turn came from a visitor's device (`AgentRequest::from_visitor`).
+    from_visitor: bool,
+    /// The phone that sent the turn was locked (`AgentRequest::device_locked`).
+    device_locked: bool,
 }
 
 impl DelegationAuthority {
@@ -579,7 +583,32 @@ impl DelegationAuthority {
             tool_groups,
             read_tools: BTreeSet::new(),
             depth: DelegationDepth::ROOT,
+            from_visitor: false,
+            device_locked: false,
         }
+    }
+
+    /// Marks the turn as a visitor's, for the tools that name the household.
+    pub fn with_visitor(mut self, from_visitor: bool) -> Self {
+        self.from_visitor = from_visitor;
+        self
+    }
+
+    /// Whether the turn was sent from a guest's device or one linked to nobody, or is a run a guest
+    /// left behind. Never true of a voice in the room or the household's own schedules.
+    pub fn from_visitor(&self) -> bool {
+        self.from_visitor
+    }
+
+    /// Marks the turn as sent from a locked phone, for the tool that says who is asking.
+    pub fn with_device_locked(mut self, device_locked: bool) -> Self {
+        self.device_locked = device_locked;
+        self
+    }
+
+    /// Whether the turn came from a locked phone, so nothing says who holds it.
+    pub fn device_locked(&self) -> bool {
+        self.device_locked
     }
 
     /// Let children hold these read-only tools when their role asks for the tool's group. Only
@@ -941,6 +970,9 @@ impl TaskSpec {
             tool_groups: self.tool_groups.clone(),
             read_tools: self.read_tools.clone(),
             depth: self.depth,
+            // A child holds no tool that names the household (`groups_denied_to_subagents`).
+            from_visitor: false,
+            device_locked: false,
         }
     }
 }

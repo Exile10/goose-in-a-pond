@@ -1,6 +1,8 @@
 //! What a long task runs next, and what each helper is told. Pure: the lane loop in `pond-server`
 //! does the I/O, so every decision here is tested without a model.
-use crate::mcp::domain::tool_group::{group_of_tool, HOUSEHOLD_READ_TOOLS};
+use crate::mcp::domain::tool_group::{
+    group_of_tool, groups_denied_to_visitors, HOUSEHOLD_READ_TOOLS,
+};
 use crate::models::domain::message::Role;
 use crate::shared::domain::long_task::StepAgent;
 use crate::shared::domain::long_task::{
@@ -29,16 +31,31 @@ pub const LONG_TASK_ROOT_GROUPS: &[&str] = &[
 
 /// The authority every run of a long task starts from, the prefill compile's included, so both
 /// build the same prompt: the ceiling above plus the house's read-only tools.
-pub fn long_task_authority(session_id: &str, scope: ProfileScope) -> DelegationAuthority {
+///
+/// `for_a_guest` is whether the task's member is a guest now: it holds then nothing a guest's own
+/// chat would not, so no camera event and no sensor history. Such a run builds its own prompt.
+pub fn long_task_authority(
+    session_id: &str,
+    scope: ProfileScope,
+    for_a_guest: bool,
+) -> DelegationAuthority {
+    let held = |group: &str| !(for_a_guest && groups_denied_to_visitors().contains(&group));
     DelegationAuthority::root(
         session_id,
         scope,
         LONG_TASK_ROOT_GROUPS
             .iter()
+            .filter(|group| held(group))
             .map(|group| (*group).to_string())
             .collect(),
     )
-    .with_read_tools(HOUSEHOLD_READ_TOOLS.iter().copied())
+    .with_read_tools(
+        HOUSEHOLD_READ_TOOLS
+            .iter()
+            .copied()
+            .filter(|tool| group_of_tool(tool).is_some_and(held)),
+    )
+    .with_visitor(for_a_guest)
 }
 
 /// Whether a run of a long task can hold anything of `group`: the whole of it, or its reads.

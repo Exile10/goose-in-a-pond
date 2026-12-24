@@ -388,6 +388,8 @@ pub struct ChatService {
     profile_scope: ProfileScope,
     /// See [`with_device_locked`](Self::with_device_locked).
     device_locked: bool,
+    /// See [`with_visitor`](Self::with_visitor).
+    from_visitor: bool,
     /// Mirrors `settings.voice_thinking_tone_enabled`; defaults true, like that setting.
     thinking_tone: bool,
     /// Whether reasoning text may be stored at all; off unless `with_thinking` turns it on.
@@ -539,6 +541,7 @@ impl ChatService {
             model_name: None,
             profile_scope: ProfileScope::Household,
             device_locked: false,
+            from_visitor: false,
             thinking_tone: true,
             persist_thinking: true,
             thinking_blocks: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -616,6 +619,13 @@ impl ChatService {
     /// turn has no personal tools; the caller narrows the scope itself.
     pub fn with_device_locked(mut self, locked: bool) -> Self {
         self.device_locked = locked;
+        self
+    }
+
+    /// The turn [`chat_once`](Self::chat_once) sends came from a visitor's device
+    /// (`AgentRequest::from_visitor`).
+    pub fn with_visitor(mut self, from_visitor: bool) -> Self {
+        self.from_visitor = from_visitor;
         self
     }
 
@@ -1091,6 +1101,7 @@ impl ChatService {
             interview: None,
             device_place: None,
             device_locked: self.device_locked,
+            from_visitor: self.from_visitor,
         };
         let response_text = self.agent.chat(request).await?.text;
 
@@ -1489,6 +1500,8 @@ impl ChatService {
             interview: None,
             device_place: None,
             device_locked: false,
+            // Spoken in the room: no device sent it.
+            from_visitor: false,
         };
 
         // Clear interrupts once per turn, not per sentence, so a barge-in stops the whole reply.

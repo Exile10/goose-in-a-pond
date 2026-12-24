@@ -20,10 +20,12 @@ use pond_core::security::ports::policy::Principal;
 use pond_core::security::services::admin_elevation::{AdminElevation, Locked, UnlockRefusal};
 use pond_core::shared::domain::pond_admin::{AdminError, DataPath};
 use pond_core::shared::services::pond_admin::PondAdminService;
+use pond_core::user_data::domain::profile::{ProfileScope, Role};
 use pond_core::user_data::ports::device_attribution::DeviceAttribution;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::routes::{proven_device, resolve_role};
 use crate::AppState;
 
 /// My Pond's two halves: who is unlocked, and what an unlocked device may do.
@@ -60,36 +62,81 @@ fn admin_of(state: &AppState) -> Result<Arc<PondAdmin>, Response> {
         .ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE, "admin_unavailable"))
 }
 
-/// The caller's device and its member. The device comes only from the token; an unattributed
-/// device or an unreadable attribution is nobody's, so a guest's phone never reaches My Pond.
-async fn member_device(
-    state: &AppState,
-    principal: Option<&Extension<Principal>>,
-) -> Result<Caller, Response> {
-    let device = match principal {
-        Some(Extension(principal)) => ProvenDevice::from_principal(principal),
-        None => ProvenDevice::none(),
-    };
-    let Some(device_id) = device.id().map(str::to_owned) else {
-        return Err(refuse(StatusCode::FORBIDDEN, "admin_members_only"));
+/// Whose `device` is, read now.
+async fn rung_of(state: &AppState, device: &ProvenDevice) -> DeviceRung {
+    let Some(device_id) = device.id() else {
+        return DeviceRung::NoDevice;
     };
     let attribution = pond_infra::sqlite_device_attribution::SqliteDeviceAttribution::new(
         state.db.system.clone(),
     )
-    .device_profile(&device_id)
+    .device_profile(device_id)
     .await;
-    match device.rung(attribution) {
-        DeviceRung::Member(member) => Ok(Caller {
-            device: device_id,
-            member,
-        }),
-        DeviceRung::Unavailable(why) => {
-            tracing::warn!(device = %device_id, error = %why, "admin: could not read the device's member");
+    let rung = device.rung(attribution);
+    if let DeviceRung::Unavailable(why) = &rung {
+        tracing::warn!(device = %device_id, error = %why, "admin: could not read the device's member");
+    }
+    rung
+}
+
+/// The caller's device and its member. The device comes only from the token; an unattributed
+/// device or an unreadable attribution is nobody's. A guest has a profile too, so the member's role
+/// is read as well, on every request and before any passcode or key: a guest spends no try, and an
+/// unlock or a kept key stops counting the moment its member becomes one. An unreadable role refuses.
+async fn member_device(
+    state: &AppState,
+    principal: Option<&Extension<Principal>>,
+) -> Result<Caller, Response> {
+    let device = proven_device(principal);
+    let Some(device_id) = device.id().map(str::to_owned) else {
+        return Err(refuse(StatusCode::FORBIDDEN, "admin_members_only"));
+    };
+    match rung_of(state, &device).await {
+        DeviceRung::Member(member) => {
+            refuse_a_guest(state, &device_id, &member).await?;
+            Ok(Caller {
+                device: device_id,
+                member,
+            })
+        }
+        DeviceRung::Unavailable(_) | DeviceRung::NoDevice | DeviceRung::Unattributed => {
             Err(refuse(StatusCode::FORBIDDEN, "admin_members_only"))
         }
-        DeviceRung::NoDevice | DeviceRung::Unattributed => {
-            Err(refuse(StatusCode::FORBIDDEN, "admin_members_only"))
+    }
+}
+
+/// Refuses `device` while `member`, whose it is, is a guest or their role cannot be read.
+async fn refuse_a_guest(state: &AppState, device: &str, member: &str) -> Result<(), Response> {
+    let scope = ProfileScope::Owner(member.to_string());
+    let role = resolve_role(state, &scope).await;
+    if !matches!(role, None | Some(Role::Guest)) {
+        return Ok(());
+    }
+    tracing::info!(
+        target: "giap::trace",
+        kind = "admin_refused_guest",
+        device,
+        role_read = role.is_some(),
+        "refused the administrator's part of the pond to a guest's phone"
+    );
+    Err(refuse(StatusCode::FORBIDDEN, "admin_members_only"))
+}
+
+/// Who may offer the administrator card to set a forgotten recovery PIN: anyone but a guest. The
+/// card is the household's last way back in, so the pond's own screen may, and so may a phone linked
+/// to nobody: the main member's replacement phone may not be linked yet. A device whose member
+/// cannot be read is refused, as one whose role cannot be.
+pub(crate) async fn may_offer_the_card(
+    state: &AppState,
+    principal: Option<&Extension<Principal>>,
+) -> Result<(), Response> {
+    let device = proven_device(principal);
+    match rung_of(state, &device).await {
+        DeviceRung::Member(member) => {
+            refuse_a_guest(state, device.id().unwrap_or("none"), &member).await
         }
+        DeviceRung::Unavailable(_) => Err(refuse(StatusCode::FORBIDDEN, "admin_members_only")),
+        DeviceRung::NoDevice | DeviceRung::Unattributed => Ok(()),
     }
 }
 

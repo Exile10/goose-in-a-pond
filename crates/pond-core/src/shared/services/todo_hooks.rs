@@ -18,6 +18,8 @@ use crate::shared::domain::todo::{
 use crate::shared::ports::todo::{HookEventQueue, TodoRepository};
 use crate::shared::services::goose_thread;
 use crate::user_data::domain::message_note::{MessageNote, SourceKind};
+use crate::user_data::ports::profile::ProfileRepository;
+use crate::user_data::services::run_say::held_to_a_guest;
 
 /// Events read per pass; a backlog drains over the next passes.
 pub const EVENT_BATCH: usize = 200;
@@ -38,6 +40,8 @@ pub struct TodoHookEngine {
     todos: Arc<dyn TodoRepository>,
     events: Arc<dyn HookEventQueue>,
     notifier: Arc<dyn MemberNotifier>,
+    /// Read when a camera or a sensor would fire a hook, for whether its owner is a guest now.
+    members: Arc<dyn ProfileRepository + Send + Sync>,
 }
 
 impl TodoHookEngine {
@@ -45,11 +49,13 @@ impl TodoHookEngine {
         todos: Arc<dyn TodoRepository>,
         events: Arc<dyn HookEventQueue>,
         notifier: Arc<dyn MemberNotifier>,
+        members: Arc<dyn ProfileRepository + Send + Sync>,
     ) -> Self {
         Self {
             todos,
             events,
             notifier,
+            members,
         }
     }
 
@@ -98,9 +104,19 @@ impl TodoHookEngine {
                 continue;
             }
             for todo in listening.iter_mut() {
+                // Firing says what a camera or a sensor just saw, which a guest is not told. The
+                // hook may be from when its owner lived here.
+                if todo
+                    .hooks
+                    .iter()
+                    .any(|h| h.spec.shows_the_home() && h.fires_on(event, &todo.owner, now))
+                    && held_to_a_guest(&todo.owner, Some(self.members.as_ref())).await
+                {
+                    continue;
+                }
                 let mut why = None;
                 for hook in todo.hooks.iter_mut() {
-                    if hook.spec.matches(event, &todo.owner) && hook.cooled_down(now) {
+                    if hook.fires_on(event, &todo.owner, now) {
                         hook.last_fired_at = Some(now);
                         self.todos.hook_fired(&hook.id, now, None).await?;
                         why.get_or_insert(hook.label.clone());

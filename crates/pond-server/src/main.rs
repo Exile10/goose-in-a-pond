@@ -4021,6 +4021,7 @@ async fn run_server(
         db.system.clone(),
         settings_repo.clone(),
         targeted_notification_sender.clone(),
+        profile_repo.clone(),
         event_bus.clone(),
     );
     // Read now, as the extensions were registered: an unreadable row leaves booking off.
@@ -6765,13 +6766,12 @@ async fn run_chat(
                 });
             }
         }
-        let name = settings.user_name.trim();
-        let greeting = if name.is_empty() {
-            "Hi, ready to take your first request.".to_string()
-        } else {
-            format!("Hi {name}, ready to take your first request.")
-        };
-        let _ = voice_out.speak(&greeting).await;
+        use pond_core::user_data::ports::profile::ProfileRepository as _;
+        let members = SqliteProfileRepository::new(db.system.clone()).list().await;
+        let alone = members.is_ok_and(|members| members.len() <= 1);
+        let _ = voice_out
+            .speak(&ready_greeting(&settings.user_name, alone))
+            .await;
     }
 
     // ── Emit `ready` (contract) ────────────────────────────────────────────────
@@ -7379,15 +7379,25 @@ async fn run_proactive_reviewer(
             tracing::debug!(error = %e, "proactive reviewer: expiry sweep failed");
         }
 
-        // Re-read per tick so a new member is seen; a failed read counts as none, so nothing runs.
-        let members: Vec<String> = profiles
-            .list()
-            .await
-            .map(|p| p.into_iter().map(|p| p.id).collect())
-            .unwrap_or_default();
-
+        // Re-read per tick so a new member and a changed role are seen. A failed read addresses
+        // nobody: whoever spoke last may be a guest, who is told nothing the cameras saw.
         // Not a `continue`: see the one `acquire` below.
-        let audience = review::audience_for_review(&sessions, now, &members);
+        let audience = match profiles.list().await {
+            Ok(roster) => {
+                use pond_core::user_data::domain::profile::Role;
+                let guests: Vec<String> = roster
+                    .iter()
+                    .filter(|p| p.role == Role::Guest)
+                    .map(|p| p.id.clone())
+                    .collect();
+                let members: Vec<String> = roster.into_iter().map(|p| p.id).collect();
+                review::audience_for_review(&sessions, now, &members, &guests)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "proactive reviewer: could not read who lives here");
+                None
+            }
+        };
         // Nobody addressable means no review; traced, as silence would look like a broken feature.
         if audience.is_none() {
             tracing::trace!(
@@ -7719,6 +7729,17 @@ async fn run_proactive_reviewer(
     }
 }
 
+/// What the voice says when it is ready. It names the main member only while nobody else lives
+/// here: in a home of several, whoever is in the room may be somebody else.
+fn ready_greeting(main_member: &str, alone: bool) -> String {
+    match main_member.trim() {
+        name if alone && !name.is_empty() => {
+            format!("Hi {name}, ready to take your first request.")
+        }
+        _ => "Hi, ready to take your first request.".to_string(),
+    }
+}
+
 /// Installs the long-task tools' deps. Called after `build_goose_backend`, whose orchestrator and
 /// turn authorities they share; the tools read them per call, so registration order is moot.
 fn install_long_task_deps(
@@ -7957,6 +7978,7 @@ async fn run_long_task_runner(
         let helpers = LongTaskHelpers {
             orchestration: orchestration.clone(),
             tasks: tasks.clone(),
+            profiles: engine.profiles.clone(),
         };
         if compile_due {
             use pond_core::shared::services::agent_prefill;
@@ -8055,6 +8077,8 @@ struct LongTaskHelpers {
         Arc<pond_core::shared::services::turn_authority::TurnAuthorityRegistry>,
     )>,
     tasks: Arc<dyn pond_core::shared::ports::long_task::LongTaskRepository>,
+    /// Read each run for whether the task's member is a guest now.
+    profiles: Arc<dyn pond_core::user_data::ports::profile::ProfileRepository + Send + Sync>,
 }
 
 impl LongTaskHelpers {
@@ -8072,13 +8096,24 @@ impl LongTaskHelpers {
         use pond_core::shared::domain::orchestration::TaskRequest;
         use pond_core::shared::services::long_task_runner as runner;
         use pond_core::shared::services::step_bindings::{process_step_bindings, StepBinding};
+        use pond_core::user_data::domain::profile::ProfileScope;
+        use pond_core::user_data::services::run_say::held_to_a_guest;
 
         let Some((orchestrator, authorities)) = &self.orchestration else {
             anyhow::bail!(LONG_TASKS_OFF);
         };
         let run_id = uuid::Uuid::new_v4().to_string();
         let session_id = runner::long_task_session_id(task.id(), &run_id);
-        let authority = runner::long_task_authority(&session_id, task.scope().clone());
+        // The role they have now, not when they asked: a member made a guest since reads no more
+        // of the house through their task than through their chat.
+        let for_a_guest = match task.scope() {
+            ProfileScope::Household => false,
+            ProfileScope::Guest => true,
+            ProfileScope::Owner(member) => {
+                held_to_a_guest(member, Some(self.profiles.as_ref())).await
+            }
+        };
+        let authority = runner::long_task_authority(&session_id, task.scope().clone(), for_a_guest);
         let spec = authority
             .delegate(
                 role,
@@ -8190,6 +8225,7 @@ impl LongTaskHelpers {
         let authority = runner::long_task_authority(
             &session_id,
             pond_core::user_data::domain::profile::ProfileScope::household(),
+            false,
         );
         let spec = authority
             .delegate(
@@ -11360,6 +11396,7 @@ async fn run_agent_cmd(action: AgentAction) -> Result<()> {
                 interview: None,
                 device_place: None,
                 device_locked: false,
+                from_visitor: false,
             };
             stream_agent_response(&agent, request).await?;
         }
@@ -11444,6 +11481,7 @@ async fn run_agent_cmd(action: AgentAction) -> Result<()> {
                     interview: None,
                     device_place: None,
                     device_locked: false,
+                    from_visitor: false,
                 };
                 if let Err(e) = stream_agent_response(&agent, request).await {
                     eprintln!("\n  error: {e}");
@@ -12112,6 +12150,17 @@ fn init_interview_tools(pool: &sqlx::Pool<sqlx::Sqlite>) {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_voice_names_the_main_member_only_while_nobody_else_lives_here() {
+        assert!(super::ready_greeting(" Jerry ", true).starts_with("Hi Jerry, "));
+        for (name, alone) in [("Jerry", false), ("", true)] {
+            assert_eq!(
+                super::ready_greeting(name, alone),
+                "Hi, ready to take your first request."
+            );
+        }
+    }
+
     /// A blocking thread that never finishes must not keep the process from exiting.
     #[test]
     fn shutdown_does_not_wait_for_a_stuck_blocking_thread() {

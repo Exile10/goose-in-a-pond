@@ -8,6 +8,7 @@ mod support;
 use std::sync::Arc;
 
 use axum::http::{Method, StatusCode};
+use pond_core::user_data::domain::profile::Role;
 use pond_core::user_data::domain::schedule::{Schedule, TaskKind};
 use pond_core::user_data::ports::schedule_execution::ScheduleExecutor;
 use pond_core::user_data::ports::scheduler::{CreateScheduleRequest, SchedulerPort};
@@ -207,6 +208,113 @@ async fn any_member_but_a_guest_runs_a_household_schedule() {
     }
     let (status, answer) = home.send(Method::POST, uri, LIZ, None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+}
+
+/// A run's result is the text the household was sent as a notice, the Daily Brief's included.
+#[tokio::test]
+async fn what_a_schedule_said_is_read_by_those_who_live_here_and_its_maker() {
+    let (home, scheduler, _dir) = home().await;
+    for (id, maker) in [("jerrys", JERRY), ("adas", ADA)] {
+        // Ada made hers before she became a guest.
+        let profiles = &home.state.profile_repo;
+        profiles
+            .set_role(&home.ada, Role::Member, None)
+            .await
+            .unwrap();
+        let (status, made) = home
+            .send(Method::POST, "/api/v1/schedules", maker, Some(brief(id)))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        profiles
+            .set_role(&home.ada, Role::Guest, None)
+            .await
+            .unwrap();
+        scheduler.run_now(id).await.unwrap();
+    }
+    let said = |id: &'static str, token: &'static str| {
+        let home = &home;
+        async move {
+            let uri = format!("/api/v1/schedules/{id}/runs");
+            home.send(Method::GET, &uri, token, None).await
+        }
+    };
+    for (id, token, allowed) in [
+        ("jerrys", JERRY, true),
+        ("jerrys", LIZ, true),
+        ("jerrys", ADA, false),
+        ("jerrys", TABLET, false),
+        ("adas", ADA, true),
+        ("adas", TABLET, false),
+    ] {
+        let (status, body) = said(id, token).await;
+        if allowed {
+            assert_eq!(status, StatusCode::OK, "{token} {id}: {body}");
+            assert!(body.is_array(), "{token} {id}: {body}");
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token} {id}: {body}");
+            assert_eq!(body["owners"], json!(["Jerry"]), "{body}");
+        }
+    }
+
+    // A removed schedule may have left its runs behind; they are the household's still.
+    scheduler.delete_task("jerrys").await.unwrap();
+    assert_eq!(said("jerrys", ADA).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(said("jerrys", LIZ).await.0, StatusCode::OK);
+}
+
+/// A rule fires on what a camera or a sensor saw, so when it fired is not told to a visitor, not
+/// even the guest who made the rule while they were a member.
+#[tokio::test]
+async fn when_a_rule_fired_is_told_only_to_those_who_live_here() {
+    let (home, scheduler, _dir) = home().await;
+    let profiles = &home.state.profile_repo;
+    profiles
+        .set_role(&home.ada, Role::Member, None)
+        .await
+        .unwrap();
+    let (status, made) = home
+        .send(Method::POST, "/api/v1/rules", ADA, Some(rule("r")))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    profiles
+        .set_role(&home.ada, Role::Guest, None)
+        .await
+        .unwrap();
+    scheduler.run_now("r").await.unwrap();
+    // A run is recorded beside the call that started it.
+    for _ in 0..100 {
+        if stored(&scheduler, "r").await.last_run.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(stored(&scheduler, "r").await.last_run.is_some());
+
+    for (token, told) in [(JERRY, true), (LIZ, true), (ADA, false), (TABLET, false)] {
+        for (uri, field) in [
+            ("/api/v1/rules", "last_fired"),
+            ("/api/v1/rules/r", "last_fired"),
+            ("/api/v1/schedules", "last_run"),
+            ("/api/v1/schedules/upcoming", "last_run"),
+        ] {
+            let (status, body) = home.send(Method::GET, uri, token, None).await;
+            assert_eq!(status, StatusCode::OK, "{token} {uri}: {body}");
+            let shown = match body.as_array() {
+                Some(all) => all.iter().find(|s| s["id"] == "r").unwrap(),
+                None => &body,
+            };
+            assert_eq!(shown["id"], "r", "{token} {uri}: {shown}");
+            assert_eq!(!shown[field].is_null(), told, "{token} {uri}: {shown}");
+        }
+        let (status, body) = home
+            .send(Method::GET, "/api/v1/schedules/r/runs", token, None)
+            .await;
+        let wanted = match told {
+            true => StatusCode::OK,
+            false => StatusCode::FORBIDDEN,
+        };
+        assert_eq!(status, wanted, "{token}: {body}");
+    }
 }
 
 #[tokio::test]

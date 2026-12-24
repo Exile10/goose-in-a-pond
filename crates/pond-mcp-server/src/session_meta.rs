@@ -65,6 +65,18 @@ fn live_authority(
         .and_then(|turns| turns.authority_for_engine_session(&session))
 }
 
+/// The one member the live turn behind this call is for, a guest with a profile included; `None`
+/// when it is the household's or nobody's.
+pub(crate) fn turn_member(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> Option<String> {
+    match live_authority(meta, turns)?.profile_scope() {
+        ProfileScope::Owner(id) => Some(id.clone()),
+        ProfileScope::Household | ProfileScope::Guest => None,
+    }
+}
+
 /// Whether the live turn behind this call is held as nobody's, as a run a guest left behind is: its
 /// conversation has nobody recorded in it, so alone it reads as the household's.
 pub(crate) fn turn_is_nobodys(
@@ -72,6 +84,24 @@ pub(crate) fn turn_is_nobodys(
     turns: Option<Arc<TurnAuthorityRegistry>>,
 ) -> bool {
     live_authority(meta, turns).is_some_and(|turn| turn.profile_scope().excludes_everything())
+}
+
+/// Whether the live turn behind this call was sent from a guest's device or one linked to nobody,
+/// or is a run a guest left behind. A voice in the room and the household's own schedules are never
+/// one, though they too may be nobody's.
+pub(crate) fn turn_is_a_visitors(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> bool {
+    live_authority(meta, turns).is_some_and(|turn| turn.from_visitor())
+}
+
+/// Whether the live turn behind this call was sent from a locked phone, a member's own included.
+pub(crate) fn turn_is_from_a_locked_phone(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> bool {
+    live_authority(meta, turns).is_some_and(|turn| turn.device_locked())
 }
 
 /// The schedule's run this call belongs to, by its pond session, or `None` when it is no run's. A
@@ -238,6 +268,29 @@ mod tests {
             let speaker =
                 speaking_member(Some(Arc::new(authority)), Some(turns), &fakes::meta()).await;
             assert_eq!(speaker, speaks);
+        }
+    }
+
+    /// A guest with a profile is a visitor though the pond knows them; a voice nobody recognises
+    /// is not, though it is held as nobody's.
+    #[test]
+    fn a_visitors_turn_is_known_by_its_device_not_by_its_scope() {
+        for (scope, from_visitor) in [
+            (ProfileScope::Owner("ada".into()), true),
+            (ProfileScope::Guest, true),
+            (ProfileScope::Guest, false),
+            (ProfileScope::Household, false),
+        ] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn(
+                "s",
+                scope.clone(),
+                ["giap-system__get_current_time"],
+            )
+            .with_visitor(from_visitor);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let read = turn_is_a_visitors(&fakes::meta(), Some(turns));
+            assert_eq!(read, from_visitor, "{scope:?}");
         }
     }
 

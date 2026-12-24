@@ -8,6 +8,7 @@ use axum::{
     http::{request::Parts, StatusCode},
     Extension, Json,
 };
+use pond_core::mcp::domain::notification_history::NoticeReach;
 use pond_core::security::domain::proven_device::DeviceRung;
 use pond_core::security::ports::policy::Principal;
 use pond_core::security::ports::remote_access::TailnetMachine;
@@ -19,12 +20,14 @@ use pond_core::user_data::domain::session::{
 };
 use pond_core::user_data::ports::device_attribution::DeviceAttribution;
 use pond_core::user_data::ports::session_storage::SessionStorageError;
-use pond_core::user_data::services::household_permission::{may_manage_member, PermissionDecision};
+use pond_core::user_data::services::household_permission::{
+    may_manage_member, may_see_household, PermissionDecision,
+};
 use serde_json::{json, Value};
 
 use crate::routes::{
-    acting_member, device_attribution, on_this_host, permission_denied, proven_device,
-    resolve_role, resolve_role_from_principal, scope_and_certainty,
+    acting_member, device_attribution, is_the_setup_wizard, on_this_host, permission_denied,
+    proven_device, resolve_role, resolve_role_from_principal, scope_and_certainty,
 };
 use crate::AppState;
 
@@ -84,6 +87,107 @@ pub(crate) async fn caller_role(state: &Arc<AppState>, caller: &Caller) -> Optio
 /// screen, as [`session_reader`] has it.
 pub(crate) async fn is_member(state: &Arc<AppState>, caller: &Caller) -> Result<bool, Refusal> {
     Ok(session_reader(state, caller).await?.is_member)
+}
+
+/// Whether the caller may see what happens in the home, its cameras and its notices: one of the
+/// household ([`is_member`]), or the setup wizard, whose phone is linked to nobody until it is done.
+pub(crate) async fn lives_here(state: &Arc<AppState>, caller: &Caller) -> Result<bool, Refusal> {
+    Ok(is_member(state, caller).await? || is_the_setup_wizard(state, caller.principal()).await)
+}
+
+/// Which notices the caller's device may be shown: the household's too, or only its own.
+pub(crate) async fn notice_reach(
+    state: &Arc<AppState>,
+    caller: &Caller,
+) -> Result<NoticeReach, Refusal> {
+    Ok(match lives_here(state, caller).await? {
+        true => NoticeReach::Household,
+        false => NoticeReach::OwnOnly,
+    })
+}
+
+/// Refuses with a 403 naming the owner, unless the caller lives here or asks about themselves.
+pub(crate) async fn require_household_or_self(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    profile_id: &str,
+) -> Result<(), Refusal> {
+    let known = lives_here(state, caller).await?
+        || acting_member(state, caller.principal(), caller.on_host)
+            .await
+            .as_deref()
+            == Some(profile_id);
+    let PermissionDecision::Denied {
+        reason,
+        grantable_by,
+    } = may_see_household(known)
+    else {
+        return Ok(());
+    };
+    tracing::warn!(
+        target: "giap::trace",
+        kind = "member_data_refused",
+        profile_id,
+        device = caller.device().unwrap_or("none"),
+        "a caller who does not live here asked about a member"
+    );
+    Err(permission_denied(state, reason, grantable_by).await)
+}
+
+/// Whether a member's device, or the pond's own screen, sent a chat turn. A caller the pond cannot
+/// read, which it has logged, is taken for a visitor.
+pub(crate) async fn sent_by_member(state: &Arc<AppState>, caller: &Caller) -> bool {
+    is_member(state, caller).await.unwrap_or(false)
+}
+
+/// [`sent_by_member`] for a turn the pond runs itself to answer what was asked before: its sender
+/// has gone, so the device the conversation was begun on speaks for them.
+pub(crate) async fn begun_by_member(state: &Arc<AppState>, session_id: &str) -> bool {
+    let begun_on = match state.session_storage.get_session(session_id).await {
+        Ok(session) => session.surface_device_id,
+        Err(e) => {
+            tracing::warn!(error = %e, session_id, "could not read what a conversation was begun on");
+            return false;
+        }
+    };
+    let Some(device_id) = begun_on else {
+        return true;
+    };
+    match device_attribution(state).device_profile(&device_id).await {
+        Ok(Some(member)) => !is_a_guest(state, &ProfileScope::Owner(member)).await,
+        // A phone linked to nobody is a visitor's only where several live, as on a live turn.
+        Ok(None) => match state.profile_repo.list().await {
+            Ok(profiles) => profiles.len() <= 1,
+            Err(e) => {
+                tracing::warn!(error = %e, session_id, "could not count who lives here");
+                false
+            }
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, session_id, "could not read whose device began a conversation");
+            false
+        }
+    }
+}
+
+/// A role that cannot be read is taken for a guest's.
+pub(crate) async fn is_a_guest(state: &Arc<AppState>, member: &ProfileScope) -> bool {
+    matches!(resolve_role(state, member).await, None | Some(Role::Guest))
+}
+
+/// Whether a chat turn came from a visitor: a guest's own device, or one linked to nobody
+/// (`AgentRequest::from_visitor`). `sent_by_member` tells the pond's own screen, and a member's
+/// locked phone, from a phone nobody owns.
+pub(crate) async fn turn_is_a_visitors(
+    state: &Arc<AppState>,
+    scope: &ProfileScope,
+    sent_by_member: bool,
+) -> bool {
+    match scope {
+        ProfileScope::Household => false,
+        ProfileScope::Guest => !sent_by_member,
+        ProfileScope::Owner(_) => is_a_guest(state, scope).await,
+    }
 }
 
 /// Whether the caller's device is known to be linked to nobody. A failed read is not known.

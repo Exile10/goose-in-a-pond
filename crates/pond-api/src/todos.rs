@@ -18,20 +18,24 @@ use serde_json::{json, Value};
 
 use pond_core::security::ports::policy::Principal;
 use pond_core::shared::domain::todo::{
-    apply_patch, hook_drafts, new_todo, todo_key, zone, Answer, AnswerRefused, HookCatalog,
-    HookError, HookEvent, Place, StateFilter, Todo, TodoSource, Transition, Tz,
+    apply_patch, hook_drafts, new_todo, todo_key, zone, Answer, AnswerRefused, Hook, HookCatalog,
+    HookError, HookEvent, HookSpec, Place, StateFilter, Todo, TodoSource, Transition, Tz,
     MAX_PLACES_PER_MEMBER,
 };
 use pond_core::shared::ports::todo::{HookEventQueue, TodoRepository};
 use pond_core::shared::services::todo_add::{add_once, AddedTodo};
 use pond_core::shared::services::todo_offers::{offer_due, offer_view, todo_from_offer};
+use pond_core::user_data::domain::profile::ProfileScope;
 use pond_core::user_data::ports::reminder_repository::ReminderRepository;
 use pond_core::user_data::services::condition_events;
+use pond_core::user_data::services::household_permission::{may_see_household, PermissionDecision};
 use pond_core::user_data::services::intentions::ConditionEvent;
 use pond_infra::sqlite_reminder::SqliteReminderRepository;
 use pond_infra::sqlite_todo::SqliteTodoRepository;
 
 use crate::me::{caller_member, failure, server_error, Failure};
+use crate::member_access::is_a_guest;
+use crate::routes::permission_denied;
 use crate::AppState;
 
 pub(crate) use sources::hook_sources;
@@ -94,12 +98,40 @@ fn body_of(bytes: &Bytes) -> Result<Value, Failure> {
     })
 }
 
-/// What a body's hooks may name, read only when it sends hooks.
-async fn catalog_for(state: &AppState, member: &str, body: &Value) -> Result<HookCatalog, Failure> {
-    match hook_drafts(body).map_err(refused)? {
-        Some(drafts) if !drafts.is_empty() => hook_sources(state, member).await,
-        _ => Ok(HookCatalog::default()),
+/// What a body's hooks may name, read only when it sends hooks. A camera or a sensor is refused to
+/// a guest here: the Pond takes one it does not list, such as a camera that is off. One of the to-do's
+/// own `held` hooks passes, since an edit sends every hook back and it does not fire for a guest.
+async fn catalog_for(
+    state: &Arc<AppState>,
+    member: &str,
+    held: &[Hook],
+    body: &Value,
+) -> Result<HookCatalog, Failure> {
+    let drafts = hook_drafts(body).map_err(refused)?.unwrap_or_default();
+    if drafts.is_empty() {
+        return Ok(HookCatalog::default());
     }
+    let asks_for_the_home = drafts.iter().any(|(kind, spec)| {
+        HookSpec::parse(kind, spec)
+            .is_ok_and(|hook| hook.shows_the_home() && !held.iter().any(|h| h.spec == hook))
+    });
+    if asks_for_the_home {
+        let guest = is_a_guest(state, &ProfileScope::Owner(member.to_string())).await;
+        if let PermissionDecision::Denied {
+            reason,
+            grantable_by,
+        } = may_see_household(!guest)
+        {
+            tracing::warn!(
+                target: "giap::trace",
+                kind = "home_hook_refused",
+                member,
+                "a guest asked for a to-do that waits for a camera or a sensor"
+            );
+            return Err(permission_denied(state, reason, grantable_by).await);
+        }
+    }
+    hook_sources(state, member).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -137,13 +169,13 @@ fn already_listed(todo: &Todo) -> Response {
 
 /// Adds a to-do for `member` from a `POST /me/todos` body, unless their list already holds it.
 pub(crate) async fn add(
-    state: &AppState,
+    state: &Arc<AppState>,
     member: &str,
     body: &Value,
     source: TodoSource,
     source_ref: Option<String>,
 ) -> Result<AddedTodo, Failure> {
-    let catalog = catalog_for(state, member, body).await?;
+    let catalog = catalog_for(state, member, &[], body).await?;
     let todo = new_todo(
         member,
         body,
@@ -184,7 +216,7 @@ async fn edit(
     let Some(mut todo) = repo.get(&member, &id).await.map_err(server_error)? else {
         return Err(not_found("to-do"));
     };
-    let catalog = catalog_for(&state, &member, &body).await?;
+    let catalog = catalog_for(&state, &member, &todo.hooks, &body).await?;
     let replace_hooks = apply_patch(
         &mut todo,
         &body,

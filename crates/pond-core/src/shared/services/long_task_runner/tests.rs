@@ -54,6 +54,33 @@ fn key_of(run: &NextRun<'_>) -> Option<String> {
 }
 
 #[test]
+fn a_guests_task_holds_no_camera_event_and_no_sensor_history() {
+    let worker = roles::worker_role().unwrap();
+    let tools_of = |for_a_guest: bool| {
+        let scope = ProfileScope::Owner("ada".to_string());
+        let request = crate::shared::domain::orchestration::TaskRequest {
+            role: worker.name().to_string(),
+            instructions: "say how the house was this week".to_string(),
+            inputs: serde_json::json!({}),
+            background: false,
+        };
+        let spec = long_task_authority("s1", scope, for_a_guest)
+            .delegate(&worker, request)
+            .unwrap();
+        [
+            "giap-sensors__list_sensors",
+            "giap-vision__get_recent_camera_events",
+            "giap-weather__get_current_weather",
+            "giap-device__list_registered_devices",
+        ]
+        .map(|tool| spec.grants_tool(tool))
+    };
+
+    assert_eq!(tools_of(false), [true, true, true, true]);
+    assert_eq!(tools_of(true), [false, false, true, true]);
+}
+
+#[test]
 fn a_new_task_is_planned_first() {
     let task = task_in(LongTaskState::Planning, None);
     assert_eq!(

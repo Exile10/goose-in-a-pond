@@ -16,6 +16,7 @@ use pond_core::shared::domain::agent::WorkflowEvent;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::audience::while_they_live_here;
 use crate::member_access::{is_member, Caller};
 use crate::AppState;
 
@@ -105,9 +106,14 @@ pub(crate) async fn events(
         Ok(words) => words,
         Err(refusal) => return refusal.into_response(),
     };
-    Sse::new(event_stream(room.subscribe(), levels, words))
+    let answer = Sse::new(event_stream(room.subscribe(), levels, words))
         .keep_alive(KeepAlive::default())
-        .into_response()
+        .into_response();
+    match words {
+        // Ended if they become a guest; asking again opens it without the words.
+        true => while_they_live_here(state, caller, "GET /voice/room/events".to_owned(), answer),
+        false => answer,
+    }
 }
 
 fn event_stream(

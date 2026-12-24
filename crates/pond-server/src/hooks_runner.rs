@@ -17,6 +17,7 @@ use pond_core::shared::ports::todo::HookEventQueue;
 use pond_core::shared::services::todo_hooks::TodoHookEngine;
 use pond_core::shared::services::todo_offers::{offer_due, offer_notice};
 use pond_core::user_data::domain::reminder::CapturedReminder;
+use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::ports::settings::SettingsRepository;
 use pond_infra::sqlite_todo::SqliteTodoRepository;
 
@@ -45,11 +46,12 @@ pub fn spawn(
     pool: sqlx::SqlitePool,
     settings: Settings,
     notifier: Arc<dyn MemberNotifier>,
+    members: Arc<dyn ProfileRepository + Send + Sync>,
     bus: Arc<dyn EventBus>,
 ) -> tokio::task::JoinHandle<()> {
     let repo = Arc::new(SqliteTodoRepository::new(pool));
     pond_mcp_server::web_watch_runner::install_hook_events(repo.clone());
-    let engine = TodoHookEngine::new(repo.clone(), repo.clone(), notifier);
+    let engine = TodoHookEngine::new(repo.clone(), repo.clone(), notifier, members);
     let wanted: Arc<RwLock<HashSet<EventKey>>> = Arc::default();
     feed_from_bus(bus, repo, wanted.clone());
     tokio::spawn(async move {

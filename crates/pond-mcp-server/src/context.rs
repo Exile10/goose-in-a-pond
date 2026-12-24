@@ -452,6 +452,9 @@ mod tests {
         async fn list_sources(&self, _scope: &ProfileScope) -> anyhow::Result<Vec<ContextSource>> {
             Ok(vec![])
         }
+        async fn sources_to_feed(&self) -> anyhow::Result<Vec<ContextSource>> {
+            Ok(vec![])
+        }
         async fn disconnect_source(&self, _id: &str, _scope: &ProfileScope) -> anyhow::Result<u64> {
             Ok(0)
         }

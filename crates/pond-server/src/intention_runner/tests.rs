@@ -26,7 +26,7 @@ use pond_core::user_data::domain::device::{DeviceId, DeviceStateChanged, DeviceS
 use pond_core::user_data::domain::engine_job::{JobClass, JobKind, JobState};
 use pond_core::user_data::domain::intention::{Condition, IntentAct, IntentionState};
 use pond_core::user_data::domain::message_note::SourceKind;
-use pond_core::user_data::domain::profile::{CreateProfileRequest, ProfileScope};
+use pond_core::user_data::domain::profile::{CreateProfileRequest, ProfileScope, Role};
 use pond_core::user_data::domain::question::{Question, QuestionPurpose};
 use pond_core::user_data::domain::reminder::ReminderDisposition;
 use pond_core::user_data::domain::sensor::CameraEvent;
@@ -997,6 +997,45 @@ async fn a_thing_event_fires_only_the_intention_waiting_on_that_source_and_event
         0
     );
     assert_eq!(pond.notifier.sent().len(), 1);
+}
+
+/// The jobs were left for them while they lived here.
+#[tokio::test]
+async fn a_member_made_a_guest_is_told_nothing_the_house_saw() {
+    let pond = pond().await;
+    let person = pond
+        .waiting(
+            IntentAct::Push,
+            "Someone is at the gate",
+            on_thing("camera:gate", "person"),
+        )
+        .await;
+    let lookup = pond
+        .waiting(
+            IntentAct::LookInto,
+            "Whether the house was empty",
+            Condition::Chat,
+        )
+        .await;
+    pond.deps
+        .engine
+        .profiles
+        .set_role(&pond.member, Role::Guest, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        on_event(&pond.deps, &seen("camera:gate", "person"), now()).await,
+        0
+    );
+    assert_eq!(pond.stored(&person).await.state, IntentionState::Waiting);
+    on_event(&pond.deps, &turn(&pond.member), now()).await;
+    assert_eq!(
+        pond.stored(&lookup).await.outcome.as_deref(),
+        Some("Not looked up: this home looks things up only for the people who live here.")
+    );
+    assert!(pond.lookups.asked.lock().unwrap().is_empty());
+    assert!(pond.notifier.sent().is_empty());
 }
 
 #[test]

@@ -6,6 +6,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use futures::StreamExt;
 use pond_api::{build_router, AppState};
+use pond_core::mcp::domain::notification_history::NoticeReach;
 use pond_core::mcp::ports::notification::Notification;
 use pond_core::mcp::ports::notification::NotificationSender;
 use pond_core::mcp::ports::notification_queue::NotificationQueueRepository;
@@ -269,7 +270,11 @@ async fn stream_flushes_offline_queue_on_connect() {
         .await
         .unwrap();
     assert_eq!(
-        h.queue.list_undelivered(&h.device_id).await.unwrap().len(),
+        h.queue
+            .list_undelivered(&h.device_id, NoticeReach::Household)
+            .await
+            .unwrap()
+            .len(),
         1,
         "queued while offline"
     );
@@ -305,7 +310,11 @@ async fn stream_flushes_offline_queue_on_connect() {
     drop(data);
 
     assert_eq!(
-        h.queue.list_undelivered(&h.device_id).await.unwrap().len(),
+        h.queue
+            .list_undelivered(&h.device_id, NoticeReach::Household)
+            .await
+            .unwrap()
+            .len(),
         1,
         "a phone's copy stays undelivered after the flush, until the app acks it"
     );

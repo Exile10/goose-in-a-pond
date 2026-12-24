@@ -75,6 +75,15 @@ pub struct AgentRequest {
     /// its scope to `Guest`), and the model is told why, so it can say to unlock the phone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_locked: bool,
+    /// The turn came from a guest's device, or one linked to nobody in a home of several: it holds
+    /// no camera tool and is not told whose Pond this is as if that were who is asking.
+    ///
+    /// Set where an app's request comes in, from the device that sent it, and on a run a guest
+    /// left behind: a schedule they made or their own reminder. A voice nobody recognises in the
+    /// room and the household's own schedules may also reach the engine as `Guest`, but no visitor
+    /// asked, so this stays `false` and what they may do is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_visitor: bool,
 }
 
 /// What a turn from a locked phone tells the model ([`AgentRequest::device_locked`]): why it has
@@ -672,6 +681,7 @@ mod agent_request_scope_tests {
             interview: None,
             device_place: None,
             device_locked: false,
+            from_visitor: false,
         }
     }
 

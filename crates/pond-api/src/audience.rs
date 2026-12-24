@@ -1,18 +1,21 @@
-//! Who each route is for. Two audiences are enforced here, in front of the handlers; the test lists
+//! Who each route is for. Three audiences are enforced here, in front of the handlers; the test lists
 //! in `audience/tests.rs` name everyone else's, and fail for a route that is in none of them.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::body::{Body, HttpBody};
 use axum::extract::{FromRequestParts, MatchedPath, Request, State};
 use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
 use pond_core::user_data::domain::profile::Role;
 use pond_core::user_data::services::household_permission::{
-    may_change_household, may_read_logs, PermissionDecision,
+    may_change_household, may_read_logs, may_see_household, PermissionDecision,
 };
 
-use crate::member_access::{caller_role, Caller};
+use crate::member_access::{caller_role, lives_here, Caller};
 use crate::routes::permission_denied;
 use crate::AppState;
 
@@ -94,12 +97,45 @@ const HOUSEHOLD: &[&str] = &[
     "PUT /web-search/key",
 ];
 
-/// The decision for this route's audience, or `None` when its handler decides.
-fn enforced(route: &str) -> Option<fn(Option<Role>) -> PermissionDecision> {
+/// Those who live here ([`lives_here`]): what shows the home and who is in it. A guest is not one,
+/// nor is a phone linked to nobody in a home of several.
+const MEMBERS: &[&str] = &[
+    "GET /activity",
+    "GET /activity/summary",
+    "GET /camera/events",
+    "PATCH /camera/events/{id}/acknowledge",
+    "GET /camera/events/{id}/snapshot",
+    "GET /camera/snapshot",
+    "GET /camera/stream",
+    "GET /camera/{camera_id}/snapshot",
+    "GET /camera/{camera_id}/stream",
+    "GET /cameras",
+    "GET /faces",
+    "GET /schedules/events",
+    "GET /sensors/{device_id}",
+    "GET /vision/config",
+    "GET /vision/events/stream",
+    "GET /vision/status",
+];
+
+/// How often the caller of an open stream is looked at again, so that one made a guest, or
+/// unlinked, stops being shown the home without closing the app.
+const STREAM_RECHECK: Duration = Duration::from_secs(5);
+
+/// What decides whether a caller is in a route's audience.
+enum Audience {
+    Role(fn(Option<Role>) -> PermissionDecision),
+    Members,
+}
+
+/// This route's audience, or `None` when its handler decides.
+fn enforced(route: &str) -> Option<Audience> {
     if OWNER.contains(&route) {
-        Some(may_read_logs)
+        Some(Audience::Role(may_read_logs))
     } else if HOUSEHOLD.contains(&route) {
-        Some(may_change_household)
+        Some(Audience::Role(may_change_household))
+    } else if MEMBERS.contains(&route) {
+        Some(Audience::Members)
     } else {
         None
     }
@@ -130,14 +166,22 @@ pub(crate) async fn enforce(
         .extensions
         .get::<MatchedPath>()
         .map(|path| route_name(&parts.method, path.as_str()));
-    if let Some((route, decide)) = route.and_then(|r| enforced(&r).map(|decide| (r, decide))) {
+    if let Some((route, audience)) = route.and_then(|r| enforced(&r).map(|who| (r, who))) {
         let Ok(caller) = Caller::from_request_parts(&mut parts, &state).await;
+        let decision = match audience {
+            Audience::Role(decide) => decide(caller_role(&state, &caller).await),
+            Audience::Members => match lives_here(&state, &caller).await {
+                Ok(here) => may_see_household(here),
+                Err(cannot_tell) => return cannot_tell.into_response(),
+            },
+        };
         if let PermissionDecision::Denied {
             reason,
             grantable_by,
-        } = decide(caller_role(&state, &caller).await)
+        } = decision
         {
             tracing::warn!(
+                target: "giap::trace",
                 kind = "route_refused",
                 route,
                 device = caller.device().unwrap_or("none"),
@@ -148,8 +192,56 @@ pub(crate) async fn enforce(
                 .await
                 .into_response();
         }
+        if matches!(audience, Audience::Members) {
+            let answer = next.run(Request::from_parts(parts, body)).await;
+            return while_they_live_here(state, caller, route, answer);
+        }
     }
     next.run(Request::from_parts(parts, body)).await
+}
+
+/// `answer`, ended early if it is a stream and its caller stops being one of the household. A whole
+/// answer has been given by the time anything could change.
+pub(crate) fn while_they_live_here(
+    state: Arc<AppState>,
+    caller: Caller,
+    route: String,
+    answer: Response,
+) -> Response {
+    if answer.body().size_hint().exact().is_some() {
+        return answer;
+    }
+    let (parts, body) = answer.into_parts();
+    let mut chunks = body.into_data_stream();
+    let checked = async_stream::stream! {
+        let mut recheck = tokio::time::interval(STREAM_RECHECK);
+        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick is immediate, and the caller was only just checked.
+        recheck.tick().await;
+        loop {
+            let chunk = tokio::select! {
+                _ = recheck.tick() => None,
+                chunk = chunks.next() => Some(chunk),
+            };
+            match chunk {
+                Some(Some(chunk)) => yield chunk,
+                Some(None) => break,
+                None => {
+                    if !matches!(lives_here(&state, &caller).await, Ok(true)) {
+                        tracing::warn!(
+                            target: "giap::trace",
+                            kind = "stream_ended_for_visitor",
+                            route,
+                            device = caller.device().unwrap_or("none"),
+                            "an open stream was ended: its caller is not known to live here now"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    Response::from_parts(parts, Body::from_stream(checked))
 }
 
 #[cfg(test)]

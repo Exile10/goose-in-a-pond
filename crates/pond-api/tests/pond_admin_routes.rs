@@ -19,9 +19,10 @@ use pond_core::shared::domain::long_task::{
 };
 use pond_core::shared::ports::long_task::LongTaskRepository;
 use pond_core::shared::services::pond_admin::PondAdminService;
-use pond_core::user_data::domain::profile::{CreateProfileRequest, ProfileScope};
+use pond_core::user_data::domain::profile::{CreateProfileRequest, ProfileScope, Role};
 use pond_core::user_data::ports::device_attribution::DeviceAttribution;
 use pond_core::user_data::ports::device_registry::RegisterDeviceRequest;
+use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_infra::file_admin_card::FileAdminCardStore;
 use pond_infra::host_pond_admin::{HostPondAdministrator, PowerHost};
 use pond_infra::sqlite_device_attribution::SqliteDeviceAttribution;
@@ -55,6 +56,9 @@ impl Handshake for Devices {
     async fn revoke_token(&self, _: &str) -> Result<()> {
         anyhow::bail!("revocation is not used here")
     }
+    async fn set_recovery_pin(&self, _: Option<&str>) -> Result<()> {
+        Ok(())
+    }
 }
 
 struct Pond {
@@ -63,7 +67,18 @@ struct Pond {
     member: String,
     other_member: String,
     tasks: Arc<SqliteLongTaskRepository>,
+    profiles: Arc<dyn ProfileRepository + Send + Sync>,
     dir: tempfile::TempDir,
+}
+
+impl Pond {
+    /// The household changes who the member's phone belongs to: a guest, or a member again.
+    async fn make_the_member(&self, role: Role) {
+        self.profiles
+            .set_role(&self.member, role, None)
+            .await
+            .unwrap();
+    }
 }
 
 async fn register(state: &pond_api::AppState, name: &str) -> String {
@@ -170,6 +185,7 @@ async fn pond_with(with_card: bool, owner_setup: bool) -> Pond {
         ),
     )));
     Pond {
+        profiles: state.profile_repo.clone(),
         router: build_router(
             Arc::new(state),
             std::path::PathBuf::from("pond-desktop/dist"),
@@ -871,6 +887,159 @@ async fn a_guest_phone_neither_enrolls_nor_forgets() {
             "{method} {uri}"
         );
     }
+}
+
+/// A guest has a profile, so attribution alone let their phone through with the right card.
+#[tokio::test]
+async fn a_guest_with_a_profile_is_refused_before_the_card_is_read() {
+    let pond = pond(true).await;
+    pond.make_the_member(Role::Guest).await;
+    let password = pond.password.clone().unwrap();
+    let mut routes = locked_routes();
+    routes.extend([
+        (Method::GET, "/api/v1/admin/status", None),
+        (
+            Method::POST,
+            "/api/v1/admin/unlock",
+            Some(json!({ "password": password })),
+        ),
+        (Method::POST, "/api/v1/admin/lock", None),
+        (Method::POST, "/api/v1/admin/enroll", None),
+        (Method::DELETE, "/api/v1/admin/key", None),
+    ]);
+    for (method, uri, body) in routes {
+        let (status, answer, _) = send(&pond, method.clone(), uri, Some(MEMBER), body).await;
+        assert_eq!(
+            (status, answer["error"].as_str()),
+            (StatusCode::FORBIDDEN, Some("admin_members_only")),
+            "{method} {uri}"
+        );
+    }
+
+    // Five wrong cards make the next one wait. A guest's are never read, so none is spent.
+    for _ in 0..8 {
+        let (status, answer, _) = send(
+            &pond,
+            Method::POST,
+            "/api/v1/admin/unlock",
+            Some(MEMBER),
+            Some(json!({ "password": "0000-0000-0000-0000" })),
+        )
+        .await;
+        assert_eq!(
+            (status, answer["error"].as_str()),
+            (StatusCode::FORBIDDEN, Some("admin_members_only"))
+        );
+    }
+    pond.make_the_member(Role::Member).await;
+    unlock(&pond).await;
+}
+
+/// The card also sets a forgotten recovery PIN, from any phone that is not a guest's.
+#[tokio::test]
+async fn a_guest_cannot_offer_the_card_to_set_the_recovery_pin() {
+    let pond = pond(true).await;
+    let uri = "/api/v1/pairing/recovery-pin/recover";
+    let offer = |card: &str| Some(json!({ "admin_card": card, "pin": "246810" }));
+    let card = pond.password.clone().unwrap();
+    let wrong = "0000-0000-0000-0000";
+
+    pond.make_the_member(Role::Guest).await;
+    // The right card is refused too, and five wrong ones make nobody wait.
+    for offered in std::iter::repeat_n(wrong, 8).chain([card.as_str()]) {
+        let (status, body, _) = send(&pond, Method::POST, uri, Some(MEMBER), offer(offered)).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::FORBIDDEN, Some("admin_members_only")),
+        );
+    }
+
+    // The tablet is linked to nobody, as the main member's replacement phone may be.
+    let (status, body, _) = send(&pond, Method::POST, uri, Some(GUEST), offer(&card)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["has_recovery_pin"], true);
+    let (status, body, _) = send(&pond, Method::POST, uri, Some(GUEST), offer(wrong)).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("admin_card_invalid")),
+        "its card is read"
+    );
+    pond.make_the_member(Role::Member).await;
+    let (status, body, _) = send(&pond, Method::POST, uri, Some(MEMBER), offer(&card)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn an_unlock_and_a_kept_key_stop_counting_when_their_member_becomes_a_guest() {
+    let pond = pond(true).await;
+    unlock(&pond).await;
+    let (status, body, _) = send(
+        &pond,
+        Method::POST,
+        "/api/v1/admin/enroll",
+        Some(MEMBER),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let key = body["key"].as_str().unwrap().to_string();
+    let reset = Some(json!({ "pond_name": "any" }));
+
+    // The live unlock lets this phone answer a waiting one and reach the reset.
+    let lock = "/api/v1/pairing/lock";
+    let (status, body, _) = send(&pond, Method::GET, lock, Some(MEMBER), None).await;
+    assert_eq!(
+        (status, body["can_change"].as_bool()),
+        (StatusCode::OK, Some(true)),
+        "{body}"
+    );
+    let wipe = "/api/v1/admin/factory-reset";
+    let (_, body, _) = send(&pond, Method::POST, wipe, Some(MEMBER), reset.clone()).await;
+    assert_ne!(body["error"], "factory_reset_main_member_only", "{body}");
+
+    pond.make_the_member(Role::Guest).await;
+
+    for (method, uri, body) in [
+        (Method::GET, "/api/v1/admin/overview", None),
+        (
+            Method::POST,
+            "/api/v1/admin/unlock",
+            Some(json!({ "key": key })),
+        ),
+    ] {
+        let (status, answer, _) = send(&pond, method.clone(), uri, Some(MEMBER), body).await;
+        assert_eq!(
+            (status, answer["error"].as_str()),
+            (StatusCode::FORBIDDEN, Some("admin_members_only")),
+            "{method} {uri}"
+        );
+    }
+    let (status, body, _) = send(&pond, Method::GET, lock, Some(MEMBER), None).await;
+    assert_eq!(
+        (status, body["can_change"].as_bool()),
+        (StatusCode::OK, Some(false)),
+        "{body}"
+    );
+    let (status, body, _) = send(&pond, Method::POST, wipe, Some(MEMBER), reset).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (
+            StatusCode::FORBIDDEN,
+            Some("factory_reset_main_member_only")
+        )
+    );
+
+    // Their key was never revoked: a member again, they open My Pond as before.
+    pond.make_the_member(Role::Member).await;
+    let (status, body, _) = send(
+        &pond,
+        Method::POST,
+        "/api/v1/admin/unlock",
+        Some(MEMBER),
+        Some(json!({ "key": key })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[tokio::test]
