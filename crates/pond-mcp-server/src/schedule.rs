@@ -237,6 +237,57 @@ fn no_default(schema: &mut schemars::Schema) {
     schema.remove("default");
 }
 
+/// Who a listing of the schedules is read by.
+#[derive(Debug, Clone, Copy)]
+pub enum ScheduleReader<'a> {
+    /// Someone who lives here, or the pond's own work.
+    Household,
+    /// A visitor's turn (`AgentRequest::from_visitor`), and the guest it is from when they are known.
+    Visitor(Option<&'a str>),
+}
+
+impl ScheduleReader<'_> {
+    /// `tasks` as this reader may see them: to a visitor, one they did not make says nothing
+    /// ([`Schedule::withhold_words`]), and no rule is seen to be running, which would say that its
+    /// camera or sensor saw something just now.
+    fn shown(self, mut tasks: Vec<Schedule>) -> Vec<Schedule> {
+        let ScheduleReader::Visitor(member) = self else {
+            return tasks;
+        };
+        let mut withheld = 0usize;
+        for task in &mut tasks {
+            if !task.belongs_to(member) {
+                task.withhold_words();
+                withheld += 1;
+            }
+            if matches!(task.kind, TaskKind::SensorTrigger(_)) {
+                task.currently_running = false;
+            }
+        }
+        if withheld > 0 {
+            tracing::info!(
+                target: "giap::trace",
+                kind = "household_words_withheld",
+                what = "schedules",
+                count = withheld,
+                "a visitor's turn was not told what the household's schedules say"
+            );
+        }
+        tasks
+    }
+
+    /// Whether this reader is told what `task` does, beyond its kind. A rule names a camera or a
+    /// sensor, so no visitor is, its maker included.
+    fn is_told(self, task: &Schedule) -> bool {
+        match self {
+            ScheduleReader::Household => true,
+            ScheduleReader::Visitor(member) => {
+                task.belongs_to(member) && !matches!(task.kind, TaskKind::SensorTrigger(_))
+            }
+        }
+    }
+}
+
 fn status_label(schedule: &Schedule) -> &'static str {
     if schedule.currently_running {
         "running"
@@ -325,7 +376,10 @@ pub(crate) async fn why_not_theirs(
         schedule_id = %schedule.id,
         "refused a speaker's change to a schedule someone else made"
     );
-    if role == Some(Role::Guest) {
+    // Who made it is not a visitor's to know, a phone linked to nobody included.
+    if role == Some(Role::Guest)
+        || crate::session_meta::turn_is_a_visitors(meta, asker.turns.clone())
+    {
         return Some(NOT_FOR_GUESTS.to_string());
     }
     let made_by = asker
@@ -421,9 +475,19 @@ impl ScheduleMcpServer {
         }
     }
 
+    /// Who reads the schedules in `meta`'s turn, given its [`crate::session_meta::turn_member`].
+    fn reader<'a>(&self, meta: &RequestMetaObject, member: Option<&'a str>) -> ScheduleReader<'a> {
+        match crate::session_meta::turn_is_a_visitors(meta, self.asker.turns.clone()) {
+            true => ScheduleReader::Visitor(member),
+            false => ScheduleReader::Household,
+        }
+    }
+
     /// The schedule a caller means: its id, its name, or words that describe only it ("the
     /// weekday morning weather one"), read against its name, what it does and when it runs. A
-    /// private one answers to its own name only for its member, and no reply says that name.
+    /// private one answers to its own name only for its member, and no reply says that name. A
+    /// visitor's words are read against what `list_schedules` shows them, or a guess that finds one
+    /// would say what it does.
     async fn find(&self, meta: &RequestMetaObject, said_as: &str) -> Result<Schedule, String> {
         let wanted = said_as.trim();
         let tasks = self
@@ -445,7 +509,8 @@ impl ScheduleMcpServer {
             })
             .collect();
         let matches = if named.is_empty() {
-            described_by(&tasks, wanted)
+            let member = crate::session_meta::turn_member(meta, self.asker.turns.clone());
+            described_by(&tasks, wanted, self.reader(meta, member.as_deref()))
         } else {
             named
         };
@@ -514,9 +579,13 @@ fn day_part(cron: &str) -> &'static str {
     }
 }
 
-/// The schedules `said` describes: those holding every telling word, else the one holding the
-/// most when it holds at least two.
-fn described_by<'a>(tasks: &'a [Schedule], said: &str) -> Vec<&'a Schedule> {
+/// The schedules `said` describes to `reader`: those holding every telling word, else the one
+/// holding the most when it holds at least two.
+fn described_by<'a>(
+    tasks: &'a [Schedule],
+    said: &str,
+    reader: ScheduleReader<'_>,
+) -> Vec<&'a Schedule> {
     let words = telling_words(said);
     if words.is_empty() {
         return Vec::new();
@@ -525,6 +594,7 @@ fn described_by<'a>(tasks: &'a [Schedule], said: &str) -> Vec<&'a Schedule> {
         .iter()
         .map(|task| {
             let does = match &task.kind {
+                _ if !reader.is_told(task) => String::new(),
                 TaskKind::AgentPrompt { prompt } => prompt.clone(),
                 TaskKind::Webhook { webhook_url } => webhook_url.clone(),
                 TaskKind::SensorTrigger(spec) => sensor_rule_summary(spec),
@@ -592,8 +662,15 @@ impl ScheduleMcpServer {
     )]
     async fn list_schedules(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        self.list_result(&ctx.meta).await
+    }
+
+    /// The body of `list_schedules`, apart from the rmcp wrapper so tests can call it.
+    pub async fn list_result(&self, meta: &RequestMetaObject) -> Result<CallToolResult, ErrorData> {
+        let member = crate::session_meta::turn_member(meta, self.asker.turns.clone());
+        let reader = self.reader(meta, member.as_deref());
         let tasks = self.scheduler.list_tasks().await.map_err(|e| {
             ErrorData::new(
                 ErrorCode::INTERNAL_ERROR,
@@ -601,6 +678,7 @@ impl ScheduleMcpServer {
                 None,
             )
         })?;
+        let tasks = reader.shown(tasks);
         let text = if tasks.is_empty() {
             "No scheduled tasks.".to_string()
         } else {
@@ -630,6 +708,7 @@ impl ScheduleMcpServer {
             .iter()
             .map(|t| {
                 let prompt_preview = match &t.kind {
+                    _ if !reader.is_told(t) => String::new(),
                     TaskKind::AgentPrompt { prompt } => prompt.clone(),
                     TaskKind::Webhook { webhook_url } => webhook_url.clone(),
                     TaskKind::SensorTrigger(spec) => sensor_rule_summary(spec),
@@ -1198,8 +1277,12 @@ pub fn extract_prompt_from_message(lower: &str, original: &str) -> String {
 }
 
 /// Upcoming tasks as a system-prompt block (`## Upcoming Scheduled Tasks`), or `None` if none.
-pub async fn try_upcoming_schedules_context(scheduler: &dyn SchedulerPort) -> Option<String> {
-    let tasks = scheduler.list_upcoming(5).await.ok()?;
+/// `reader` is whose turn it is put into, whose model would repeat what it is told.
+pub async fn try_upcoming_schedules_context(
+    scheduler: &dyn SchedulerPort,
+    reader: ScheduleReader<'_>,
+) -> Option<String> {
+    let tasks = reader.shown(scheduler.list_upcoming(5).await.ok()?);
     if tasks.is_empty() {
         return None;
     }
@@ -1207,6 +1290,7 @@ pub async fn try_upcoming_schedules_context(scheduler: &dyn SchedulerPort) -> Op
         .iter()
         .map(|t| {
             let kind_label = match &t.kind {
+                kind if !reader.is_told(t) => kind_words(kind).to_string(),
                 TaskKind::AgentPrompt { prompt } => {
                     format!("agent: \"{}\"", clipped(prompt, 60))
                 }
@@ -1291,9 +1375,11 @@ pub(crate) fn installed_scheduler() -> Option<Arc<dyn SchedulerPort>> {
     SCHEDULER.get().cloned()
 }
 
-pub async fn upcoming_schedules_context() -> Option<String> {
+/// [`try_upcoming_schedules_context`] over the schedule server's own scheduler; `None` before
+/// [`init_schedule_deps`].
+pub async fn upcoming_schedules_context(reader: ScheduleReader<'_>) -> Option<String> {
     let (scheduler, _) = scheduler_and_settings()?;
-    try_upcoming_schedules_context(scheduler.as_ref()).await
+    try_upcoming_schedules_context(scheduler.as_ref(), reader).await
 }
 
 /// Spawn function compatible with Goose's `SpawnServerFn` type.
@@ -1381,7 +1467,7 @@ mod tests {
             ),
         ];
         let found = |said: &str| -> Vec<&str> {
-            described_by(&tasks, said)
+            described_by(&tasks, said, ScheduleReader::Household)
                 .iter()
                 .map(|t| t.label.as_str())
                 .collect()
@@ -1652,7 +1738,7 @@ pub(crate) mod private_reminder_tests {
         );
         assert!(!text(&updated).contains("blue"), "{}", text(&updated));
 
-        let upcoming = try_upcoming_schedules_context(stored.as_ref())
+        let upcoming = try_upcoming_schedules_context(stored.as_ref(), ScheduleReader::Household)
             .await
             .unwrap();
         assert!(upcoming.contains(PRIVATE_REMINDER), "{upcoming}");
@@ -1862,6 +1948,191 @@ pub(crate) mod private_reminder_tests {
         server.timer_result(&meta(), timer(false)).await.unwrap();
         let timer = stored.0.lock().unwrap()[1].clone();
         assert!(server.may_change(&meta(), &timer).await.is_ok());
+    }
+
+    /// `server` as a turn of `scope` sees it, a visitor's or not.
+    fn in_a_turn_of(
+        stored: &Arc<Stored>,
+        scope: ProfileScope,
+        from_visitor: bool,
+    ) -> (
+        ScheduleMcpServer,
+        pond_core::shared::services::turn_authority::TurnAuthorityLease,
+    ) {
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        let turns =
+            Arc::new(pond_core::shared::services::turn_authority::TurnAuthorityRegistry::new());
+        let tools = ["giap-schedule__list_schedules"];
+        let turn = DelegationAuthority::for_turn("s", scope.clone(), tools);
+        let turn = turn.with_visitor(from_visitor);
+        let lease = turns.publish("engine-1", turn, Default::default());
+        let (server, _) = server_on(stored, Some(scope));
+        (server.with_turns(turns), lease)
+    }
+
+    /// Both what the model reads and what the card draws.
+    fn all_of(result: &CallToolResult) -> String {
+        serde_json::to_string(&result.content).unwrap()
+    }
+
+    /// Liz's brief, the household's routine and rule, and a brief Ada made before she was a guest.
+    async fn four_schedules() -> Arc<Stored> {
+        let stored = Arc::new(Stored::default());
+        let actions = serde_json::json!([
+            {"type": "notify", "title": "liz secret", "body": "liz secret"},
+        ]);
+        for (label, made_by, kind) in [
+            (
+                "Morning brief",
+                Some("liz"),
+                serde_json::json!({"type": "agent_prompt", "prompt": "liz secret"}),
+            ),
+            (
+                "Evening lights",
+                None,
+                serde_json::json!({"type": "routine", "actions": actions}),
+            ),
+            (
+                "Porch watch",
+                None,
+                serde_json::json!({
+                    "type": "sensor_trigger",
+                    "source": {"kind": "camera", "device_id": "porchcam", "signal": "person"},
+                    "actions": actions,
+                }),
+            ),
+            (
+                "Ada's brief",
+                Some("ada"),
+                serde_json::json!({"type": "agent_prompt", "prompt": "ada words"}),
+            ),
+        ] {
+            let request = CreateScheduleRequest {
+                id: label.into(),
+                label: label.into(),
+                cron: "0 0 7 * * *".into(),
+                fire_at: None,
+                once: false,
+                timezone: "UTC".into(),
+                kind: serde_json::from_value(kind).unwrap(),
+                ask_if_missed: false,
+                made_by: made_by.map(str::to_string),
+            };
+            stored.create_task(request).await.unwrap();
+        }
+        for task in stored.0.lock().unwrap().iter_mut() {
+            task.currently_running = task.label == "Porch watch";
+        }
+        stored
+    }
+
+    #[tokio::test]
+    async fn a_visitors_turn_lists_the_schedules_without_what_the_household_wrote() {
+        let stored = four_schedules().await;
+        for (scope, own) in [
+            (ProfileScope::Owner("ada".into()), true),
+            (ProfileScope::Guest, false),
+        ] {
+            let (server, _lease) = in_a_turn_of(&stored, scope.clone(), true);
+            let listed = all_of(&server.list_result(&meta()).await.unwrap());
+            for name in [
+                "Morning brief",
+                "Evening lights",
+                "Porch watch",
+                "Ada's brief",
+            ] {
+                assert!(listed.contains(name), "{scope:?} {name}: {listed}");
+            }
+            assert!(!listed.contains("liz secret"), "{scope:?}: {listed}");
+            assert!(!listed.contains("porchcam"), "{scope:?}: {listed}");
+            assert!(!listed.contains("running"), "{scope:?}: {listed}");
+            assert_eq!(listed.contains("ada words"), own, "{scope:?}: {listed}");
+        }
+        // Stored as it was.
+        assert_eq!(stored.0.lock().unwrap()[0].made_by.as_deref(), Some("liz"));
+    }
+
+    #[tokio::test]
+    async fn a_members_turn_and_a_voice_in_the_room_list_all_of_it() {
+        let stored = four_schedules().await;
+        for scope in [
+            ProfileScope::Owner("jerry".into()),
+            ProfileScope::Household,
+            ProfileScope::Guest,
+        ] {
+            let (server, _lease) = in_a_turn_of(&stored, scope.clone(), false);
+            let listed = all_of(&server.list_result(&meta()).await.unwrap());
+            for words in ["liz secret", "porchcam", "running", "ada words"] {
+                assert!(listed.contains(words), "{scope:?} {words}: {listed}");
+            }
+        }
+    }
+
+    /// A guess that finds a schedule says what it does as surely as reading it.
+    #[tokio::test]
+    async fn a_visitor_finds_a_schedule_only_by_what_they_are_shown_of_it() {
+        let stored = four_schedules().await;
+        for (scope, own) in [
+            (ProfileScope::Owner("ada".into()), true),
+            (ProfileScope::Guest, false),
+        ] {
+            let (server, _lease) = in_a_turn_of(&stored, scope.clone(), true);
+            for guess in ["liz secret", "porchcam"] {
+                let found = server.find(&meta(), guess).await;
+                assert!(found.is_err(), "{scope:?} {guess}: {found:?}");
+            }
+            let hers = server.find(&meta(), "ada words").await;
+            assert_eq!(hers.is_ok(), own, "{scope:?}: {hers:?}");
+            let named = server.find(&meta(), "the porch one").await.unwrap();
+            assert_eq!(named.label, "Porch watch", "{scope:?}");
+        }
+        let (server, _lease) = in_a_turn_of(&stored, ProfileScope::Owner("jerry".into()), false);
+        let found = server.find(&meta(), "porchcam").await.unwrap();
+        assert_eq!(found.label, "Porch watch");
+    }
+
+    #[tokio::test]
+    async fn a_phone_linked_to_nobody_is_not_told_who_made_a_schedule() {
+        let stored = four_schedules().await;
+        let (members, jerry, _) = members().await;
+        let mut jerrys = stored.0.lock().unwrap()[0].clone();
+        jerrys.made_by = Some(jerry);
+        for (from_visitor, named) in [(true, false), (false, true)] {
+            let (server, _lease) = in_a_turn_of(&stored, ProfileScope::Guest, from_visitor);
+            let server = server.with_members(members.clone());
+            let refusal = server.may_change(&meta(), &jerrys).await.unwrap_err();
+            let said = text(&refusal);
+            assert_eq!(said.contains("Jerry"), named, "{said}");
+            assert_eq!(said.contains("guests can't"), !named, "{said}");
+        }
+    }
+
+    /// The model repeats what its turn was given, so the block follows the same rule.
+    #[tokio::test]
+    async fn a_visitors_turn_is_given_no_words_of_the_upcoming_schedules() {
+        let stored = four_schedules().await;
+        let told = |reader| {
+            let stored = stored.clone();
+            async move {
+                try_upcoming_schedules_context(stored.as_ref(), reader)
+                    .await
+                    .unwrap()
+            }
+        };
+        for (reader, own) in [
+            (ScheduleReader::Visitor(Some("ada")), true),
+            (ScheduleReader::Visitor(None), false),
+        ] {
+            let block = told(reader).await;
+            assert!(block.contains("Morning brief"), "{block}");
+            assert!(!block.contains("liz secret"), "{block}");
+            assert!(!block.contains("porchcam"), "{block}");
+            assert_eq!(block.contains("ada words"), own, "{block}");
+        }
+        let block = told(ScheduleReader::Household).await;
+        for words in ["liz secret", "porchcam", "ada words"] {
+            assert!(block.contains(words), "{words}: {block}");
+        }
     }
 
     /// `server` as the run of the schedule `id` sees it, where nobody is speaking.

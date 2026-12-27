@@ -614,6 +614,13 @@ def section_what_each_phone_may_do(liz_token):
                 " strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))")
     con.commit()
     con.close()
+    # What the household wrote for Goose, so that a blank answer means it was withheld.
+    code, before = ask("owner's", "GET", "/settings")
+    expect("the owner's phone reads what is written for Goose", code, 200, before,
+           ("with the text it writes back", lambda b: "prompt_addendum" in b))
+    written = "live test: the household's own words"
+    code, body = ask("owner's", "PUT", "/settings", {"prompt_addendum": written})
+    expect("the owner's phone writes a note for Goose", code, 200, body)
     for who in phones:
         code, body = ask(who, "GET", "/devices/self")
         role = None if who == "nobody's" else who[:-2]
@@ -624,7 +631,14 @@ def section_what_each_phone_may_do(liz_token):
         code, body = ask(who, "GET", "/settings")
         expect("%s phone reads the settings" % who, code, 200, body,
                ("naming the main member only to who lives here",
-                lambda b: bool(b["user_name"]) == lives_here))
+                lambda b: bool(b["user_name"]) == lives_here),
+               ("and what the household wrote",
+                lambda b: b["prompt_addendum"] == (written if lives_here else "")),
+               ("and to a visitor nothing else of the home",
+                lambda b: lives_here or not (
+                    b["assistant_personality"] or b["custom_system_prompt"]
+                    or b["vision_camera_url"] or b["weather_latitude"]
+                    or b["weather_longitude"])))
         code, body = ask(who, "GET", "/notifications/history")
         expect("%s phone reads its notices" % who, code, 200, body,
                ("with the household's only for who lives here",
@@ -634,6 +648,17 @@ def section_what_each_phone_may_do(liz_token):
     con.execute("DELETE FROM notification_history WHERE id = 'live-household'")
     con.commit()
     con.close()
+    # A visitor's client that sends its blanks back must leave what is stored alone.
+    for who in ("nobody's", "guest's"):
+        code, body = ask(who, "PUT", "/settings", {"prompt_addendum": ""})
+        problem = wrong_answer(code, body, ASK)
+        check("%s phone cannot blank the note" % who, not problem, problem or "")
+    code, body = ask("owner's", "GET", "/settings")
+    expect("the note is as the owner wrote it", code, 200, body,
+           ("unchanged", lambda b: b["prompt_addendum"] == written))
+    code, body = ask("owner's", "PUT", "/settings",
+                     {"prompt_addendum": (before or {}).get("prompt_addendum", "")})
+    expect("the owner's phone puts it back", code, 200, body)
 
     yearly = {"name": "live test: roles", "prompt": "Hi", "cron": "0 0 3 1 1 *", "timezone": "UTC"}
     rule = {
@@ -643,6 +668,9 @@ def section_what_each_phone_may_do(liz_token):
     }
     lamp = {"id": "live-roles-lamp", "name": "live roles lamp", "device_type": "light",
             "capabilities": ["power"]}
+    skill = {"name": "live test: roles", "description": "What it is for",
+             "content": "The household's own steps"}
+    agent = {"name": "live-roles-agent", "yaml": "title: Roles\ndescription: d\nprompt: Hi\n"}
     made = {}
     for name, who, path, body in (
         ("schedule", "owner's", "/schedules", yearly),
@@ -650,10 +678,52 @@ def section_what_each_phone_may_do(liz_token):
         ("memory", "member's", "/memories",
          {"content": "The bins go out on Friday", "shared": True}),
         ("lamp", "owner's", "/devices", lamp),
+        ("skill", "owner's", "/skills", skill),
+        ("agent", "owner's", "/recipes", agent),
     ):
         code, answer = ask(who, "POST", path, body)
         if expect("%s phone makes a %s to ask about" % (who, name), code, 201, answer):
             made[name] = answer["id"]
+
+    # Each list still answers a visitor, without what the household wrote. One that was not made
+    # is reported above.
+    for who in phones if {"schedule", "rule", "skill", "agent"} <= set(made) else ():
+        lives_here = who in ("owner's", "member's")
+
+        def ours_in(listed, key):
+            return next((x for x in listed if x["id"] == made.get(key)), None)
+
+        code, body = ask(who, "GET", "/schedules")
+        expect("%s phone reads the schedules" % who, code, 200, body,
+               ("by name", lambda b: ours_in(b, "schedule")["label"] == yearly["name"]),
+               ("with the prompt only for who lives here",
+                lambda b: ours_in(b, "schedule")["kind"]["prompt"]
+                == (yearly["prompt"] if lives_here else "")),
+               ("and who made it",
+                lambda b: bool(ours_in(b, "schedule")["made_by"]) == lives_here))
+        code, body = ask(who, "GET", "/rules")
+        expect("%s phone reads the rules" % who, code, 200, body,
+               ("with a notice's words only for who lives here",
+                lambda b: ours_in(b, "rule")["actions"][0]["title"]
+                == ("Motion" if lives_here else "")))
+        code, body = ask(who, "GET", "/skills")
+        expect("%s phone reads the skills" % who, code, 200, body,
+               ("with what each is for",
+                lambda b: ours_in(b, "skill")["description"] == skill["description"]),
+               ("and its steps only for who lives here",
+                lambda b: ours_in(b, "skill")["content"]
+                == (skill["content"] if lives_here else "")))
+        code, body = ask(who, "GET", "/recipes")
+        expect("%s phone reads the agents" % who, code, 200, body,
+               ("with the household's only for who lives here",
+                lambda b: (ours_in(b, "agent") is not None) == lives_here))
+
+    for who in phones if "memory" in made else ():
+        code, body = ask(who, "GET", "/memories")
+        expect("%s phone reads the memories" % who, code, 200, body,
+               ("with a shared one only for who lives here",
+                lambda b: any(m["id"] == made["memory"] for m in b)
+                == (who in ("owner's", "member's"))))
 
     none = "live-none"
     schedule, its_rule = "/schedules/%s" % made.get("schedule"), "/rules/%s" % made.get("rule")
@@ -689,8 +759,10 @@ def section_what_each_phone_may_do(liz_token):
         ("DELETE", schedule, None, 200, ASK, ASK, ASK),
         ("PUT", its_rule, rule, 200, ASK, ASK, ASK),
         ("DELETE", its_rule, None, 200, ASK, ASK, ASK),
-        # A phone linked to nobody is not shown the memory, so to it there is none.
-        ("DELETE", "/memories/%s" % made.get("memory"), None, 204, ASK, ASK, 404),
+        # A visitor is not shown the memory, so to them there is none.
+        ("PUT", "/memories/%s" % made.get("memory"), {"content": "The bins go out on Friday"},
+         204, 204, 404, 404),
+        ("DELETE", "/memories/%s" % made.get("memory"), None, 204, ASK, 404, 404),
         ("POST", "/rooms", {}, 400, 400, ASK, ASK),
         ("DELETE", "/rooms/" + none, None, 404, 404, ASK, ASK),
         ("POST", "/extensions", {}, 422, 422, ASK, ASK),
@@ -723,6 +795,11 @@ def section_what_each_phone_may_do(liz_token):
         ("GET", "/faces", None, 200, 200, ASK, ASK),
         ("GET", "/sensors/" + none, None, 200, 200, ASK, ASK),
         ("GET", "/schedules/events", None, None, None, ASK, ASK),
+        # The household's own music account, and phones that are named after who carries them.
+        ("GET", "/player/user-token?service=none", None, 400, 400, ASK, ASK),
+        ("GET", "/connections/bluetooth/devices", None, None, None, ASK, ASK),
+        ("GET", "/audio/devices", None, None, None, ASK, ASK),
+        ("POST", "/audio/devices/test", "not an object", 422, 422, ASK, ASK),
         ("POST", "/schedules", {}, 400, 400, ASK, ASK),
         ("POST", "/rules", {}, 400, 400, ASK, ASK),
         # What is the guest's own is theirs and the owner's, and not another member's.
@@ -768,6 +845,12 @@ def section_what_each_phone_may_do(liz_token):
             code, body = ask(who, "POST", "/tools/invoke", turn_on)
             expect("%s phone is not refused it" % who, code, 200, body,
                    ("it reached the lamp", lambda b: "Couldn't set power" in b.get("content", "")))
+
+    for name, path in (("skill", "/skills/"), ("agent", "/recipes/")):
+        if name in made:
+            code, body = ask("owner's", "DELETE", path + made[name])
+            check("the %s made here is removed again" % name, code in (200, 204),
+                  "HTTP %s: %s" % (code, body))
 
     ours = {lamp["id"], "live-roles-guest", "live-roles-nobodys"}
     for device in sorted(ours):

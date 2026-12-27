@@ -234,7 +234,7 @@ pub use memory::MemoryMcpServer;
 pub use orchestrator::OrchestratorMcpServer;
 pub use schedule::{
     init_schedule_deps, install_scheduler, spawn_schedule_server, try_upcoming_schedules_context,
-    upcoming_schedules_context, ScheduleMcpServer,
+    upcoming_schedules_context, ScheduleMcpServer, ScheduleReader,
 };
 pub use sensors::SensorsMcpServer;
 pub use system::SystemMcpServer;

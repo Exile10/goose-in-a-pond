@@ -992,6 +992,12 @@ export interface PromptTemplate {
   updated_at?: string;
 }
 
+/** True when the pond kept the household's text from a visitor: `content` is then the shipped text,
+ *  or blank for a template of their own. A blank `updated_at` is how it says so. */
+export function promptTemplateIsKept(t: PromptTemplate): boolean {
+  return t.updated_at === "";
+}
+
 /** Mirrors `FACTORY_VERSION` in pond-core `user_data/domain/prompt_template.rs`; bump both. */
 export const PROMPT_FACTORY_VERSION = 7;
 
@@ -2441,6 +2447,14 @@ export interface NgrokTunnelState {
 
 // ── Household roles & guest device access ───────────────────────
 export type HouseholdRole = "owner" | "member" | "guest" | "developer";
+
+/** `GET /devices/self`: the calling device, the member it is linked to and the role the pond gives it. */
+export interface DeviceSelf {
+  device_id: string;
+  profile: { id: string; display_name: string } | null;
+  /** Null for a device linked to nobody in a home of several; absent from an older pond. */
+  role?: HouseholdRole | null;
+}
 
 export interface HouseholdProfile {
   id: string;

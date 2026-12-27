@@ -8040,6 +8040,18 @@ async fn run_long_task_runner(
             continue;
         };
         let task = pond_server::engine_runner::begin(&engine, task, chrono::Utc::now()).await;
+        // A guest's task is offered the shipped helpers and their own agents, as their chat is.
+        let offered = if helpers.is_a_guests(&task).await {
+            let member = task.owner_profile_id();
+            let own: Vec<_> = household
+                .iter()
+                .filter(|recipe| recipe.belongs_to(member))
+                .cloned()
+                .collect();
+            runner::step_roles(&own)
+        } else {
+            offered
+        };
         match advance_long_task(
             &task,
             tasks.as_ref(),
@@ -8082,6 +8094,23 @@ struct LongTaskHelpers {
 }
 
 impl LongTaskHelpers {
+    /// Whether the task is a guest's by the role its member has now, not when they asked: a member
+    /// made a guest since reads no more of the house through their task than through their chat.
+    async fn is_a_guests(&self, task: &pond_core::shared::domain::long_task::LongTask) -> bool {
+        use pond_core::user_data::domain::profile::ProfileScope;
+        match task.scope() {
+            ProfileScope::Household => false,
+            ProfileScope::Guest => true,
+            ProfileScope::Owner(member) => {
+                pond_core::user_data::services::run_say::held_to_a_guest(
+                    member,
+                    Some(self.profiles.as_ref()),
+                )
+                .await
+            }
+        }
+    }
+
     /// One helper life for `task`, bound to `work` so its tools reach only this task. With
     /// `reply_draft`, a reply holding work is saved when the helper saved nothing.
     async fn run(
@@ -8096,23 +8125,13 @@ impl LongTaskHelpers {
         use pond_core::shared::domain::orchestration::TaskRequest;
         use pond_core::shared::services::long_task_runner as runner;
         use pond_core::shared::services::step_bindings::{process_step_bindings, StepBinding};
-        use pond_core::user_data::domain::profile::ProfileScope;
-        use pond_core::user_data::services::run_say::held_to_a_guest;
 
         let Some((orchestrator, authorities)) = &self.orchestration else {
             anyhow::bail!(LONG_TASKS_OFF);
         };
         let run_id = uuid::Uuid::new_v4().to_string();
         let session_id = runner::long_task_session_id(task.id(), &run_id);
-        // The role they have now, not when they asked: a member made a guest since reads no more
-        // of the house through their task than through their chat.
-        let for_a_guest = match task.scope() {
-            ProfileScope::Household => false,
-            ProfileScope::Guest => true,
-            ProfileScope::Owner(member) => {
-                held_to_a_guest(member, Some(self.profiles.as_ref())).await
-            }
-        };
+        let for_a_guest = self.is_a_guests(task).await;
         let authority = runner::long_task_authority(&session_id, task.scope().clone(), for_a_guest);
         let spec = authority
             .delegate(

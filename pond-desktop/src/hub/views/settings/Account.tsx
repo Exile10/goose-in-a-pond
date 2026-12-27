@@ -5,6 +5,7 @@ import { HubIco } from "../../primitives/HubIco";
 import { api } from "../../../api/PondApiClient";
 import { openExternal } from "../../../api/followSignIn";
 import { useAppDispatch } from "../../../state/useAppContext";
+import { keptLine, useViewer, type Viewer } from "../../../hooks/useViewer";
 import type { Settings } from "../../../api/types";
 import type { Device } from "../../../api/types";
 
@@ -177,6 +178,11 @@ interface AccountDetailProps {
 const ISSUES_URL = "https://github.com/jarida-io/goose-in-a-pond/issues";
 
 export function AccountDetail({ go }: AccountDetailProps) {
+  const { viewer, turn } = useViewer();
+  return <AccountPage key={turn} go={go} viewer={viewer} />;
+}
+
+function AccountPage({ go, viewer }: AccountDetailProps & { viewer: Viewer | null }) {
   const dispatch = useAppDispatch();
   const [settings, setSettings] = useState<Partial<Settings>>({});
   const [devices, setDevices] = useState<Device[]>([]);
@@ -257,6 +263,7 @@ export function AccountDetail({ go }: AccountDetailProps) {
   }
 
   const userName = settings.user_name ?? "";
+  const nameKept = userName ? null : keptLine(viewer);
   const homeName = settings.home_name ?? settings.weather_location_name ?? "Goose Pond";
   const timezone = settings.timezone ?? "UTC";
 
@@ -285,7 +292,7 @@ export function AccountDetail({ go }: AccountDetailProps) {
         </span>
         <div>
           <div className="acct-hero__name" data-testid="acct-hero-name">
-            {loading ? "Loading..." : userName || "Unnamed"}
+            {loading || viewer === null ? "Loading..." : userName || nameKept || "Unnamed"}
           </div>
           <div className="acct-hero__home">
             {loading ? "" : `${homeName} · ${roomCount} ${roomCount === 1 ? "room" : "rooms"}`}
@@ -295,13 +302,17 @@ export function AccountDetail({ go }: AccountDetailProps) {
       </div>
 
       <Card title="Profile">
-        <EditableRow
-          label="Name"
-          value={userName}
-          onSave={(v) => saveSetting("user_name", v)}
-          placeholder="Your name"
-          testId="acct-name-input"
-        />
+        {nameKept ? (
+          <Row label="Name" sub={nameKept} />
+        ) : (
+          <EditableRow
+            label="Name"
+            value={userName}
+            onSave={(v) => saveSetting("user_name", v)}
+            placeholder="Your name"
+            testId="acct-name-input"
+          />
+        )}
         <EditableRow
           label="Home name"
           value={homeName}

@@ -25,16 +25,24 @@ pub fn run_order(tasks: &[LongTask]) -> Vec<&LongTask> {
     open
 }
 
-/// Whether `viewer` may see a task: their own, or the household's. `None` is a caller who is no
-/// member, who reaches only the household's.
-pub fn reaches(viewer: Option<&str>, task: &LongTask) -> bool {
+/// Who is looking: the member they are, `None` for a caller who is no member, and whether they are
+/// a visitor, which `pond-api`'s `lives_here` and a turn's `from_visitor` decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Viewer<'a> {
+    pub member: Option<&'a str>,
+    pub visitor: bool,
+}
+
+/// Whether `viewer` may see a task: their own, or the household's unless they are a visitor.
+pub fn reaches(viewer: Viewer<'_>, task: &LongTask) -> bool {
     match task.owner_profile_id() {
-        None => true,
-        Some(owner) => viewer == Some(owner),
+        None => !viewer.visitor,
+        Some(owner) => viewer.member == Some(owner),
     }
 }
 
-/// A task ahead in the line, as one viewer may know it: another member's goal is theirs alone.
+/// A task ahead in the line, as one viewer may know it: another member's goal is theirs
+/// alone, and the household's is not a visitor's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ahead<'a> {
     Reachable(&'a LongTask),
@@ -59,7 +67,7 @@ impl QueuePlace<'_> {
 pub fn place_of<'a>(
     order: &[&'a LongTask],
     task_id: &str,
-    viewer: Option<&str>,
+    viewer: Viewer<'_>,
 ) -> Option<QueuePlace<'a>> {
     let index = order.iter().position(|t| t.id() == task_id)?;
     let ahead = order[..index]
@@ -160,6 +168,13 @@ mod tests {
         .unwrap()
     }
 
+    fn at_home(member: &str) -> Viewer<'_> {
+        Viewer {
+            member: Some(member),
+            visitor: false,
+        }
+    }
+
     #[test]
     fn the_line_is_the_order_tasks_were_asked_for_and_only_open_ones_wait() {
         let first = task(Some("liz"), "plan the trip", 0);
@@ -210,7 +225,7 @@ mod tests {
         let all = [first.clone(), second, household.clone(), mine.clone()];
         let order = run_order(&all);
 
-        let place = place_of(&order, mine.id(), Some("liz")).unwrap();
+        let place = place_of(&order, mine.id(), at_home("liz")).unwrap();
         assert_eq!((place.position, place.of), (4, 4));
         assert_eq!(
             place.ahead,
@@ -220,16 +235,45 @@ mod tests {
                 Ahead::Reachable(&household)
             ]
         );
-        let front = place_of(&order, first.id(), Some("liz")).unwrap();
+        let front = place_of(&order, first.id(), at_home("liz")).unwrap();
         assert!(!front.is_waiting());
         assert!(front.ahead.is_empty());
-        assert_eq!(place_of(&order, "not-in-line", Some("liz")), None);
+        assert_eq!(place_of(&order, "not-in-line", at_home("liz")), None);
 
-        let nobody = place_of(&order, household.id(), None).unwrap();
+        let nobody = place_of(
+            &order,
+            household.id(),
+            Viewer {
+                member: None,
+                visitor: false,
+            },
+        )
+        .unwrap();
         assert_eq!(
             nobody.ahead,
             vec![Ahead::AnotherMember, Ahead::AnotherMember]
         );
+    }
+
+    #[test]
+    fn a_visitor_is_not_told_what_the_household_waits_for() {
+        let household = task(None, "a surprise for the guest", 0);
+        let theirs = task(Some("ada"), "a train home", 10);
+        let all = [household.clone(), theirs.clone()];
+        let order = run_order(&all);
+        let ada = Viewer {
+            member: Some("ada"),
+            visitor: true,
+        };
+
+        assert!(reaches(ada, &theirs));
+        assert!(!reaches(ada, &household));
+        assert!(reaches(at_home("liz"), &household));
+        let place = place_of(&order, theirs.id(), ada).unwrap();
+        assert_eq!(place.position, 2, "the place in the line is still true");
+        assert_eq!(place.ahead, vec![Ahead::AnotherMember]);
+        let line = waiting_line(&place).unwrap();
+        assert!(!line.contains("surprise"), "{line}");
     }
 
     #[test]
@@ -240,7 +284,7 @@ mod tests {
         let all = [first.clone(), second, mine.clone()];
         let order = run_order(&all);
 
-        let line = waiting_line(&place_of(&order, mine.id(), Some("liz")).unwrap()).unwrap();
+        let line = waiting_line(&place_of(&order, mine.id(), at_home("liz")).unwrap()).unwrap();
         assert!(line.starts_with("It is number 3 in line"), "{line}");
         assert!(
             line.contains("\"plan the trip\" and one task for another member finish"),
@@ -253,12 +297,12 @@ mod tests {
         );
 
         assert_eq!(
-            waiting_line(&place_of(&order, first.id(), Some("liz")).unwrap()),
+            waiting_line(&place_of(&order, first.id(), at_home("liz")).unwrap()),
             None
         );
 
         let behind_others =
-            waiting_line(&place_of(&order, mine.id(), Some("ola")).unwrap()).unwrap();
+            waiting_line(&place_of(&order, mine.id(), at_home("ola")).unwrap()).unwrap();
         assert!(
             behind_others.contains("2 tasks for other members finish"),
             "{behind_others}"
@@ -272,7 +316,7 @@ mod tests {
         let mine = task(Some("liz"), "a packing list", 20);
         let all = [first, mine.clone()];
         let order = run_order(&all);
-        let line = waiting_line(&place_of(&order, mine.id(), Some("liz")).unwrap()).unwrap();
+        let line = waiting_line(&place_of(&order, mine.id(), at_home("liz")).unwrap()).unwrap();
         assert!(line.contains("...\" finishes"), "{line}");
         assert!(line.len() < 400, "{line}");
     }

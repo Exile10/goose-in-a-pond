@@ -7,6 +7,7 @@ vi.mock("../../api/PondApiClient", () => ({
     listRooms: vi.fn().mockResolvedValue([]),
     listSchedules: vi.fn(),
     listRecipes: vi.fn().mockResolvedValue([]),
+    deviceSelf: vi.fn().mockResolvedValue({ device_id: "d1", profile: null, role: "owner" }),
     getWeather: vi.fn().mockResolvedValue({ enabled: false }),
     getNowPlaying: vi.fn().mockResolvedValue({ connected: false }),
   },

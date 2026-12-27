@@ -593,6 +593,7 @@ async fn list_bt_devices() -> Result<Vec<Value>, Refusal> {
 }
 
 /// `GET /api/v1/connections/bluetooth/devices`: adapter state + known & discovered Bluetooth devices.
+/// People name their phones after themselves, so `audience::MEMBERS` keeps it from visitors.
 pub(crate) async fn bluetooth_devices() -> Result<Json<Value>, Refusal> {
     let ((powered, discoverable, pairable), devices) =
         tokio::join!(bt_adapter_status(), list_bt_devices());

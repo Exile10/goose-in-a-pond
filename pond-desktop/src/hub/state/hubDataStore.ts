@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { api } from "../../api/PondApiClient";
 import { isAgentYaml } from "../../agents/agentModel";
+import { readViewer, type Viewer } from "../../hooks/useViewer";
 import type {
   AgentRecipe,
   Device,
@@ -34,6 +35,8 @@ type Subscriber = () => void;
 interface InternalState {
   data: HomeData;
   routines: RoutineDetail[];
+  /** Who `routines` were read for: a visitor is sent only their own. */
+  routinesViewer: Viewer | null;
   loaded: boolean;
   loading: boolean;
   subs: Set<Subscriber>;
@@ -42,6 +45,7 @@ interface InternalState {
 const state: InternalState = {
   data: EMPTY_HOME,
   routines: [],
+  routinesViewer: null,
   loaded: false,
   loading: false,
   subs: new Set(),
@@ -414,12 +418,13 @@ async function load() {
   if (state.loading) return;
   state.loading = true;
   try {
-    const [settings, devices, rooms, schedules, recipes, weather, nowPlaying] = await Promise.allSettled([
+    const [settings, devices, rooms, schedules, recipes, viewer, weather, nowPlaying] = await Promise.allSettled([
       api.getSettings(),
       api.listDevices(),
       api.listRooms(),
       api.listSchedules(),
       api.listRecipes(),
+      readViewer(),
       api.getWeather(),
       api.getNowPlaying(),
     ]);
@@ -463,6 +468,7 @@ async function load() {
       nowPlaying: nowPlayingFromApi(npOK),
     };
     state.routines = routinesFromRecipes(rcOK);
+    state.routinesViewer = viewer.status === "fulfilled" ? viewer.value : null;
     state.loaded = true;
     emit();
   } catch {
@@ -493,6 +499,8 @@ if (typeof window !== "undefined") {
     void refreshWeather();
     void refreshNowPlaying();
   });
+  // Who this browser is linked to may have changed, and with it which routines the pond sends.
+  window.addEventListener("focus", () => void refreshRoutines());
 }
 
 // ─── Public API ───────────────────────────────────────────────
@@ -509,12 +517,33 @@ function getRoutinesSnapshot(): RoutineDetail[] {
   return state.routines;
 }
 
+function getRoutinesViewerSnapshot(): Viewer | null {
+  return state.routinesViewer;
+}
+
 export function useRoutines(): RoutineDetail[] {
   return useSyncExternalStore(subscribe, getRoutinesSnapshot, getRoutinesSnapshot);
 }
 
+/** For `keptLine`: whether the pond may have left other people's out of `useRoutines`. */
+export function useRoutinesViewer(): Viewer | null {
+  return useSyncExternalStore(subscribe, getRoutinesViewerSnapshot, getRoutinesViewerSnapshot);
+}
+
 export function refreshHomeData(): Promise<void> {
   return load();
+}
+
+/** Re-fetches just the routines, with who they were read for. */
+async function refreshRoutines(): Promise<void> {
+  try {
+    const [viewer, recipes] = await Promise.all([readViewer(), api.listRecipes()]);
+    state.routines = routinesFromRecipes(recipes);
+    state.routinesViewer = viewer;
+    emit();
+  } catch {
+    // Keep the last list, and who it was read for.
+  }
 }
 
 /** Re-fetches just the weather slice, without the full dashboard reload. */
@@ -567,6 +596,7 @@ export async function controlNowPlaying(action: MusicControlAction): Promise<voi
 export function __resetHubDataForTests(): void {
   state.data = EMPTY_HOME;
   state.routines = [];
+  state.routinesViewer = null;
   state.loaded = false;
   state.loading = false;
   // Poll state is module state and would otherwise leak into the next test.

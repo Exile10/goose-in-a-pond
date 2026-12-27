@@ -48,7 +48,8 @@ An owner keeps at most eight of each; a ninth drops the oldest. A member's lesso
 first turn of each of their conversations in `<lessons>`, next to their own notes, never the
 shared prefix. A follow-up is shown to one heartbeat, which turns it into a job or lets it go,
 and is deleted once that heartbeat has answered; one no heartbeat reached in 30 days is dropped.
-A member reads both and removes any with `GET /me/notes` and `DELETE /me/notes/{id}`.
+A member reads both and removes any with `GET /me/notes` and `DELETE /me/notes/{id}`; a guest only
+their own, and their turns are given only those.
 
 ## Heartbeat
 

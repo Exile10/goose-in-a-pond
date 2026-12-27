@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor, cleanup, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, cleanup, within } from "@testing-library/react";
 import { SettingsCatalogueView } from "./SettingsCatalogue";
 import { summariseRetitle, parseText } from "./catalogueView";
 import { api } from "../api/PondApiClient";
@@ -54,6 +54,7 @@ vi.mock("../sections/RemoteProvider", () => ({ RemoteProvider: () => <p>remote a
 vi.mock("../api/PondApiClient", () => ({
   api: {
     getSettings: vi.fn(),
+    deviceSelf: vi.fn(),
     updateSettings: vi.fn(),
     listModels: vi.fn(),
     retitleSessions: vi.fn(),
@@ -74,6 +75,7 @@ vi.mock("../api/PondApiClient", () => ({
 
 const mockApi = api as unknown as {
   getSettings: ReturnType<typeof vi.fn>;
+  deviceSelf: ReturnType<typeof vi.fn>;
   updateSettings: ReturnType<typeof vi.fn>;
   listModels: ReturnType<typeof vi.fn>;
   retitleSessions: ReturnType<typeof vi.fn>;
@@ -126,6 +128,7 @@ function rowFor(label: string): HTMLElement {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockApi.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: "owner" });
   deviceZoneValue = "Africa/Nairobi";
 });
 afterEach(cleanup);
@@ -138,6 +141,70 @@ describe("SettingsCatalogue", () => {
     expect(sentence.textContent).toContain("watches nothing");
     expect(sentence.textContent).toContain("speaks only when spoken to");
     expect(sentence.textContent).toContain("any host on the internet");
+  });
+
+  describe("what the pond keeps back from a visitor", () => {
+    const NOT_SHOWN = "Not shown on this device";
+    const BLANKS = {
+      user_name: "", weather_latitude: 0, weather_longitude: 0, assistant_personality: "",
+      prompt_addendum: "", custom_system_prompt: null, vision_camera_url: "",
+    };
+    const PAGES = [
+      ["Account & Home", ["Your name", "Latitude", "Longitude"], "Location"],
+      ["Prompts & Personality", ["Personality", "Extra instructions", "Replace the system prompt"], "Assistant name"],
+      ["Vision", ["Camera address"], "Camera name"],
+    ] as const;
+    const open = (page: string) =>
+      fireEvent.click(within(screen.getByRole("navigation", { name: "Settings categories" })).getByRole("button", { name: new RegExp(`^${page}`) }));
+
+    it.each([["guest"], [null]])("is said in place of the blank it sent (%s)", async (role) => {
+      mockApi.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role });
+      await renderPage(BLANKS);
+      for (const [page, kept, shown] of PAGES) {
+        open(page);
+        expect(screen.getAllByText(NOT_SHOWN)).toHaveLength(kept.length);
+        for (const label of kept) {
+          expect(screen.getByText(label)).toBeTruthy();
+          expect(screen.queryByLabelText(label)).toBeNull();
+        }
+        expect(screen.getByLabelText(shown)).toBeTruthy();
+      }
+    });
+
+    it("may be any blank, but nothing else, while the pond has not said who this is", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      mockApi.deviceSelf.mockRejectedValue(new Error("offline"));
+      await renderPage({ ...BLANKS, user_name: "Liz" });
+      open("Account & Home");
+      expect(screen.getByLabelText<HTMLInputElement>("Your name").value).toBe("Liz");
+      expect(screen.getAllByText(/^Could not check/)).toHaveLength(2);
+      expect(screen.queryByLabelText("Latitude")).toBeNull();
+    });
+
+    it("is read again, without the visitor's draft, once the browser is a member's", async () => {
+      mockApi.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: "guest" });
+      await renderPage(BLANKS);
+      open("Account & Home");
+      fireEvent.change(screen.getByLabelText("Location"), { target: { value: "Mombasa" } });
+
+      mockApi.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: "member" });
+      mockApi.getSettings.mockResolvedValue({ ...BLANKS, user_name: "Liz", weather_location_name: "Nairobi" });
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      open("Account & Home");
+      expect(screen.getByLabelText<HTMLInputElement>("Your name").value).toBe("Liz");
+      expect(screen.getByLabelText<HTMLInputElement>("Location").value).toBe("Nairobi");
+    });
+
+    it("is nothing for the household, whose blanks are the truth", async () => {
+      await renderPage(BLANKS);
+      for (const [page, kept] of PAGES) {
+        open(page);
+        expect(screen.queryByText(NOT_SHOWN)).toBeNull();
+        for (const label of kept) expect(screen.getByLabelText(label)).toBeTruthy();
+      }
+    });
   });
 
   it("rewrites the sentence when the reach changes, without saving", async () => {

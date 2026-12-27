@@ -3,7 +3,7 @@
 
 use pond_core::security::ports::draft_authority::DraftAuthority;
 use pond_core::shared::domain::orchestration::DelegationAuthority;
-use pond_core::shared::services::child_sessions::ChildSessionRegistry;
+use pond_core::shared::services::child_sessions::{process_child_sessions, ChildSessionRegistry};
 use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
 use pond_core::user_data::domain::profile::{ProfileScope, Role};
 use pond_core::user_data::ports::profile::ProfileRepository;
@@ -87,13 +87,17 @@ pub(crate) fn turn_is_nobodys(
 }
 
 /// Whether the live turn behind this call was sent from a guest's device or one linked to nobody,
-/// or is a run a guest left behind. A voice in the room and the household's own schedules are never
-/// one, though they too may be nobody's.
+/// or is a run a guest left behind, or this is a helper such a turn asked for. A voice in the room
+/// and the household's own schedules are never one, though they too may be nobody's.
 pub(crate) fn turn_is_a_visitors(
     meta: &RequestMetaObject,
     turns: Option<Arc<TurnAuthorityRegistry>>,
 ) -> bool {
-    live_authority(meta, turns).is_some_and(|turn| turn.from_visitor())
+    match live_authority(meta, turns) {
+        Some(turn) => turn.from_visitor(),
+        None => session_from_meta(meta)
+            .is_some_and(|helper| process_child_sessions().is_a_visitors(&helper)),
+    }
 }
 
 /// Whether the live turn behind this call was sent from a locked phone, a member's own included.
@@ -291,6 +295,22 @@ mod tests {
             let _lease = turns.publish("engine-1", turn, Default::default());
             let read = turn_is_a_visitors(&fakes::meta(), Some(turns));
             assert_eq!(read, from_visitor, "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_visitors_helper_is_known_as_one() {
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        for (helper, from_visitor) in [("engine-ada-help", true), ("engine-liz-help", false)] {
+            let _bound = process_child_sessions()
+                .bind(helper, "root", ProfileScope::Guest)
+                .with_visitor(from_visitor);
+            let meta = meta_with(SESSION_ID_META_KEY, helper);
+            assert_eq!(
+                turn_is_a_visitors(&meta, Some(turns.clone())),
+                from_visitor,
+                "{helper}"
+            );
         }
     }
 

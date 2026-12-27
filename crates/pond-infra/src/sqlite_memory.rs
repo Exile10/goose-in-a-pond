@@ -1,5 +1,6 @@
 //! SQLite-backed `MemoryRepository`; embeddings are stored as little-endian f32 BLOBs.
 
+use crate::notice_reach::is_a_guest;
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -230,17 +231,23 @@ fn row_to_fragment(row: FragmentRow) -> MemoryFragment {
 
 /// `AND …` fragment (or empty) for a [`ProfileScope`]; every scoped read goes through it.
 ///
-/// - `Owner(id)`: own rows plus unattributed (shared) ones, so household facts stay visible.
+/// - `Owner(id)`: own rows plus unattributed (shared) ones, so household facts stay visible. A
+///   guest gets their own alone: what the household shared is for those who live here.
 /// - `Household`: no predicate.
 /// - `Guest`: matches nothing, so a missed caller short-circuit fails closed.
-fn scope_sql(scope: &ProfileScope) -> (&'static str, Option<&str>) {
+fn scope_sql(scope: &ProfileScope) -> (String, Option<&str>) {
     match scope {
         ProfileScope::Owner(id) => (
-            "AND (profile_id = ? OR profile_id IS NULL)",
+            format!(
+                "AND EXISTS (SELECT 1 FROM (SELECT ? AS id) me \
+                 WHERE memory_fragments.profile_id = me.id \
+                    OR (memory_fragments.profile_id IS NULL AND NOT {}))",
+                is_a_guest("", "me.id"),
+            ),
             Some(id.as_str()),
         ),
-        ProfileScope::Household => ("", None),
-        ProfileScope::Guest => ("AND 1 = 0", None),
+        ProfileScope::Household => (String::new(), None),
+        ProfileScope::Guest => ("AND 1 = 0".into(), None),
     }
 }
 
@@ -965,6 +972,61 @@ mod tests {
             "alice must see unattributed household context"
         );
         assert!(!ids.contains(&"b"), "alice must NOT see bob's row");
+    }
+
+    /// Every read, since each builds its own query around the scope; and the role is read each time.
+    #[tokio::test]
+    async fn a_guest_reads_their_own_rows_and_none_the_household_shared() {
+        let (repo, _tmp) = repo_with_two_owners_and_a_shared_row().await;
+        for (id, owner) in [("a", Some("alice")), ("s", None)] {
+            sqlx::query(
+                "UPDATE memory_fragments SET about = 'place', segment = 'identity', \
+                 importance = 0.9, embedding = ? WHERE id = ? AND profile_id IS ?",
+            )
+            .bind(vec_to_blob(&[1.0, 0.0]))
+            .bind(id)
+            .bind(owner)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        }
+        let alice = ProfileScope::Owner("alice".into());
+        let words = ["alice".to_string(), "bins".to_string()];
+        for (role, reads) in [("member", true), ("guest", false), ("member", true)] {
+            sqlx::query("UPDATE profiles SET role = ? WHERE id = 'alice'")
+                .bind(role)
+                .execute(&repo.pool)
+                .await
+                .unwrap();
+            for (read, rows) in [
+                ("recent", repo.search_recent(&alice, 10).await),
+                (
+                    "similar",
+                    repo.search_similar(&[1.0, 0.0], &alice, 10).await,
+                ),
+                ("content", repo.search_by_content(&words, &alice, 10).await),
+                (
+                    "segment",
+                    repo.search_by_segment(MemorySegment::Identity, &alice, 10)
+                        .await,
+                ),
+                ("scoreable", repo.search_scoreable(&alice).await),
+                ("about", repo.live_about(&alice, About::Place).await),
+            ] {
+                let ids: Vec<String> = rows.unwrap().into_iter().map(|r| r.id).collect();
+                assert!(ids.contains(&"a".to_string()), "{role} {read}: {ids:?}");
+                assert_eq!(
+                    ids.contains(&"s".to_string()),
+                    reads,
+                    "{role} {read}: {ids:?}"
+                );
+                assert!(!ids.contains(&"b".to_string()), "{role} {read}: {ids:?}");
+            }
+            let by_id = repo.get_in_scope("s", &alice).await.unwrap();
+            assert_eq!(by_id.is_some(), reads, "{role} by id");
+        }
+        let everything = repo.search_recent(&ProfileScope::Household, 10).await;
+        assert_eq!(everything.unwrap().len(), 3, "the home still reads it all");
     }
 
     #[tokio::test]

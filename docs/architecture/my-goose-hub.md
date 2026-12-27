@@ -63,7 +63,8 @@ Fact = { "id", "content": "Jerry is allergic to peanuts.", "about": "allergy"|nu
 
 `GET /me/notes` → `{"lessons":[Note], "notes":[Note]}`, `Note = {"id","text","created_at",
 "shared": bool}`: what Goose wrote down for itself about working for this member, and its open
-follow-ups. `DELETE /me/notes/{id}` → `204`. A member does not write them; Goose does
+follow-ups. `DELETE /me/notes/{id}` → `204`. `shared` marks one that is the household's; a guest
+neither reads nor removes those (`404`). A member does not write them; Goose does
 ([agent-documents.md](agent-documents.md)). The soul, the heartbeat's checklist and the
 scratchpad's rules are read and saved with `GET/PUT /prompts/{soul|heartbeat|scratchpad}` and
 `POST /prompts/{name}/reset`.

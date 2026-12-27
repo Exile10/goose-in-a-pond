@@ -2608,7 +2608,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_routine_without_actions_or_with_the_assistant_is_refused() {
+    async fn a_routine_without_actions_with_the_assistant_or_with_a_blank_notice_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let sched = make_scheduler(tmp.path()).await;
         sched
@@ -2622,6 +2622,13 @@ mod tests {
                 lights_on(),
                 TriggerAction::AgentPrompt {
                     prompt: "say good morning".into(),
+                },
+            ],
+            vec![
+                lights_on(),
+                TriggerAction::Notify {
+                    title: String::new(),
+                    body: String::new(),
                 },
             ],
         ] {

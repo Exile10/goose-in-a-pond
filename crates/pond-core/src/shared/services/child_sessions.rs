@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock, RwLock, Weak};
 struct LiveChild {
     parent: String,
     scope: ProfileScope,
+    from_visitor: bool,
 }
 
 /// Live children, by child engine session id.
@@ -37,6 +38,7 @@ impl ChildSessionRegistry {
                 LiveChild {
                     parent: parent.to_string(),
                     scope,
+                    from_visitor: false,
                 },
             );
         ChildSessionLease {
@@ -63,6 +65,15 @@ impl ChildSessionRegistry {
             .map(|live| live.scope.clone())
     }
 
+    /// Whether a live child works for a visitor's turn; `false` for anything that is not one.
+    pub fn is_a_visitors(&self, child: &str) -> bool {
+        self.children
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(child)
+            .is_some_and(|live| live.from_visitor)
+    }
+
     pub fn live_children(&self) -> usize {
         self.children
             .read()
@@ -75,6 +86,20 @@ impl ChildSessionRegistry {
 pub struct ChildSessionLease {
     registry: Weak<ChildSessionRegistry>,
     child: String,
+}
+
+impl ChildSessionLease {
+    /// Marks the child as working for a visitor's turn (`DelegationAuthority::from_visitor`), so
+    /// its tools withhold what the turn's own would.
+    pub fn with_visitor(self, from_visitor: bool) -> Self {
+        if let Some(registry) = self.registry.upgrade() {
+            let mut children = registry.children.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(live) = children.get_mut(&self.child) {
+                live.from_visitor = from_visitor;
+            }
+        }
+        self
+    }
 }
 
 impl Drop for ChildSessionLease {
@@ -135,5 +160,18 @@ mod tests {
             "a finished child must stop resolving, or a stale id keeps its member's data"
         );
         assert_eq!(registry.live_children(), 0);
+    }
+
+    #[test]
+    fn a_child_is_a_visitors_only_when_its_turn_was() {
+        let registry = Arc::new(ChildSessionRegistry::new());
+        let bind = |child| registry.bind(child, "root", ProfileScope::Guest);
+        let _household = bind("theirs");
+        let visitors = bind("visitors").with_visitor(true);
+        assert!(!registry.is_a_visitors("theirs"));
+        assert!(registry.is_a_visitors("visitors"));
+        assert!(!registry.is_a_visitors("unknown"));
+        drop(visitors);
+        assert!(!registry.is_a_visitors("visitors"));
     }
 }

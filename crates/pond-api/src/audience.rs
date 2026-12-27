@@ -97,11 +97,14 @@ const HOUSEHOLD: &[&str] = &[
     "PUT /web-search/key",
 ];
 
-/// Those who live here ([`lives_here`]): what shows the home and who is in it. A guest is not one,
-/// nor is a phone linked to nobody in a home of several.
+/// Those who live here ([`lives_here`]): what shows the home and who is in it, whose devices it
+/// knows, what it hears and speaks through, and its own sign-in to its music service. A guest is not
+/// one, nor is a phone linked to nobody in a home of several.
 const MEMBERS: &[&str] = &[
     "GET /activity",
     "GET /activity/summary",
+    "GET /audio/devices",
+    "POST /audio/devices/test",
     "GET /camera/events",
     "PATCH /camera/events/{id}/acknowledge",
     "GET /camera/events/{id}/snapshot",
@@ -110,7 +113,9 @@ const MEMBERS: &[&str] = &[
     "GET /camera/{camera_id}/snapshot",
     "GET /camera/{camera_id}/stream",
     "GET /cameras",
+    "GET /connections/bluetooth/devices",
     "GET /faces",
+    "GET /player/user-token",
     "GET /schedules/events",
     "GET /sensors/{device_id}",
     "GET /vision/config",

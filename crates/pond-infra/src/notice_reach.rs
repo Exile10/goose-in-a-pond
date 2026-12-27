@@ -1,6 +1,7 @@
 //! Which notices a guest's phone, or one linked to nobody, may be sent and shown, as SQL the queue,
-//! the history and the recipients share, and which context items a guest may be. Read from the rows
-//! each time, so a changed role or a phone linked later counts from the next notice on.
+//! the history and the recipients share, and which context items, notes, memories and recalled rows a guest
+//! may be shown. Read from the rows each time, so a changed role or a phone linked later counts at
+//! once.
 
 use pond_core::context::domain::SourceKind;
 

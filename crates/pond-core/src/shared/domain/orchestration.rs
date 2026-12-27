@@ -703,6 +703,7 @@ impl DelegationAuthority {
             prefill_rebuild: false,
             persona: role.instructions.clone(),
             nudge: None,
+            from_visitor: self.from_visitor,
         })
     }
 }
@@ -816,6 +817,8 @@ pub struct TaskSpec {
     /// The role's own instructions, examples included: the child's persona in its preamble.
     persona: String,
     nudge: Option<ReportNudge>,
+    /// The parent's: a visitor's helper is shown no more of the household than their own turn.
+    from_visitor: bool,
 }
 
 /// One more turn for a child that stopped with turns left but never reported: in its own session
@@ -868,6 +871,11 @@ impl TaskSpec {
 
     pub fn depth(&self) -> DelegationDepth {
         self.depth
+    }
+
+    /// Whether a visitor's turn asked for the run ([`DelegationAuthority::from_visitor`]).
+    pub fn from_visitor(&self) -> bool {
+        self.from_visitor
     }
 
     pub fn max_turns(&self) -> u32 {
@@ -970,8 +978,7 @@ impl TaskSpec {
             tool_groups: self.tool_groups.clone(),
             read_tools: self.read_tools.clone(),
             depth: self.depth,
-            // A child holds no tool that names the household (`groups_denied_to_subagents`).
-            from_visitor: false,
+            from_visitor: self.from_visitor,
             device_locked: false,
         }
     }
@@ -1154,6 +1161,19 @@ mod depth_tests {
                 cap: MAX_DELEGATION_DEPTH
             }
         );
+    }
+
+    #[test]
+    fn a_visitors_child_is_a_visitors_too() {
+        let groups: BTreeSet<String> = ["giap-weather".to_string()].into_iter().collect();
+        let role = weather_role();
+        for from_visitor in [true, false] {
+            let root = DelegationAuthority::root("s1", ProfileScope::Household, groups.clone())
+                .with_visitor(from_visitor);
+            let spec = root.delegate(&role, request("researcher", "go")).unwrap();
+            assert_eq!(spec.from_visitor(), from_visitor);
+            assert_eq!(spec.child_authority("c").from_visitor(), from_visitor);
+        }
     }
 
     #[test]

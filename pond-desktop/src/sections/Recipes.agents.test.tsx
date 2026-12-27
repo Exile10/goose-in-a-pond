@@ -8,6 +8,7 @@ import { Recipes } from "./Recipes";
 
 vi.mock("../api/PondApiClient", () => ({
   api: {
+    deviceSelf: vi.fn(),
     listRecipes: vi.fn(),
     createRecipe: vi.fn(),
     updateRecipe: vi.fn(),
@@ -94,6 +95,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   clearOpenAgent();
   vi.mocked(api.listRecipes).mockResolvedValue([GREETER, DAILY]);
+  vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "owner" });
   vi.mocked(api.listExtensions).mockResolvedValue({ extensions: [] });
   const baseProfile = {
     avatar_emoji: "",
@@ -331,5 +333,51 @@ describe("start-up copies on the Recipes screen", () => {
     expect(screen.queryByText("Start-up copy")).toBeNull();
     expect(screen.queryByRole("region", { name: "Built-in agents" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Rebuild all" })).toBeNull();
+  });
+});
+
+describe("what the pond keeps back from a visitor", () => {
+  const agentsKept = "Not shown on this device: any agents other people here made";
+  const recipesKept = "Not shown on this device: any recipes other people here made";
+
+  it.each([
+    ["a guest", { id: "kofi", display_name: "Kofi" }, "guest"],
+    ["linked to nobody", null, null],
+  ] as const)("is said, rather than that there are none, to a browser that is %s", async (_who, profile, role) => {
+    vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile, role });
+    vi.mocked(api.listRecipes).mockResolvedValue([]);
+    render(<Recipes />);
+    expect(await screen.findByText(agentsKept)).toBeTruthy();
+    expect(screen.getByText(recipesKept)).toBeTruthy();
+    expect(screen.queryByText(/No agents yet/)).toBeNull();
+    expect(screen.queryByText(/No other recipes yet/)).toBeNull();
+  });
+
+  it("is said beside a guest's own agents", async () => {
+    vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: { id: "amina", display_name: "Amina" }, role: "guest" });
+    vi.mocked(api.listRecipes).mockResolvedValue([GREETER]);
+    render(<Recipes />);
+    expect(await screen.findByText(agentsKept)).toBeTruthy();
+    expect(screen.getByRole("article", { name: "Greeter" })).toBeTruthy();
+  });
+
+  it("goes with the rest of the list once the browser is a member's", async () => {
+    vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "guest" });
+    vi.mocked(api.listRecipes).mockResolvedValue([]);
+    render(<Recipes />);
+    await screen.findByText(agentsKept);
+
+    vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "member" });
+    vi.mocked(api.listRecipes).mockResolvedValue([GREETER]);
+    fireEvent.focus(window);
+    expect(await screen.findByRole("article", { name: "Greeter" })).toBeTruthy();
+    expect(screen.queryByText(agentsKept)).toBeNull();
+  });
+
+  it("is nothing for the household, whose empty list is empty", async () => {
+    vi.mocked(api.listRecipes).mockResolvedValue([]);
+    render(<Recipes />);
+    expect(await screen.findByText(/No agents yet/)).toBeTruthy();
+    expect(screen.queryByText(/Not shown on this device/)).toBeNull();
   });
 });

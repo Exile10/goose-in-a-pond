@@ -7,6 +7,8 @@ use pond_core::shared::domain::orchestration::{
 };
 use pond_core::shared::ports::orchestrator::Orchestrator;
 use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
+use pond_core::user_data::domain::profile::ProfileScope;
+use pond_core::user_data::domain::recipe::AgentRecipe;
 use pond_core::user_data::ports::recipe::AgentRecipeRepository;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -365,6 +367,26 @@ impl RoleLookup {
     }
 }
 
+/// Whether this turn may hand work to `recipe`: any of the household's, unless it is a visitor's,
+/// which may use only the agents its guest saved. A refusal reads as there being no such agent.
+fn may_run(authority: &DelegationAuthority, recipe: &AgentRecipe) -> bool {
+    let member = match authority.profile_scope() {
+        ProfileScope::Owner(id) => Some(id.as_str()),
+        ProfileScope::Household | ProfileScope::Guest => None,
+    };
+    let allowed = !authority.from_visitor() || recipe.belongs_to(member);
+    if !allowed {
+        tracing::info!(
+            target: "giap::trace",
+            kind = "household_words_withheld",
+            what = "agents",
+            count = 1,
+            "a visitor's turn asked for a household agent and was told there is none"
+        );
+    }
+    allowed
+}
+
 /// Turn an authorised caller, a role lookup and a request into a [`TaskSpec`]; all narrowing
 /// is [`DelegationAuthority::delegate`]'s.
 pub fn decide(
@@ -535,7 +557,8 @@ and is refused when the model runs on this device (one agent at a time).")]
                     .recipes
                     .get_by_name(&request.role)
                     .await
-                    .map_err(|e| Refusal::RoleLookupFailed(e.to_string()))?;
+                    .map_err(|e| Refusal::RoleLookupFailed(e.to_string()))?
+                    .filter(|recipe| may_run(&authority, recipe));
                 RoleLookup::from_recipe(&request.role, recipe.as_ref().map(|r| r.yaml.as_str()))
             }
         };
@@ -604,11 +627,10 @@ if finished. Without a `task_id`, lists the person's long tasks still running.")
 
         // A long task's id, or no id while long tasks run, gets task_status's answer: the prime
         // reaches for this tool for both, and every such call used to be refused.
-        let scope = authority.profile_scope();
         let task_id = match check_task_id(params) {
             Ok(id) => id,
             Err(refusal) => {
-                return crate::long_task::long_task_status_for(scope, None)
+                return crate::long_task::long_task_status_for(&authority, None)
                     .await
                     .ok_or(refusal)
             }
@@ -620,7 +642,7 @@ if finished. Without a `task_id`, lists the person's long tasks still running.")
             .map_err(|e| Refusal::TaskLookupFailed(e.to_string()))?;
         match authorise_task(run, authority.session_id(), &task_id) {
             Ok(run) => Ok(describe_run(&run)),
-            Err(refusal) => crate::long_task::long_task_status_for(scope, Some(&task_id))
+            Err(refusal) => crate::long_task::long_task_status_for(&authority, Some(&task_id))
                 .await
                 .ok_or(refusal),
         }
@@ -710,7 +732,6 @@ pub fn spawn_orchestrator_server(reader: DuplexStream, writer: DuplexStream) {
 mod tests {
     use super::*;
     use pond_core::mcp::domain::tool_group::{groups_denied_to_subagents, ORCHESTRATOR_EXTENSION};
-    use pond_core::user_data::domain::profile::ProfileScope;
     use std::collections::BTreeSet;
 
     fn params(json: serde_json::Value) -> DelegateParams {
@@ -723,6 +744,29 @@ mod tests {
 
     fn root(scope: ProfileScope) -> DelegationAuthority {
         DelegationAuthority::root("giap-session", scope, groups(&["giap-weather"]))
+    }
+
+    #[test]
+    fn a_visitors_turn_runs_only_the_agents_its_guest_saved() {
+        let saved_by = |owner: Option<&str>| AgentRecipe {
+            id: "r".into(),
+            name: "researcher".into(),
+            description: String::new(),
+            yaml: researcher_yaml().into(),
+            active: true,
+            created_at: String::new(),
+            owner_profile_id: owner.map(str::to_string),
+            template: None,
+        };
+        let turn = |scope, visitor| root(scope).with_visitor(visitor);
+        let ada = || ProfileScope::Owner("ada".into());
+        for (owner, hers) in [(Some("ada"), true), (Some("liz"), false), (None, false)] {
+            let recipe = saved_by(owner);
+            assert_eq!(may_run(&turn(ada(), true), &recipe), hers, "{owner:?}");
+            assert!(!may_run(&turn(ProfileScope::Guest, true), &recipe));
+            assert!(may_run(&turn(ada(), false), &recipe), "a member: {owner:?}");
+            assert!(may_run(&turn(ProfileScope::Household, false), &recipe));
+        }
     }
 
     fn researcher_yaml() -> &'static str {

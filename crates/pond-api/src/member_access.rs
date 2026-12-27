@@ -95,6 +95,30 @@ pub(crate) async fn lives_here(state: &Arc<AppState>, caller: &Caller) -> Result
     Ok(is_member(state, caller).await? || is_the_setup_wizard(state, caller.principal()).await)
 }
 
+/// Whether the caller is a visitor, who is not shown what the household wrote and set up: anyone who
+/// does not live here ([`lives_here`]). A caller the pond cannot place is refused ([`cannot_tell`])
+/// rather than taken for one, or a member would be shown a blank where their own words are and could
+/// save it over them.
+pub(crate) async fn is_a_visitor(state: &Arc<AppState>, caller: &Caller) -> Result<bool, Refusal> {
+    Ok(!lives_here(state, caller).await?)
+}
+
+/// Logs that a visitor was answered without `count` of the household's own `what`. An answer that
+/// held none of it says nothing.
+pub(crate) fn log_withheld(caller: &Caller, what: &'static str, count: usize) {
+    if count == 0 {
+        return;
+    }
+    tracing::info!(
+        target: "giap::trace",
+        kind = "household_words_withheld",
+        device = caller.device().unwrap_or("none"),
+        what,
+        count,
+        "a caller who does not live here was answered without the household's own words"
+    );
+}
+
 /// Which notices the caller's device may be shown: the household's too, or only its own.
 pub(crate) async fn notice_reach(
     state: &Arc<AppState>,

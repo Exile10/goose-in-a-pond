@@ -129,12 +129,24 @@ async fn body(state: &AppState, agent: &VoiceAgent) -> Value {
     })
 }
 
-/// `GET /api/v1/agents/voice`
-pub(crate) async fn get_voice_agent(State(state): State<Arc<AppState>>) -> Response {
-    let row = match stored_row(&state).await {
+/// `GET /api/v1/agents/voice`. A visitor is shown the shipped agent: an edit is the household's own
+/// words, like the agents `/recipes` keeps from them.
+pub(crate) async fn get_voice_agent(
+    State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
+) -> Response {
+    let mut row = match stored_row(&state).await {
         Ok(row) => row,
         Err(response) => return response,
     };
+    let visitor = match crate::member_access::is_a_visitor(&state, &caller).await {
+        Ok(visitor) => visitor,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if visitor {
+        let edited = usize::from(row.take().is_some());
+        crate::member_access::log_withheld(&caller, "voice agent", edited);
+    }
     let agent = voice_agent_from_row(row.as_ref()).unwrap_or_else(|e| {
         tracing::warn!(error = %e, "the Voice agent's edit does not read; showing the shipped one");
         VoiceAgent::default()

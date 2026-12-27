@@ -305,6 +305,51 @@ async fn a_member_deletes_their_own_memory_and_only_the_owner_a_shared_one() {
 }
 
 #[tokio::test]
+async fn a_visitor_is_not_shown_what_the_household_remembers() {
+    let home = household_with(|state| {
+        state.memory_repo = std::sync::Arc::new(
+            pond_infra::sqlite_memory::SqliteMemoryRepository::new(state.db.system.clone()),
+        );
+    })
+    .await;
+    let shared = json!({"content": "The gate code changes on Mondays", "shared": true});
+    let shared = remembered(&home, LIZ, shared).await;
+    let own = remembered(&home, ADA, json!({"content": "Ada likes tea"})).await;
+
+    for (token, theirs) in [
+        (JERRY, vec![&shared]),
+        (LIZ, vec![&shared]),
+        (ADA, vec![&own]),
+        (TABLET, vec![]),
+    ] {
+        let (status, listed) = home
+            .send(Method::GET, "/api/v1/memories", token, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{token}: {listed}");
+        let ids: Vec<&str> = listed
+            .as_array()
+            .expect("a list")
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(ids, theirs, "{token}");
+    }
+    // Nor changed by its id: to a visitor there is no such memory.
+    let uri = format!("/api/v1/memories/{shared}");
+    for token in [ADA, TABLET] {
+        for (method, body) in [
+            (Method::PUT, Some(json!({"content": "Nothing"}))),
+            (Method::DELETE, None),
+        ] {
+            let (status, answer) = home.send(method.clone(), &uri, token, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{token} {method}: {answer}");
+        }
+    }
+    let (status, answer) = home.send(Method::DELETE, &uri, JERRY, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "it was kept: {answer}");
+}
+
+#[tokio::test]
 async fn the_figures_of_a_members_conversation_are_theirs() {
     let home = household().await;
     let storage = &home.state.session_storage;

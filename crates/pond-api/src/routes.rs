@@ -7497,16 +7497,19 @@ async fn get_settings(
             Json(json!({"error": format!("Failed to load settings: {}", e)})),
         )
     })?;
-    Ok(Json(settings_for(&state, &caller, settings).await))
+    Ok(Json(settings_for(&state, &caller, settings).await?))
 }
 
-/// The settings as `caller` may read them: without the camera's login for a guest, and without the
-/// main member's name for a guest or a phone linked to nobody, whose app would greet them by it.
+/// The settings as `caller` may read them: without the camera's login for one who may not change it.
+/// A visitor is not told the main member's name, by which their app would greet them, what the
+/// household wrote for the assistant, where the home is beyond its place name, or where its camera
+/// is. `PUT /settings` refuses them every key, so a blank they send back overwrites nothing; `Err`
+/// for a caller whose role cannot be read, who may be a member.
 async fn settings_for(
     state: &Arc<AppState>,
     caller: &crate::member_access::Caller,
     mut settings: pond_core::user_data::domain::settings::Settings,
-) -> Value {
+) -> Result<Value, (StatusCode, Json<Value>)> {
     use pond_core::user_data::services::household_permission::{
         may_change_household, PermissionDecision,
     };
@@ -7515,14 +7518,29 @@ async fn settings_for(
         settings.vision_camera_url =
             pond_adapters_vision::redact_source(&settings.vision_camera_url);
     }
-    // A caller the pond cannot place, which it has logged, is not told whose it is.
-    if !crate::member_access::lives_here(state, caller)
-        .await
-        .unwrap_or(false)
-    {
-        settings.user_name = String::new();
+    if crate::member_access::is_a_visitor(state, caller).await? {
+        let mut withheld = 0;
+        for words in [
+            &mut settings.user_name,
+            &mut settings.assistant_personality,
+            &mut settings.prompt_addendum,
+            &mut settings.vision_camera_url,
+        ] {
+            withheld += usize::from(!words.is_empty());
+            words.clear();
+        }
+        withheld += usize::from(settings.custom_system_prompt.take().is_some());
+        // The forecast is fetched by the pond itself, so no visitor's phone needs these.
+        for degrees in [
+            &mut settings.weather_latitude,
+            &mut settings.weather_longitude,
+        ] {
+            withheld += usize::from(*degrees != 0.0);
+            *degrees = 0.0;
+        }
+        crate::member_access::log_withheld(caller, "settings", withheld);
     }
-    serde_json::to_value(settings).unwrap_or(json!({}))
+    Ok(serde_json::to_value(settings).unwrap_or(json!({})))
 }
 
 /// Keeps a camera's login when a form sends back the address it was shown without one.
@@ -8102,7 +8120,7 @@ pub(crate) async fn update_settings(
     }
     // f32 fields echo widened (`0.7` -> 0.699999988079071); clients must diff against the patch
     // they sent. Don't round here: that would report a value the server doesn't hold.
-    Ok(Json(settings_for(&state, &caller, merged).await))
+    Ok(Json(settings_for(&state, &caller, merged).await?))
 }
 
 /// Prefix warm-up status for the boot banner and voice greeting gate.
@@ -13160,7 +13178,9 @@ async fn list_schedules(
     };
     match scheduler.list_tasks().await {
         Ok(mut tasks) => {
-            withhold_firings(&state, &caller, &mut tasks).await;
+            if let Err(refusal) = withhold_firings(&state, &caller, &mut tasks).await {
+                return refusal;
+            }
             let reader = reminder_reader(&state, &caller).await;
             let shown = shown_to(reader.as_deref(), tasks);
             (StatusCode::OK, Json(json!(shown)))
@@ -13358,21 +13378,26 @@ fn shown_to(reader: Option<&str>, mut tasks: Vec<Schedule>) -> Vec<Schedule> {
     tasks
 }
 
-/// Takes when each rule last fired out of `tasks` for a caller who does not live here: a rule
-/// fires on what a camera or a sensor saw, so its times are theirs.
+/// Takes out of `tasks`, for a caller who does not live here, what each schedule they did not make
+/// says ([`Schedule::withhold_words`]) and when each rule last fired, their own included: a rule
+/// fires on what a camera or a sensor saw, so its times are the household's. `Err` when the pond
+/// cannot tell whether the caller lives here.
 async fn withhold_firings(
     state: &Arc<AppState>,
     caller: &crate::member_access::Caller,
     tasks: &mut [Schedule],
-) {
-    if matches!(
-        crate::member_access::lives_here(state, caller).await,
-        Ok(true)
-    ) {
-        return;
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if !crate::member_access::is_a_visitor(state, caller).await? {
+        return Ok(());
     }
+    let member = crate::member_access::member_of(state, caller).await;
     let mut withheld = 0usize;
+    let mut unread = 0usize;
     for task in tasks {
+        if !task.belongs_to(member.as_deref()) {
+            task.withhold_words();
+            unread += 1;
+        }
         if matches!(task.kind, TaskKind::SensorTrigger(_)) {
             withheld += usize::from(task.last_run.is_some() || task.currently_running);
             task.last_run = None;
@@ -13388,6 +13413,8 @@ async fn withhold_firings(
             "a caller who does not live here was not told when the rules fired"
         );
     }
+    crate::member_access::log_withheld(caller, "schedules", unread);
+    Ok(())
 }
 
 /// The member whose private reminders this caller may read: their linked device's, or the only
@@ -13833,7 +13860,9 @@ async fn list_upcoming_schedules(
         .unwrap_or(10);
     match scheduler.list_upcoming(limit).await {
         Ok(mut tasks) => {
-            withhold_firings(&state, &caller, &mut tasks).await;
+            if let Err(refusal) = withhold_firings(&state, &caller, &mut tasks).await {
+                return refusal;
+            }
             let reader = reminder_reader(&state, &caller).await;
             let shown = shown_to(reader.as_deref(), tasks);
             (StatusCode::OK, Json(json!(shown)))
@@ -13967,7 +13996,9 @@ async fn list_rules(
     };
     match scheduler.list_tasks().await {
         Ok(mut tasks) => {
-            withhold_firings(&state, &caller, &mut tasks).await;
+            if let Err(refusal) = withhold_firings(&state, &caller, &mut tasks).await {
+                return refusal;
+            }
             let rules: Vec<Value> = tasks.iter().filter_map(rule_view).collect();
             (StatusCode::OK, Json(json!(rules)))
         }
@@ -14051,7 +14082,10 @@ async fn get_rule(
     };
     match find_rule(&scheduler, &id).await {
         Ok(mut rule) => {
-            withhold_firings(&state, &caller, std::slice::from_mut(&mut rule)).await;
+            let shown = std::slice::from_mut(&mut rule);
+            if let Err(refusal) = withhold_firings(&state, &caller, shown).await {
+                return refusal;
+            }
             match rule_view(&rule) {
                 Some(v) => (StatusCode::OK, Json(v)),
                 None => (
@@ -17501,8 +17535,28 @@ async fn music_control_handler(
 
 // ── Prompt Templates ─────────────────────────────────────────────────────────
 
+/// Takes what the household wrote out of `templates` for a visitor, and logs how many held any: an
+/// edited built-in is given its shipped text, still marked as edited, and one of the household's own
+/// making keeps its name and has no text. Neither says when it was written, so an app keeping a
+/// draft by that time starts again once its member is shown the real one.
+fn withhold_prompts(caller: &crate::member_access::Caller, templates: &mut [PromptTemplate]) {
+    let mut withheld = 0;
+    for template in templates {
+        let shipped = builtin_template_content(&template.name).unwrap_or_default();
+        if (template.content.as_str(), template.description.as_str()) != shipped {
+            template.content = shipped.0.to_string();
+            template.description = shipped.1.to_string();
+            template.updated_at.clear();
+            withheld += 1;
+        }
+    }
+    crate::member_access::log_withheld(caller, "prompts", withheld);
+}
+
+/// `GET /api/v1/prompts`; a visitor reads them without the household's edits.
 async fn list_prompt_templates(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
 ) -> impl axum::response::IntoResponse {
     let repo = match &state.prompt_template_repo {
         Some(r) => r,
@@ -17515,7 +17569,14 @@ async fn list_prompt_templates(
         }
     };
     match repo.list().await {
-        Ok(templates) => Json(json!(templates)).into_response(),
+        Ok(mut templates) => {
+            match crate::member_access::is_a_visitor(&state, &caller).await {
+                Ok(true) => withhold_prompts(&caller, &mut templates),
+                Ok(false) => {}
+                Err(refusal) => return refusal.into_response(),
+            }
+            Json(json!(templates)).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -17524,8 +17585,10 @@ async fn list_prompt_templates(
     }
 }
 
+/// `GET /api/v1/prompts/{name}`; as `GET /prompts` lists it.
 async fn get_prompt_template(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(name): Path<String>,
 ) -> impl axum::response::IntoResponse {
     let repo = match &state.prompt_template_repo {
@@ -17539,7 +17602,14 @@ async fn get_prompt_template(
         }
     };
     match repo.get(&name).await {
-        Ok(Some(t)) => Json(json!(t)).into_response(),
+        Ok(Some(mut t)) => {
+            match crate::member_access::is_a_visitor(&state, &caller).await {
+                Ok(true) => withhold_prompts(&caller, std::slice::from_mut(&mut t)),
+                Ok(false) => {}
+                Err(refusal) => return refusal.into_response(),
+            }
+            Json(json!(t)).into_response()
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "Template not found"})),
@@ -17695,8 +17765,12 @@ async fn reset_prompt_template(
 
 // ── Prompt Extras ─────────────────────────────────────────────────────────────
 
+/// `GET /api/v1/agent/extras`: the household's notes. A visitor reads which there are, whether each
+/// is on and in what order, but not what they say; no stored note is blank, so a blank one is one
+/// withheld.
 async fn list_prompt_extras(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
 ) -> impl axum::response::IntoResponse {
     let repo = match &state.prompt_extra_repo {
         Some(r) => r,
@@ -17709,7 +17783,19 @@ async fn list_prompt_extras(
         }
     };
     match repo.list_all().await {
-        Ok(extras) => Json(json!(extras)).into_response(),
+        Ok(mut extras) => {
+            let visitor = match crate::member_access::is_a_visitor(&state, &caller).await {
+                Ok(visitor) => visitor,
+                Err(refusal) => return refusal.into_response(),
+            };
+            if visitor {
+                for extra in &mut extras {
+                    extra.instruction.clear();
+                }
+                crate::member_access::log_withheld(&caller, "assistant notes", extras.len());
+            }
+            Json(json!(extras)).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -18870,7 +18956,12 @@ async fn stop_consolidation(State(state): State<Arc<AppState>>) -> StatusCode {
 
 // ── Skills ────────────────────────────────────────────────────────────────────
 
-async fn list_skills(State(state): State<Arc<AppState>>) -> impl axum::response::IntoResponse {
+/// `GET /api/v1/skills` -- a visitor reads each skill's name and what it is for, not its
+/// instructions. Every skill is one the household wrote or installed; the pond ships none.
+async fn list_skills(
+    State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
+) -> impl axum::response::IntoResponse {
     let repo = match &state.skill_repo {
         Some(r) => r,
         None => {
@@ -18882,7 +18973,19 @@ async fn list_skills(State(state): State<Arc<AppState>>) -> impl axum::response:
         }
     };
     match repo.list_all().await {
-        Ok(skills) => Json(json!(skills)).into_response(),
+        Ok(mut skills) => {
+            let visitor = match crate::member_access::is_a_visitor(&state, &caller).await {
+                Ok(visitor) => visitor,
+                Err(refusal) => return refusal.into_response(),
+            };
+            if visitor {
+                for skill in &mut skills {
+                    skill.content.clear();
+                }
+                crate::member_access::log_withheld(&caller, "skills", skills.len());
+            }
+            Json(json!(skills)).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -19002,6 +19105,7 @@ async fn update_skill(
                 .into_response()
         }
     };
+    let rewritten = req.content.is_some();
     let updated = UserSkill {
         id: existing.id,
         name: req.name.unwrap_or(existing.name),
@@ -19011,7 +19115,12 @@ async fn update_skill(
         active: req.active.unwrap_or(existing.active),
         created_at: existing.created_at,
     };
-    if let Err(e) = updated.validate() {
+    let valid = if rewritten {
+        updated.validate()
+    } else {
+        updated.validate_change()
+    };
+    if let Err(e) = valid {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
     match repo.update(&updated).await {
@@ -19160,7 +19269,39 @@ fn recipe_view_json(recipe: &AgentRecipe) -> Value {
     value
 }
 
-async fn list_recipes(State(state): State<Arc<AppState>>) -> impl axum::response::IntoResponse {
+/// Whose agents a caller is shown: everyone's, or only their own.
+enum AgentsShown {
+    All,
+    Only(Option<String>),
+}
+
+impl AgentsShown {
+    /// `Err` when the pond cannot tell whether `caller` lives here.
+    async fn to(
+        state: &Arc<AppState>,
+        caller: &crate::member_access::Caller,
+    ) -> Result<Self, (StatusCode, Json<Value>)> {
+        Ok(
+            match crate::member_access::is_a_visitor(state, caller).await? {
+                true => Self::Only(crate::member_access::member_of(state, caller).await),
+                false => Self::All,
+            },
+        )
+    }
+
+    fn include(&self, agent: &AgentRecipe) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(member) => agent.belongs_to(member.as_deref()),
+        }
+    }
+}
+
+/// `GET /api/v1/recipes` -- the household's agents; a visitor gets only their own.
+async fn list_recipes(
+    State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
+) -> impl axum::response::IntoResponse {
     let repo = match &state.recipe_repo {
         Some(r) => r,
         None => {
@@ -19174,11 +19315,16 @@ async fn list_recipes(State(state): State<Arc<AppState>>) -> impl axum::response
     match repo.list().await {
         Ok(recipes) => {
             // The Voice agent's edit is no member's own agent; `/agents/voice` shows it.
-            let views: Vec<Value> = recipes
+            let shown = match AgentsShown::to(&state, &caller).await {
+                Ok(shown) => shown,
+                Err(refusal) => return refusal.into_response(),
+            };
+            let (views, hidden): (Vec<_>, Vec<_>) = recipes
                 .iter()
                 .filter(|r| !crate::voice_agent::is_voice_row(r))
-                .map(recipe_view_json)
-                .collect();
+                .partition(|r| shown.include(r));
+            crate::member_access::log_withheld(&caller, "agents", hidden.len());
+            let views: Vec<Value> = views.into_iter().map(recipe_view_json).collect();
             Json(json!(views)).into_response()
         }
         Err(e) => (
@@ -19377,9 +19523,37 @@ pub(crate) async fn long_task_caller(
     acting_member(state, principal, on_host).await
 }
 
-/// A member reaches their own tasks and the household's unowned ones, like their other data.
-fn long_task_reaches(member: &str, task: &pond_core::shared::domain::long_task::LongTask) -> bool {
-    pond_core::shared::services::long_task_queue::reaches(Some(member), task)
+/// [`long_task_caller`] for the task routes, with whether they live here: a member reaches their own
+/// tasks and the household's unowned ones, and a visitor only their own. A role the pond cannot read
+/// is taken for a visitor's.
+struct LongTaskViewer {
+    member: String,
+    visitor: bool,
+}
+
+impl LongTaskViewer {
+    fn as_viewer(&self) -> pond_core::shared::services::long_task_queue::Viewer<'_> {
+        pond_core::shared::services::long_task_queue::Viewer {
+            member: Some(&self.member),
+            visitor: self.visitor,
+        }
+    }
+
+    fn reaches(&self, task: &pond_core::shared::domain::long_task::LongTask) -> bool {
+        pond_core::shared::services::long_task_queue::reaches(self.as_viewer(), task)
+    }
+}
+
+async fn long_task_viewer(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+) -> Option<LongTaskViewer> {
+    let member = acting_member(state, caller.principal(), caller.on_host()).await?;
+    let visitor = !matches!(
+        crate::member_access::lives_here(state, caller).await,
+        Ok(true)
+    );
+    Some(LongTaskViewer { member, visitor })
 }
 
 /// The conversation before a deep-research ask, as the task's brief; the ask itself is the goal.
@@ -19433,11 +19607,11 @@ async fn long_task_line(
     })
 }
 
-/// Where one task waits, as `member` may see it; `null` once it is not in the line.
-fn long_task_queue_view(line: &LongTaskLine, task_id: &str, member: &str) -> Value {
+/// Where one task waits, as `viewer` may see it; `null` once it is not in the line.
+fn long_task_queue_view(line: &LongTaskLine, task_id: &str, viewer: &LongTaskViewer) -> Value {
     use pond_core::shared::services::long_task_queue::{place_of, Ahead};
     let order = line.order();
-    let Some(place) = place_of(&order, task_id, Some(member)) else {
+    let Some(place) = place_of(&order, task_id, viewer.as_viewer()) else {
         return Value::Null;
     };
     json!({
@@ -19611,7 +19785,7 @@ async fn start_deep_research(
 ) -> anyhow::Result<pond_core::shared::domain::agent::DeepResearchTurn> {
     use pond_core::shared::domain::long_task::AnswerShape;
     use pond_core::shared::services::long_task_open::{open_task, OpeningBrief};
-    use pond_core::shared::services::long_task_queue::{place_of, waiting_line};
+    use pond_core::shared::services::long_task_queue::{place_of, waiting_line, Viewer};
     let repo = long_task_repo(state);
     let answer = answer.and_then(AnswerShape::read).unwrap_or_default();
     let task = pond_core::shared::services::deep_research::research_task(
@@ -19630,7 +19804,18 @@ async fn start_deep_research(
         });
     let task = open_task(&repo, task, brief).await?;
     let line = long_task_line(state, &repo).await?;
-    let place = place_of(&line.order(), task.id(), Some(member));
+    let place = place_of(
+        &line.order(),
+        task.id(),
+        Viewer {
+            member: Some(member),
+            visitor: crate::member_access::is_a_guest(
+                state,
+                &ProfileScope::Owner(member.to_string()),
+            )
+            .await,
+        },
+    );
     tracing::info!(
         target: "giap::trace",
         kind = "long_task_started",
@@ -19648,37 +19833,25 @@ async fn start_deep_research(
     })
 }
 
-/// `GET /api/v1/long-tasks?session_id=` -- the caller's tasks, newest first, or only those a
-/// conversation started. What the idea engine makes unasked is read through its own routes.
+/// `GET /api/v1/long-tasks?session_id=` -- the caller's tasks and, for those who live here,
+/// the household's, newest first, or only those a conversation started. What the idea engine makes
+/// unasked is read through its own routes.
 async fn list_long_tasks(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
-    peer: Result<
-        axum::extract::ConnectInfo<std::net::SocketAddr>,
-        axum::extract::rejection::ExtensionRejection,
-    >,
-    insecure: Option<axum::Extension<crate::insecure_dev::InsecureDevTransport>>,
-    tailnet: Option<axum::Extension<pond_core::security::ports::remote_access::TailnetMachine>>,
+    caller: crate::member_access::Caller,
     Query(query): Query<LongTaskListQuery>,
 ) -> impl axum::response::IntoResponse {
     use pond_core::shared::ports::long_task::{LongTaskOwnerFilter, LongTaskRepository as _};
-    let Some(member) = long_task_caller(
-        &state,
-        principal.as_ref(),
-        peer,
-        insecure.is_some(),
-        tailnet.is_some(),
-    )
-    .await
-    else {
+    let Some(viewer) = long_task_viewer(&state, &caller).await else {
         return Json(json!([])).into_response();
     };
     let repo = long_task_repo(&state);
     let mut tasks = Vec::new();
-    for filter in [
-        LongTaskOwnerFilter::Member(&member),
-        LongTaskOwnerFilter::Unowned,
-    ] {
+    let filters = [
+        Some(LongTaskOwnerFilter::Member(&viewer.member)),
+        (!viewer.visitor).then_some(LongTaskOwnerFilter::Unowned),
+    ];
+    for filter in filters.into_iter().flatten() {
         match repo.list_tasks(filter, true).await {
             Ok(found) => tasks.extend(found),
             Err(e) => {
@@ -19710,7 +19883,7 @@ async fn list_long_tasks(
     };
     let mut views = Vec::with_capacity(tasks.len());
     for task in &tasks {
-        let queue = long_task_queue_view(&line, task.id(), &member);
+        let queue = long_task_queue_view(&line, task.id(), &viewer);
         match long_task_view(&repo, task, queue).await {
             Ok(view) => views.push(view),
             Err(e) => {
@@ -19724,12 +19897,12 @@ async fn list_long_tasks(
 /// The task with `id` if the caller reaches it; a task they do not reach reads as unknown.
 async fn reachable_long_task(
     state: &Arc<AppState>,
-    member: &str,
+    viewer: &LongTaskViewer,
     id: &str,
 ) -> Result<pond_core::shared::domain::long_task::LongTask, Response<axum::body::Body>> {
     use pond_core::shared::ports::long_task::LongTaskRepository as _;
     match long_task_repo(state).get_task(id).await {
-        Ok(Some(task)) if long_task_reaches(member, &task) => Ok(task),
+        Ok(Some(task)) if viewer.reaches(&task) => Ok(task),
         Ok(_) => Err((
             StatusCode::NOT_FOUND,
             Json(json!({"error": "there is no such task"})),
@@ -19745,29 +19918,16 @@ async fn reachable_long_task(
 
 /// `GET /api/v1/long-tasks/queue` -- every open task in the order the pond will work on them. The
 /// caller's own and the household's carry their goal and progress, so a member can choose which to
-/// stop; another member's is only a place in the line. An idea-engine job keeps its place and is
-/// not listed, so a position here is the one the task's own card gives.
+/// stop; another member's is only a place in the line, as the household's is to a visitor. An
+/// idea-engine job keeps its place and is not listed, so a position here is the one the task's own
+/// card gives.
 async fn long_task_queue(
     State(state): State<Arc<AppState>>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
-    peer: Result<
-        axum::extract::ConnectInfo<std::net::SocketAddr>,
-        axum::extract::rejection::ExtensionRejection,
-    >,
-    insecure: Option<axum::Extension<crate::insecure_dev::InsecureDevTransport>>,
-    tailnet: Option<axum::Extension<pond_core::security::ports::remote_access::TailnetMachine>>,
+    caller: crate::member_access::Caller,
 ) -> Response<axum::body::Body> {
     use pond_core::shared::domain::long_task::StepState;
     use pond_core::shared::ports::long_task::LongTaskRepository as _;
-    let Some(member) = long_task_caller(
-        &state,
-        principal.as_ref(),
-        peer,
-        insecure.is_some(),
-        tailnet.is_some(),
-    )
-    .await
-    else {
+    let Some(viewer) = long_task_viewer(&state, &caller).await else {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "nobody identified"})),
@@ -19791,7 +19951,7 @@ async fn long_task_queue(
         if pond_core::user_data::domain::engine_job::is_engine_task(task.id()) {
             continue;
         }
-        if !long_task_reaches(&member, task) {
+        if !viewer.reaches(task) {
             line.push(json!({"position": position, "another_member": true}));
             continue;
         }
@@ -19820,36 +19980,22 @@ async fn long_task_queue(
 async fn get_long_task(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
-    peer: Result<
-        axum::extract::ConnectInfo<std::net::SocketAddr>,
-        axum::extract::rejection::ExtensionRejection,
-    >,
-    insecure: Option<axum::Extension<crate::insecure_dev::InsecureDevTransport>>,
-    tailnet: Option<axum::Extension<pond_core::security::ports::remote_access::TailnetMachine>>,
+    caller: crate::member_access::Caller,
 ) -> Response<axum::body::Body> {
-    let Some(member) = long_task_caller(
-        &state,
-        principal.as_ref(),
-        peer,
-        insecure.is_some(),
-        tailnet.is_some(),
-    )
-    .await
-    else {
+    let Some(viewer) = long_task_viewer(&state, &caller).await else {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "nobody identified"})),
         )
             .into_response();
     };
-    let task = match reachable_long_task(&state, &member, &id).await {
+    let task = match reachable_long_task(&state, &viewer, &id).await {
         Ok(task) => task,
         Err(response) => return response,
     };
     let repo = long_task_repo(&state);
     let queue = match long_task_line(&state, &repo).await {
-        Ok(line) => long_task_queue_view(&line, task.id(), &member),
+        Ok(line) => long_task_queue_view(&line, task.id(), &viewer),
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -19921,31 +20067,17 @@ async fn long_task_report(
 async fn get_long_task_report(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
-    peer: Result<
-        axum::extract::ConnectInfo<std::net::SocketAddr>,
-        axum::extract::rejection::ExtensionRejection,
-    >,
-    insecure: Option<axum::Extension<crate::insecure_dev::InsecureDevTransport>>,
-    tailnet: Option<axum::Extension<pond_core::security::ports::remote_access::TailnetMachine>>,
+    caller: crate::member_access::Caller,
 ) -> Response<axum::body::Body> {
     use pond_core::shared::services::research_report as report;
-    let Some(member) = long_task_caller(
-        &state,
-        principal.as_ref(),
-        peer,
-        insecure.is_some(),
-        tailnet.is_some(),
-    )
-    .await
-    else {
+    let Some(viewer) = long_task_viewer(&state, &caller).await else {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "nobody identified"})),
         )
             .into_response();
     };
-    let task = match reachable_long_task(&state, &member, &id).await {
+    let task = match reachable_long_task(&state, &viewer, &id).await {
         Ok(task) => task,
         Err(response) => return response,
     };
@@ -19988,13 +20120,7 @@ async fn export_long_task(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<LongTaskExportQuery>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
-    peer: Result<
-        axum::extract::ConnectInfo<std::net::SocketAddr>,
-        axum::extract::rejection::ExtensionRejection,
-    >,
-    insecure: Option<axum::Extension<crate::insecure_dev::InsecureDevTransport>>,
-    tailnet: Option<axum::Extension<pond_core::security::ports::remote_access::TailnetMachine>>,
+    caller: crate::member_access::Caller,
 ) -> Response<axum::body::Body> {
     use pond_core::shared::services::research_report as report;
     let format = query.format.as_deref().unwrap_or("markdown");
@@ -20005,22 +20131,14 @@ async fn export_long_task(
         )
             .into_response();
     }
-    let Some(member) = long_task_caller(
-        &state,
-        principal.as_ref(),
-        peer,
-        insecure.is_some(),
-        tailnet.is_some(),
-    )
-    .await
-    else {
+    let Some(viewer) = long_task_viewer(&state, &caller).await else {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "nobody identified"})),
         )
             .into_response();
     };
-    let task = match reachable_long_task(&state, &member, &id).await {
+    let task = match reachable_long_task(&state, &viewer, &id).await {
         Ok(task) => task,
         Err(response) => return response,
     };
@@ -20079,31 +20197,17 @@ async fn export_long_task(
 async fn get_long_task_artifact(
     State(state): State<Arc<AppState>>,
     Path((id, artifact_id)): Path<(String, String)>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
-    peer: Result<
-        axum::extract::ConnectInfo<std::net::SocketAddr>,
-        axum::extract::rejection::ExtensionRejection,
-    >,
-    insecure: Option<axum::Extension<crate::insecure_dev::InsecureDevTransport>>,
-    tailnet: Option<axum::Extension<pond_core::security::ports::remote_access::TailnetMachine>>,
+    caller: crate::member_access::Caller,
 ) -> Response<axum::body::Body> {
     use pond_core::shared::ports::long_task::LongTaskRepository as _;
-    let Some(member) = long_task_caller(
-        &state,
-        principal.as_ref(),
-        peer,
-        insecure.is_some(),
-        tailnet.is_some(),
-    )
-    .await
-    else {
+    let Some(viewer) = long_task_viewer(&state, &caller).await else {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "nobody identified"})),
         )
             .into_response();
     };
-    if let Err(response) = reachable_long_task(&state, &member, &id).await {
+    if let Err(response) = reachable_long_task(&state, &viewer, &id).await {
         return response;
     }
     match long_task_repo(&state).get_artifact(&id, &artifact_id).await {
@@ -20132,32 +20236,18 @@ async fn get_long_task_artifact(
 async fn cancel_long_task(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
-    peer: Result<
-        axum::extract::ConnectInfo<std::net::SocketAddr>,
-        axum::extract::rejection::ExtensionRejection,
-    >,
-    insecure: Option<axum::Extension<crate::insecure_dev::InsecureDevTransport>>,
-    tailnet: Option<axum::Extension<pond_core::security::ports::remote_access::TailnetMachine>>,
+    caller: crate::member_access::Caller,
 ) -> Response<axum::body::Body> {
     use pond_core::shared::domain::long_task::LongTaskState;
     use pond_core::shared::ports::long_task::LongTaskRepository as _;
-    let Some(member) = long_task_caller(
-        &state,
-        principal.as_ref(),
-        peer,
-        insecure.is_some(),
-        tailnet.is_some(),
-    )
-    .await
-    else {
+    let Some(viewer) = long_task_viewer(&state, &caller).await else {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "nobody identified"})),
         )
             .into_response();
     };
-    let task = match reachable_long_task(&state, &member, &id).await {
+    let task = match reachable_long_task(&state, &viewer, &id).await {
         Ok(task) => task,
         Err(response) => return response,
     };
@@ -20187,33 +20277,19 @@ struct ExtendBody {
 async fn extend_long_task(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
-    peer: Result<
-        axum::extract::ConnectInfo<std::net::SocketAddr>,
-        axum::extract::rejection::ExtensionRejection,
-    >,
-    insecure: Option<axum::Extension<crate::insecure_dev::InsecureDevTransport>>,
-    tailnet: Option<axum::Extension<pond_core::security::ports::remote_access::TailnetMachine>>,
+    caller: crate::member_access::Caller,
     body: Option<Json<ExtendBody>>,
 ) -> Response<axum::body::Body> {
     use pond_core::shared::domain::long_task::{extended_deadline, EXTEND_MINUTES};
     use pond_core::shared::ports::long_task::LongTaskRepository as _;
-    let Some(member) = long_task_caller(
-        &state,
-        principal.as_ref(),
-        peer,
-        insecure.is_some(),
-        tailnet.is_some(),
-    )
-    .await
-    else {
+    let Some(viewer) = long_task_viewer(&state, &caller).await else {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "nobody identified"})),
         )
             .into_response();
     };
-    let task = match reachable_long_task(&state, &member, &id).await {
+    let task = match reachable_long_task(&state, &viewer, &id).await {
         Ok(task) => task,
         Err(response) => return response,
     };
@@ -20337,15 +20413,17 @@ async fn report_image(Path(key): Path<String>) -> Response<axum::body::Body> {
 }
 
 /// Every agent whose prefill the pond keeps: the shipped planner, worker and verifier, then each
-/// household recipe with a role, in the shape the compile pass builds them.
+/// `shown` household recipe with a role, in the shape the compile pass builds them.
 async fn prefill_agents(
     state: &Arc<AppState>,
+    shown: &AgentsShown,
 ) -> Vec<pond_core::shared::domain::orchestration::AgentRole> {
     use pond_core::shared::services::{long_task_roles as roles, long_task_runner};
-    let recipes = match &state.recipe_repo {
+    let mut recipes = match &state.recipe_repo {
         Some(repo) => repo.list().await.unwrap_or_default(),
         None => Vec::new(),
     };
+    recipes.retain(|recipe| shown.include(recipe));
     let mut agents: Vec<_> = [roles::planner_role(), roles::verifier_role()]
         .into_iter()
         .filter_map(Result::ok)
@@ -20356,13 +20434,16 @@ async fn prefill_agents(
 }
 
 /// `GET /api/v1/agents/prefills` -- whether the pond is building caches now, and where each
-/// agent's prefill stands.
-async fn agent_prefills(State(state): State<Arc<AppState>>) -> impl axum::response::IntoResponse {
+/// agent's prefill stands. A visitor is told of the shipped agents and their own.
+async fn agent_prefills(
+    State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     use pond_core::shared::ports::agent_prefill::AgentPrefillRegistry as _;
     use pond_core::shared::services::prefill_progress::process_prefill_progress;
 
     let progress = process_prefill_progress();
-    let build = progress.build();
+    let mut build = progress.build();
     let queued = progress.pending_rebuilds();
     let failed = progress.failed();
     let retention = state
@@ -20377,7 +20458,8 @@ async fn agent_prefills(State(state): State<Arc<AppState>>) -> impl axum::respon
             .await
             .unwrap_or_default();
     let now = chrono::Utc::now();
-    let agents: Vec<Value> = prefill_agents(&state)
+    let shown = AgentsShown::to(&state, &caller).await?;
+    let agents: Vec<Value> = prefill_agents(&state, &shown)
         .await
         .iter()
         .map(|role| {
@@ -20392,7 +20474,15 @@ async fn agent_prefills(State(state): State<Arc<AppState>>) -> impl axum::respon
             )
         })
         .collect();
-    Json(json!({ "building": build, "retention_days": retention, "agents": agents }))
+    // The one compiling now may be another member's.
+    if matches!(shown, AgentsShown::Only(_)) {
+        build.current = build
+            .current
+            .filter(|name| agents.iter().any(|agent| agent["agent"] == name.as_str()));
+    }
+    Ok(Json(
+        json!({ "building": build, "retention_days": retention, "agents": agents }),
+    ))
 }
 
 /// One agent's row of `GET /agents/prefills`.
@@ -20433,7 +20523,7 @@ async fn rebuild_agent_prefill(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> impl axum::response::IntoResponse {
-    if !prefill_agents(&state)
+    if !prefill_agents(&state, &AgentsShown::All)
         .await
         .iter()
         .any(|role| role.name() == name)
@@ -20659,9 +20749,11 @@ const DRAFT_AGENT_NAME: &str = "draft";
 
 /// `POST /api/v1/recipes/validate` -- every problem in an agent's `giap_role` block, each at the
 /// path of its field, so the builder or a small model can fix the right line. Always 200 for a
-/// readable body: a refused block is an answer, not a failed request.
+/// readable body: a refused block is an answer, not a failed request. A name is checked against the
+/// agents `GET /recipes` lists for the caller, or its problems would tell a visitor of the others.
 async fn validate_recipe(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     body: Result<Json<ValidateRecipeRequest>, JsonRejection>,
 ) -> impl axum::response::IntoResponse {
     let Json(req) = match body {
@@ -20674,12 +20766,25 @@ async fn validate_recipe(
                 .into_response()
         }
     };
-    // Unchecked rather than refused when the store is unreadable: the names are a convenience.
+    // Unchecked rather than refused when the store or the caller's role is unreadable: the names are
+    // a convenience.
     let known: Option<std::collections::BTreeSet<String>> = match &state.recipe_repo {
-        Some(repo) => match repo.list().await {
-            Ok(recipes) => Some(recipes.into_iter().map(|r| r.name).collect()),
-            Err(e) => {
+        Some(repo) => match (repo.list().await, AgentsShown::to(&state, &caller).await) {
+            (Ok(recipes), Ok(shown)) => Some(
+                recipes
+                    .into_iter()
+                    .filter(|r| shown.include(r))
+                    .map(|r| r.name)
+                    .collect(),
+            ),
+            (Err(e), _) => {
                 tracing::debug!(error = %e, "recipes/validate: could not list agents; names go unchecked");
+                None
+            }
+            (Ok(_), Err(_)) => {
+                tracing::debug!(
+                    "recipes/validate: could not tell who is asking; names go unchecked"
+                );
                 None
             }
         },
@@ -20856,12 +20961,22 @@ async fn run_recipe(
     })?;
 
     let recipe = match repo.get_by_name(&name).await {
-        Ok(Some(r)) if !crate::voice_agent::is_voice_row(&r) => r,
-        Ok(_) => {
-            return Err((
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": format!("Recipe '{}' not found", name)})),
-            ))
+        // Its prompt is sent as the caller's own message, which they then read, so a visitor runs
+        // only what `GET /recipes` lists for them.
+        Ok(found) => {
+            let found = found.filter(|r| !crate::voice_agent::is_voice_row(r));
+            let shown = AgentsShown::to(&state, &caller).await?;
+            let hidden = found.as_ref().is_some_and(|r| !shown.include(r));
+            crate::member_access::log_withheld(&caller, "agents", usize::from(hidden));
+            match found {
+                Some(recipe) if !hidden => recipe,
+                _ => {
+                    return Err((
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"error": format!("Recipe '{}' not found", name)})),
+                    ))
+                }
+            }
         }
         Err(e) => {
             return Err((

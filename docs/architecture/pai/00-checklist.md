@@ -4428,4 +4428,29 @@ PAI milestone).** Design and decisions: [small-model-tools.md §8.11](../small-m
   become one fires on a camera or sensor. Nor does their to-do's hook, and their agent does not start on a
   camera, sensor or device event.
 - **PAI-8.** A guest connects no camera or sensor source, and one they had as a member feeds nobody.
-- **NOT VERIFIED**: no run is recorded yet, on the Mac or on the Orin.
+- **Checked on the Mac 2026-12-27** with the entry below: unit, route and live checks. **NOT VERIFIED on the
+  Orin** or with a real guest's phone.
+
+**2026-12-27 — PAI-1: nor what the household wrote and set up (section 4p).**
+
+- **What is built.** The same visitors are refused the household's music token and the lists of Bluetooth
+  and audio devices. They read a schedule or rule they did not make by name, time and paused state only, no
+  agent but their own, no skill's text, and settings without the household's prompts, coordinates or camera address.
+  What nobody owns, a long task or a note, is the household's and not theirs, and so is a card a member
+  shared. They read the shipped prompts in place of edited ones, and no assistant note's words. A failed
+  forecast does not say where the home is. A caller whose role cannot be read is told to ask again (503)
+  rather than shown blanks; their chat turns are a visitor's.
+- **PAI-2.** What an answer kept back is logged by kind (`household_words_withheld`), refusals as
+  `route_refused`.
+- **PAI-6.** A guest's long task is planned with the shipped helpers and that guest's own agents, and a
+  visitor's `delegate` finds only theirs. A helper a visitor's turn starts is held as a visitor's.
+- **PAI-7.** The words of the household's schedules reach no visitor's turn, by tool or in its context, nor by
+  guessing at them, and a refusal does not name who made one.
+- **PAI-8.** A guest's recall brings back no household report and nothing a member shared.
+- **Shared memories.** Decided by the owner 2026-12-27: a guest reads their own and none the household
+  shared, in lists, recall, a turn's context and by id.
+- **Open.** The names of the household's own prompts, notes and skills are still readable by any paired phone;
+  the rest is in the section's own list.
+- **Checked on the Mac 2026-12-27**: the test suites of the eight crates it touches, the dashboard's, and
+  `scripts/live-test.sh` with a guest's, a member's and an unlinked phone (471 checks). **NOT VERIFIED on the
+  Orin** or with a real guest's phone.

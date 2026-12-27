@@ -255,7 +255,8 @@ Taken deliberately, with the reason. Changing one is allowed; changing it silent
    the volume and the exposure enough to be their own phase.
 3. **Does a Guest see shared household memories?** `profile_id: None` is household-visible by the
    port's own rule; whether that reaches a `Guest` session is a privacy call, not a technical one.
-   Context items already answer it: a Guest sees none.
+   Context items already answer it: a Guest sees none. **Answered 2026-12-27: no**, nor does a member
+   whose role is guest (PAI-1 section 4p).
 
 ---
 

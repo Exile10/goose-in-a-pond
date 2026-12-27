@@ -19,7 +19,7 @@ import { useRecipeList } from "../../agents/useRecipeList";
  */
 export function AgentsView({ go }: { go: (route: string) => void }) {
   const confirm = useConfirm();
-  const { recipes, loading, error, reload } = useRecipeList();
+  const { recipes, viewer, loading, error, reload } = useRecipeList();
   const env = useAgentEnvironment();
   // `undefined` is the list; `null` is a new agent; a recipe is that agent being edited.
   // Home can turn a suggestion on and hand the new copy here, to be opened in the builder.
@@ -117,6 +117,7 @@ export function AgentsView({ go }: { go: (route: string) => void }) {
 
       <AgentList
         agents={agents}
+        viewer={viewer}
         loading={loading}
         error={error}
         onRetry={reload}

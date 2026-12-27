@@ -14,6 +14,7 @@ import { isAgentYaml } from "../agents/agentModel";
 import { clearOpenAgent, peekOpenAgent } from "../agents/openAgent";
 import { useAgentEnvironment } from "../agents/useAgentEnvironment";
 import { useRecipeList } from "../agents/useRecipeList";
+import { keptLine } from "../hooks/useViewer";
 import { ScheduleOrRecipe } from "./ScheduleOrRecipe";
 import { TOOL_REACH } from "./toolReach";
 
@@ -100,7 +101,8 @@ function slugify(s: string): string {
 
 export function Recipes() {
   const confirm = useConfirm();
-  const { recipes, loading, error: loadError, reload } = useRecipeList();
+  const { recipes, viewer, loading, error: loadError, reload } = useRecipeList();
+  const recipesKept = keptLine(viewer, "recipesNotShown");
   const env = useAgentEnvironment();
   const [error, setError] = useState<string | null>(null);
   // `undefined` is the list; `null` is a new agent; a recipe is that agent being edited.
@@ -472,6 +474,7 @@ export function Recipes() {
 
       <AgentList
         agents={agents}
+        viewer={viewer}
         loading={loading}
         error={loadError}
         onRetry={reload}
@@ -492,7 +495,8 @@ export function Recipes() {
           </h2>
           <p className="ag-hint">Tasks you run yourself. They have no schedule of their own.</p>
         </div>
-        {loading ? null : others.length === 0 ? (
+        {recipesKept && !loading && !loadError ? <p className="ag-hint">{recipesKept}</p> : null}
+        {loading || (recipesKept && others.length === 0) ? null : others.length === 0 ? (
           <Card className="card">
             <CardContent className="card-body--list">
               <div className="empty-state">

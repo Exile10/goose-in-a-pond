@@ -1,6 +1,6 @@
 //! A guest's phone, and one linked to nobody in a home of several, is shown no camera, none of the
-//! household's notices and no activity, and its chat turns are sent as a visitor's. A role that
-//! changes, or a phone linked later, counts at once.
+//! household's notices, no activity and none of what the household wrote for Goose, and its chat
+//! turns are sent as a visitor's. A role that changes, or a phone linked later, counts at once.
 
 #[path = "support/household.rs"]
 mod support;
@@ -21,18 +21,33 @@ use pond_core::models::ports::agent::Agent;
 use pond_core::models::ports::voice_match::{
     HeardTake, TakeError, VoiceMatchEngine, VoiceModelState, VoiceModelStatus,
 };
+use pond_core::prompts::builtin_template_content;
+use pond_core::shared::domain::agent_note::{AgentNote, NoteKind};
+use pond_core::shared::domain::long_task::{LongTask, LongTaskBudget};
 use pond_core::shared::mocks::mock_agent::MockAgent;
+use pond_core::shared::ports::agent_notes::AgentNotesRepository;
+use pond_core::shared::ports::long_task::LongTaskRepository;
 use pond_core::user_data::domain::profile::{ProfileScope, Role};
+use pond_core::user_data::domain::prompt_extra::PromptExtra;
+use pond_core::user_data::domain::prompt_template::{PromptTemplate, FACTORY_VERSION};
+use pond_core::user_data::domain::recipe::AgentRecipe;
 use pond_core::user_data::domain::sensor::CameraEvent;
 use pond_core::user_data::domain::session::{
     IdentificationSource, SessionIdentity, SessionMessage, SessionSurface,
 };
+use pond_core::user_data::domain::skill::UserSkill;
 use pond_core::user_data::ports::device_attribution::DeviceAttribution;
 use pond_infra::broadcast_notification_sender::BroadcastNotificationSender;
+use pond_infra::sqlite_agent_notes::SqliteAgentNotes;
 use pond_infra::sqlite_device_attribution::SqliteDeviceAttribution;
+use pond_infra::sqlite_long_task::SqliteLongTaskRepository;
 use pond_infra::sqlite_notification_history::SqliteNotificationHistory;
 use pond_infra::sqlite_notification_queue::SqliteNotificationQueue;
 use pond_infra::sqlite_notification_recipients::SqliteNotificationRecipients;
+use pond_infra::sqlite_prompt_extra::SqlitePromptExtraRepository;
+use pond_infra::sqlite_prompt_template::SqlitePromptTemplateRepository;
+use pond_infra::sqlite_recipe::SqliteRecipeRepository;
+use pond_infra::sqlite_skill::SqliteSkillRepository;
 use serde_json::{json, Value};
 use support::{household, household_with, Household, ADA, JERRY, LIZ, TABLET};
 use tower::ServiceExt;
@@ -140,6 +155,39 @@ async fn only_those_who_live_here_see_the_cameras_and_the_activity() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["events"][0]["metadata"]["name"], "Jerry");
     assert_eq!(body["events"][0]["acknowledged"], false);
+}
+
+/// The token plays from the household's own account, and a paired phone, a headset included, is named
+/// after its owner. What a member is answered of them depends on the host's Bluetooth and sound.
+#[tokio::test]
+async fn a_visitor_gets_no_account_token_and_no_list_of_the_homes_phones() {
+    let home = household().await;
+    let accounts = [
+        "/api/v1/player/user-token?service=spotify",
+        "/api/v1/player/user-token?service=spotify&refresh=true",
+        "/api/v1/connections/bluetooth/devices",
+        "/api/v1/audio/devices",
+    ];
+    for uri in accounts {
+        for token in [ADA, TABLET] {
+            let (status, answer) = home.send(Method::GET, uri, token, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token} {uri}: {answer}");
+            assert_eq!(answer["owners"], json!(["Jerry"]), "{token} {uri}");
+        }
+    }
+    let test = "/api/v1/audio/devices/test";
+    for token in [ADA, TABLET] {
+        let (status, answer) = home.send(Method::POST, test, token, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{token}: {answer}");
+    }
+    for token in [JERRY, LIZ] {
+        for uri in [accounts[0], "/api/v1/audio/devices"] {
+            let status = open(&home, uri, token).await.status();
+            assert_ne!(status, StatusCode::FORBIDDEN, "{token} {uri}");
+        }
+        let (status, _) = home.send(Method::POST, test, token, None).await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{token}");
+    }
 }
 
 #[tokio::test]
@@ -348,6 +396,511 @@ async fn the_main_members_name_is_not_in_a_visitors_settings() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["user_name"], name, "{token}");
     }
+}
+
+const WRITTEN: [(&str, &str); 7] = [
+    ("user_name", "Jerry"),
+    ("assistant_personality", "Dry, like Jerry"),
+    ("prompt_addendum", "Liz is on nights"),
+    ("custom_system_prompt", "You serve this family"),
+    ("vision_camera_url", "rtsp://10.0.0.9/live"),
+    ("weather_latitude", "-1.2921"),
+    ("weather_longitude", "36.8219"),
+];
+
+/// Whether the settings `body` hold what the household wrote and where it is: all of it or none.
+fn tells_all(body: &Value) -> bool {
+    let whole = body["user_name"] == "Jerry"
+        && body["assistant_personality"] == "Dry, like Jerry"
+        && body["prompt_addendum"] == "Liz is on nights"
+        && body["custom_system_prompt"] == "You serve this family"
+        && body["vision_camera_url"] == "rtsp://10.0.0.9/live"
+        && body["weather_latitude"] == -1.2921
+        && body["weather_longitude"] == 36.8219;
+    let blank = body["user_name"] == ""
+        && body["assistant_personality"] == ""
+        && body["prompt_addendum"] == ""
+        && body["custom_system_prompt"].is_null()
+        && body["vision_camera_url"] == ""
+        && body["weather_latitude"] == 0.0
+        && body["weather_longitude"] == 0.0;
+    assert!(whole || blank, "half of it: {body}");
+    whole
+}
+
+async fn household_with_written_settings() -> Household {
+    let home = household().await;
+    for (key, value) in WRITTEN {
+        let settings = &home.state.settings_repo;
+        settings.set_key(key, value.into()).await.unwrap();
+    }
+    home
+}
+
+#[tokio::test]
+async fn a_visitors_settings_hold_nothing_the_household_wrote_and_not_where_it_is() {
+    let home = household_with_written_settings().await;
+    let read = |token: &'static str| {
+        let home = &home;
+        async move {
+            let uri = "/api/v1/settings";
+            let (status, body) = home.send(Method::GET, uri, token, None).await;
+            assert_eq!(status, StatusCode::OK, "{token}: {body}");
+            body
+        }
+    };
+    for (token, told) in [(JERRY, true), (LIZ, true), (ADA, false), (TABLET, false)] {
+        assert_eq!(tells_all(&read(token).await), told, "{token}");
+    }
+
+    // The pond's own screen, which is linked to nobody and is the main member's.
+    let mut request = Request::builder()
+        .uri("/api/v1/settings")
+        .header("Authorization", format!("Bearer {TABLET}"))
+        .body(Body::empty())
+        .unwrap();
+    let here = std::net::SocketAddr::from(([127, 0, 0, 1], 40_000));
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(here));
+    let answer = home.router.clone().oneshot(request).await.unwrap();
+    let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(tells_all(&serde_json::from_slice(&bytes).unwrap()));
+
+    only_jerry_stays(&home).await;
+    assert!(tells_all(&read(TABLET).await), "a home of one");
+}
+
+/// A client may send the whole page back, with every blank it was shown.
+#[tokio::test]
+async fn a_visitor_writes_none_of_the_blanks_they_were_shown_over_what_is_stored() {
+    let home = household_with_written_settings().await;
+    for token in [ADA, TABLET] {
+        let uri = "/api/v1/settings";
+        let (_, shown) = home.send(Method::GET, uri, token, None).await;
+        assert!(!tells_all(&shown), "{token}");
+        for blanks in [
+            shown,
+            json!({"custom_system_prompt": null, "prompt_addendum": ""}),
+        ] {
+            let (status, body) = home.send(Method::PUT, uri, token, Some(blanks)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token}: {body}");
+        }
+    }
+    let stored = home.state.settings_repo.get().await.unwrap();
+    assert!(tells_all(&serde_json::to_value(stored).unwrap()));
+}
+
+/// Neither the blanks a visitor is shown, which a member could save over their own words, nor the
+/// words themselves.
+#[tokio::test]
+async fn a_caller_the_pond_cannot_place_is_told_to_ask_again_for_what_the_household_wrote() {
+    let home = household_with_agents().await;
+    sqlx::query("ALTER TABLE profiles RENAME TO unreadable")
+        .execute(&home.state.db.system)
+        .await
+        .unwrap();
+    for uri in [
+        "/api/v1/settings",
+        "/api/v1/skills",
+        "/api/v1/recipes",
+        "/api/v1/agents/voice",
+        "/api/v1/agents/prefills",
+        "/api/v1/prompts",
+        "/api/v1/prompts/balanced",
+        "/api/v1/agent/extras",
+    ] {
+        let (status, body) = home.send(Method::GET, uri, LIZ, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {body}");
+        let told = body["error"].as_str().unwrap();
+        assert!(told.contains("try again"), "{uri}: {body}");
+    }
+    let (status, body) = names_an_agent(&home, LIZ, "clini").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains("saved agent"), "{body}");
+}
+
+// Agents, skills and long tasks
+
+/// What the household wrote over the `balanced` prompt, in one of its own, and as a note.
+const EDITED: &str = "Liz is on nights";
+
+/// The household's own agent, Liz's, and one Ada saved, a household skill, and prompts it edited.
+async fn household_with_agents() -> Household {
+    let home = household_with(|state| {
+        let pool = state.db.system.clone();
+        state.recipe_repo = Some(Arc::new(SqliteRecipeRepository::new(pool.clone())));
+        state.skill_repo = Some(Arc::new(SqliteSkillRepository::new(pool.clone())));
+        state.prompt_template_repo =
+            Some(Arc::new(SqlitePromptTemplateRepository::new(pool.clone())));
+        state.prompt_extra_repo = Some(Arc::new(SqlitePromptExtraRepository::new(pool)));
+    })
+    .await;
+    for (name, owner) in [
+        ("bins", None),
+        ("clinic", Some(home.liz.clone())),
+        ("guide", Some(home.ada.clone())),
+    ] {
+        let agent = AgentRecipe {
+            id: format!("r-{name}"),
+            name: name.into(),
+            description: format!("The {name} one"),
+            yaml: format!(
+                "title: {name}\ndescription: {name}\nprompt: words of {name}\n\
+                 giap_role:\n  tool_groups: []\n"
+            ),
+            active: true,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            owner_profile_id: owner,
+            template: None,
+        };
+        let repo = home.state.recipe_repo.as_ref().unwrap();
+        repo.upsert(&agent).await.unwrap();
+    }
+    let skill = UserSkill {
+        id: "k".into(),
+        name: "morning".into(),
+        description: "For the school run".into(),
+        icon: "bell".into(),
+        content: "The gate code is on the fridge".into(),
+        active: true,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let skills = home.state.skill_repo.as_ref().unwrap();
+    skills.create(&skill).await.unwrap();
+    let (concise, about_concise) = builtin_template_content("concise").unwrap();
+    for (name, content, description, is_customized) in [
+        ("balanced", EDITED, EDITED, true),
+        ("bedtime", EDITED, EDITED, true),
+        ("concise", concise, about_concise, false),
+    ] {
+        let template = PromptTemplate {
+            name: name.into(),
+            content: content.into(),
+            description: description.into(),
+            is_system: name != "bedtime",
+            is_customized,
+            factory_version: FACTORY_VERSION,
+            updated_at: String::new(),
+        };
+        let prompts = home.state.prompt_template_repo.as_ref().unwrap();
+        prompts.upsert(&template).await.unwrap();
+    }
+    let note = PromptExtra {
+        key: "quiet".into(),
+        instruction: EDITED.into(),
+        active: true,
+        sort_order: 3,
+        profile_id: None,
+    };
+    let notes = home.state.prompt_extra_repo.as_ref().unwrap();
+    notes.upsert(&note).await.unwrap();
+    home
+}
+
+/// What checking a draft that hands its work to the agent `name` answers.
+async fn names_an_agent(home: &Household, token: &str, name: &str) -> (StatusCode, Value) {
+    let yaml = format!(
+        "title: Draft\ndescription: d\nprompt: go\ngiap_role:\n  tool_groups: []\n  \
+         hooks:\n    after:\n      - hand_to: {name}\n"
+    );
+    let uri = "/api/v1/recipes/validate";
+    home.send(Method::POST, uri, token, Some(json!({"yaml": yaml})))
+        .await
+}
+
+/// The names in the list at `uri`, by the field `key` of each entry of `list`.
+fn names(list: &Value, key: &str) -> Vec<String> {
+    let mut names: Vec<String> = list
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|entry| entry[key].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_visitor_is_shown_and_runs_only_the_agents_they_saved() {
+    let home = household_with_agents().await;
+    let every = vec!["bins", "clinic", "guide"];
+    for (token, own) in [
+        (JERRY, every.clone()),
+        (LIZ, every.clone()),
+        (ADA, vec!["guide"]),
+        (TABLET, vec![]),
+    ] {
+        let (status, listed) = home.send(Method::GET, "/api/v1/recipes", token, None).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {listed}");
+        assert_eq!(names(&listed, "name"), own, "{token}");
+
+        let uri = "/api/v1/agents/prefills";
+        let (status, body) = home.send(Method::GET, uri, token, None).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {body}");
+        let mut kept = names(&body["agents"], "agent");
+        kept.retain(|name| every.contains(&name.as_str()));
+        assert_eq!(kept, own, "{token}");
+
+        for name in &every {
+            let uri = format!("/api/v1/recipes/{name}/run");
+            let ask = json!({"parameters": {}});
+            let (status, body) = home.send(Method::POST, &uri, token, Some(ask)).await;
+            match own.contains(name) {
+                true => assert_ne!(status, StatusCode::NOT_FOUND, "{token} {name}: {body}"),
+                false => {
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{token} {name}: {body}");
+                    assert!(!body.to_string().contains("words of"), "{body}");
+                }
+            }
+        }
+    }
+
+    only_jerry_stays(&home).await;
+    let (_, listed) = home
+        .send(Method::GET, "/api/v1/recipes", TABLET, None)
+        .await;
+    assert!(names(&listed, "name").contains(&"bins".to_string()));
+}
+
+#[tokio::test]
+async fn a_visitor_reads_what_a_skill_is_for_and_not_what_it_says() {
+    let home = household_with_agents().await;
+    for (token, content) in [
+        (JERRY, "The gate code is on the fridge"),
+        (LIZ, "The gate code is on the fridge"),
+        (ADA, ""),
+        (TABLET, ""),
+    ] {
+        let (status, listed) = home.send(Method::GET, "/api/v1/skills", token, None).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {listed}");
+        assert_eq!(listed[0]["name"], "morning", "{token}");
+        assert_eq!(listed[0]["description"], "For the school run", "{token}");
+        assert_eq!(listed[0]["content"], content, "{token}");
+    }
+}
+
+/// A client may send the whole skill back, once its member is one of the household.
+#[tokio::test]
+async fn a_skill_read_by_a_visitor_is_not_saved_back_blank() {
+    let home = household_with_agents().await;
+    let (_, listed) = home.send(Method::GET, "/api/v1/skills", ADA, None).await;
+    let shown = listed[0].clone();
+    let (status, body) = home
+        .send(Method::PUT, "/api/v1/skills/k", LIZ, Some(shown))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let skills = home.state.skill_repo.as_ref().unwrap();
+    let kept = skills.get("k").await.unwrap().unwrap();
+    assert_eq!(kept.content, "The gate code is on the fridge");
+}
+
+/// A near miss is answered with the name it is near, so it may only be one the caller is shown.
+#[tokio::test]
+async fn a_draft_checked_for_a_visitor_names_no_agent_they_cannot_see() {
+    let home = household_with_agents().await;
+    for token in [JERRY, LIZ] {
+        let (status, near) = names_an_agent(&home, token, "clini").await;
+        assert_eq!(status, StatusCode::OK, "{near}");
+        assert!(near.to_string().contains("`clinic`"), "{token}: {near}");
+        let (_, right) = names_an_agent(&home, token, "clinic").await;
+        assert!(!right.to_string().contains("no saved agent"), "{right}");
+    }
+    for token in [ADA, TABLET] {
+        let (status, near) = names_an_agent(&home, token, "clini").await;
+        assert_eq!(status, StatusCode::OK, "{near}");
+        assert!(!near.to_string().contains("clinic"), "{token}: {near}");
+        // A right guess reads as a wrong one does.
+        let (_, right) = names_an_agent(&home, token, "clinic").await;
+        let (_, wrong) = names_an_agent(&home, token, "zzzzzz").await;
+        assert_eq!(
+            right.to_string().replace("clinic", "zzzzzz"),
+            wrong.to_string(),
+            "{token}"
+        );
+    }
+    let (_, own) = names_an_agent(&home, ADA, "guide").await;
+    assert!(!own.to_string().contains("no saved agent"), "{own}");
+}
+
+/// An edited built-in still says it is edited, so nobody takes the shipped text for the one in use.
+#[tokio::test]
+async fn a_visitor_reads_the_prompts_and_notes_without_what_the_household_wrote() {
+    let home = household_with_agents().await;
+    let (balanced, about) = builtin_template_content("balanced").unwrap();
+    let (concise, _) = builtin_template_content("concise").unwrap();
+    for (token, told) in [(JERRY, true), (LIZ, true), (ADA, false), (TABLET, false)] {
+        let uri = "/api/v1/prompts";
+        let (status, listed) = home.send(Method::GET, uri, token, None).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {listed}");
+        assert_eq!(listed.to_string().contains(EDITED), told, "{token}");
+        let shown = |name: &str| {
+            let mut all = listed.as_array().unwrap().iter();
+            all.find(|t| t["name"] == name).unwrap().clone()
+        };
+        for (name, content, description) in [("balanced", balanced, about), ("bedtime", "", "")] {
+            let template = shown(name);
+            let want = if told {
+                (EDITED, EDITED)
+            } else {
+                (content, description)
+            };
+            assert_eq!(template["content"], want.0, "{token} {name}");
+            assert_eq!(template["description"], want.1, "{token} {name}");
+            assert_eq!(template["is_customized"], true, "{token} {name}");
+            assert_eq!(template["updated_at"] != "", told, "{token} {name}");
+            let uri = format!("/api/v1/prompts/{name}");
+            let (status, one) = home.send(Method::GET, &uri, token, None).await;
+            assert_eq!(status, StatusCode::OK, "{token}: {one}");
+            assert_eq!(one, template, "{token} {name}");
+        }
+        assert_eq!(shown("concise")["content"], concise, "{token}");
+        assert_ne!(shown("concise")["updated_at"], "", "{token}");
+
+        let uri = "/api/v1/agent/extras";
+        let (status, notes) = home.send(Method::GET, uri, token, None).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {notes}");
+        let words = if told { EDITED } else { "" };
+        assert_eq!(
+            notes,
+            json!([{"key": "quiet", "instruction": words, "active": true, "sort_order": 3}]),
+            "{token}"
+        );
+    }
+
+    only_jerry_stays(&home).await;
+    let (_, listed) = home
+        .send(Method::GET, "/api/v1/prompts", TABLET, None)
+        .await;
+    assert!(listed.to_string().contains(EDITED), "a home of one");
+}
+
+/// Shared with the household, which a guest is not one of.
+#[tokio::test]
+async fn a_guest_opens_and_lists_no_card_a_member_shared() {
+    let home = household().await;
+    let cards = "/api/v1/saved-items";
+    let mut ids = Vec::new();
+    for (token, title, collection) in [(LIZ, "Gate codes", "House"), (ADA, "Museum", "Trips")] {
+        let card = json!({
+            "kind": "note", "title": title, "body": "For later", "collection": collection,
+        });
+        let (status, kept) = home.send(Method::POST, cards, token, Some(card)).await;
+        assert_eq!(status, StatusCode::CREATED, "{kept}");
+        ids.push(kept["id"].as_str().unwrap().to_string());
+    }
+    let shared = format!("{cards}/{}", ids[0]);
+    let share = Some(json!({"shared": true}));
+    let (status, body) = home.send(Method::PATCH, &shared, LIZ, share).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (token, titles, collections, opens) in [
+        (JERRY, vec!["Gate codes"], vec!["House"], StatusCode::OK),
+        (LIZ, vec!["Gate codes"], vec!["House"], StatusCode::OK),
+        (ADA, vec!["Museum"], vec!["Trips"], StatusCode::NOT_FOUND),
+        (TABLET, vec![], vec![], StatusCode::FORBIDDEN),
+    ] {
+        let (status, listed) = home.send(Method::GET, cards, token, None).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {listed}");
+        assert_eq!(names(&listed, "title"), titles, "{token}");
+        let uri = format!("{cards}/collections");
+        let (status, listed) = home.send(Method::GET, &uri, token, None).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {listed}");
+        assert_eq!(names(&listed, "name"), collections, "{token}");
+        let (status, body) = home.send(Method::GET, &shared, token, None).await;
+        assert_eq!(status, opens, "{token}: {body}");
+    }
+    let watch = format!("{shared}/watch");
+    let (status, _) = home.send(Method::POST, &watch, ADA, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Work nobody owns is the household's. A visitor's own is theirs whoever else is told of it.
+#[tokio::test]
+async fn a_visitor_neither_lists_opens_nor_stops_the_households_long_tasks() {
+    let home = household().await;
+    let tasks = SqliteLongTaskRepository::new(home.state.db.system.clone());
+    let start = |scope: ProfileScope, goal: &str| {
+        let budget = LongTaskBudget::new(12, None).unwrap();
+        LongTask::start(scope, None, goal, None, budget, chrono::Utc::now()).unwrap()
+    };
+    let house = start(ProfileScope::Household, "plan the week");
+    let adas = start(ProfileScope::Owner(home.ada.clone()), "find a museum");
+    for task in [&house, &adas] {
+        tasks.create_task(task).await.unwrap();
+    }
+
+    for (token, goals) in [
+        (JERRY, vec!["plan the week"]),
+        (LIZ, vec!["plan the week"]),
+        (ADA, vec!["find a museum"]),
+        (TABLET, vec![]),
+    ] {
+        let uri = "/api/v1/long-tasks";
+        let (status, listed) = home.send(Method::GET, uri, token, None).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {listed}");
+        assert_eq!(names(&listed, "goal"), goals, "{token}");
+    }
+
+    let of_house = format!("/api/v1/long-tasks/{}", house.id());
+    for (token, refused) in [
+        (ADA, StatusCode::NOT_FOUND),
+        // Nobody's phone has no tasks at all, so it is told so before any is looked for.
+        (TABLET, StatusCode::FORBIDDEN),
+    ] {
+        for (method, uri) in [
+            (Method::GET, of_house.clone()),
+            (Method::GET, format!("{of_house}/report")),
+            (Method::POST, format!("{of_house}/cancel")),
+            (Method::POST, format!("{of_house}/extend")),
+        ] {
+            let (status, body) = home.send(method, &uri, token, None).await;
+            assert_eq!(status, refused, "{token} {uri}: {body}");
+        }
+    }
+    let (_, line) = home
+        .send(Method::GET, "/api/v1/long-tasks/queue", ADA, None)
+        .await;
+    assert!(!line.to_string().contains("plan the week"), "{line}");
+    let kept = tasks.get_task(house.id()).await.unwrap().unwrap();
+    assert!(!kept.state().is_terminal(), "still to be done");
+    let (status, body) = home.send(Method::GET, &of_house, LIZ, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A note for nobody in particular is the household's.
+#[tokio::test]
+async fn a_guest_neither_reads_nor_removes_the_households_notes() {
+    let home = household().await;
+    let notes = SqliteAgentNotes::new(home.state.db.system.clone());
+    for (id, owner) in [("house", None), ("adas", Some(home.ada.clone()))] {
+        let note = AgentNote {
+            id: id.into(),
+            profile_id: owner,
+            kind: NoteKind::Lesson,
+            text: format!("about {id}"),
+            created_at: chrono::Utc::now(),
+        };
+        notes.add(note).await.unwrap();
+    }
+    for (token, texts) in [
+        (LIZ, vec!["about house"]),
+        (JERRY, vec!["about house"]),
+        (ADA, vec!["about adas"]),
+    ] {
+        let (status, body) = home
+            .send(Method::GET, "/api/v1/me/notes", token, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{token}: {body}");
+        assert_eq!(names(&body["lessons"], "text"), texts, "{token}");
+    }
+    let uri = "/api/v1/me/notes/house";
+    let (status, _) = home.send(Method::DELETE, uri, ADA, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = home.send(Method::DELETE, uri, LIZ, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "it was left for a member");
 }
 
 /// Enrolled faces and voices say who lives here. A guest is told of their own and nobody else's.

@@ -3423,7 +3423,14 @@ impl GooseAdapter {
 
         // ── 4b. Upcoming schedules & vision runtime context ─────────────────
         if !turn_scope.excludes_everything() {
-            if let Some(sched_ctx) = pond_mcp_server::upcoming_schedules_context().await {
+            let reader = match (request.from_visitor, &turn_scope) {
+                (false, _) => pond_mcp_server::ScheduleReader::Household,
+                (true, ProfileScope::Owner(guest)) => {
+                    pond_mcp_server::ScheduleReader::Visitor(Some(guest))
+                }
+                (true, _) => pond_mcp_server::ScheduleReader::Visitor(None),
+            };
+            if let Some(sched_ctx) = pond_mcp_server::upcoming_schedules_context(reader).await {
                 dynamic_suffix_for_user_msg.push_str("\n\n");
                 dynamic_suffix_for_user_msg.push_str(&sched_ctx);
             }

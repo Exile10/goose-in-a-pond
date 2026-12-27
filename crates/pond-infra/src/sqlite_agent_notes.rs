@@ -8,6 +8,8 @@ use pond_core::shared::ports::agent_notes::AgentNotesRepository;
 use pond_core::user_data::domain::profile::ProfileScope;
 use sqlx::{Pool, Sqlite};
 
+use crate::notice_reach::is_a_guest;
+
 pub struct SqliteAgentNotes {
     pool: Pool<Sqlite>,
 }
@@ -21,6 +23,15 @@ impl SqliteAgentNotes {
 type Row = (String, Option<String>, String, String, String);
 
 const COLUMNS: &str = "id, profile_id, kind, text, created_at";
+
+/// The notes the member `member` (a SQL expression) reaches: their own, and the household's unless
+/// they are a guest now.
+fn reached_by(member: &str) -> String {
+    format!(
+        "(profile_id = {member} OR (profile_id IS NULL AND NOT {}))",
+        is_a_guest("", member)
+    )
+}
 
 fn note(row: Row) -> AgentNote {
     let (id, profile_id, kind, text, created_at) = row;
@@ -66,9 +77,9 @@ impl AgentNotesRepository for SqliteAgentNotes {
             }
             ProfileScope::Owner(id) => {
                 sqlx::query_as(&format!(
-                    "SELECT {COLUMNS} FROM agent_notes \
-                     WHERE kind = ? AND (profile_id = ? OR profile_id IS NULL) \
-                     ORDER BY created_at DESC, rowid DESC"
+                    "SELECT {COLUMNS} FROM agent_notes WHERE kind = ?1 AND {} \
+                     ORDER BY created_at DESC, rowid DESC",
+                    reached_by("?2")
                 ))
                 .bind(kind.as_str())
                 .bind(id)
@@ -99,9 +110,10 @@ impl AgentNotesRepository for SqliteAgentNotes {
                 .execute(&self.pool)
                 .await?
                 .rows_affected(),
-            ProfileScope::Owner(owner) => sqlx::query(
-                "DELETE FROM agent_notes WHERE id = ? AND (profile_id = ? OR profile_id IS NULL)",
-            )
+            ProfileScope::Owner(owner) => sqlx::query(&format!(
+                "DELETE FROM agent_notes WHERE id = ?1 AND {}",
+                reached_by("?2")
+            ))
             .bind(id)
             .bind(owner)
             .execute(&self.pool)
@@ -208,6 +220,29 @@ mod tests {
             .remove("liz-1", &ProfileScope::Household)
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_guest_reads_and_removes_their_own_notes_and_none_of_the_households() {
+        use crate::notice_reach::fixtures::set_role;
+        let (store, _tmp) = store().await;
+        for note in [
+            a_note("liz-1", Some("liz"), NoteKind::Lesson, 1),
+            a_note("house-1", None, NoteKind::Lesson, 2),
+        ] {
+            store.add(note).await.unwrap();
+        }
+        let liz = ProfileScope::Owner("liz".into());
+        let reads = || async { ids(store.list(&liz, NoteKind::Lesson).await.unwrap()) };
+
+        set_role(&store.pool, "liz", "guest").await;
+        assert_eq!(reads().await, ["liz-1"]);
+        assert!(!store.remove("house-1", &liz).await.unwrap());
+        assert!(store.remove("liz-1", &liz).await.unwrap());
+
+        set_role(&store.pool, "liz", "member").await;
+        assert_eq!(reads().await, ["house-1"], "it was left as it was");
+        assert!(store.remove("house-1", &liz).await.unwrap());
     }
 
     #[tokio::test]

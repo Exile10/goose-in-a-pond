@@ -85,13 +85,20 @@ async fn what_a_member_makes_carries_their_name() {
         let (status, made) = home.send(Method::POST, &uri, LIZ, Some(body)).await;
         assert_eq!(status, StatusCode::CREATED, "{made}");
         assert_eq!(made["made_by"], json!(home.liz), "{made}");
-        // Everyone sees whose it is.
-        let (status, listed) = home.send(Method::GET, &uri, ADA, None).await;
-        assert_eq!(status, StatusCode::OK);
-        let id = &made["id"];
-        let listed = listed.as_array().unwrap();
-        let shown = listed.iter().find(|s| &s["id"] == id).unwrap();
-        assert_eq!(shown["made_by"], json!(home.liz), "{shown}");
+        // Everyone who lives here sees whose it is.
+        for (token, whose) in [
+            (JERRY, json!(home.liz)),
+            (LIZ, json!(home.liz)),
+            (ADA, Value::Null),
+            (TABLET, Value::Null),
+        ] {
+            let (status, listed) = home.send(Method::GET, &uri, token, None).await;
+            assert_eq!(status, StatusCode::OK);
+            let id = &made["id"];
+            let listed = listed.as_array().unwrap();
+            let shown = listed.iter().find(|s| &s["id"] == id).unwrap();
+            assert_eq!(shown["made_by"], whose, "{token}: {shown}");
+        }
     }
     assert_eq!(
         stored(&scheduler, "s").await.made_by.as_deref(),
@@ -317,6 +324,110 @@ async fn when_a_rule_fired_is_told_only_to_those_who_live_here() {
     }
 }
 
+/// The household's own briefs, routines and rules hold what it wrote, a member's name or a webhook's
+/// key; a visitor sees that there is one, when, and whether it is paused.
+#[tokio::test]
+async fn a_visitor_reads_no_words_of_a_schedule_they_did_not_make() {
+    let (home, scheduler, _dir) = home().await;
+    let says = |id: &str, maker: Option<&String>, kind: Value| CreateScheduleRequest {
+        id: id.into(),
+        label: format!("The {id}"),
+        cron: "0 0 7 * * *".into(),
+        fire_at: None,
+        once: false,
+        timezone: "UTC".into(),
+        kind: serde_json::from_value(kind).unwrap(),
+        ask_if_missed: false,
+        made_by: maker.cloned(),
+    };
+    let actions = json!([
+        {"type": "notify", "title": "house secret", "body": "house secret"},
+        {"type": "device_power", "device_id": "lamp", "on": true},
+    ]);
+    let source = json!({"kind": "sensor", "device_id": "door", "signal": "contact"});
+    for (id, maker, kind) in [
+        (
+            "brief",
+            Some(&home.liz),
+            json!({"type": "agent_prompt", "prompt": "house secret"}),
+        ),
+        (
+            "hook",
+            None,
+            json!({"type": "webhook", "webhook_url": "https://hook.test/house secret"}),
+        ),
+        (
+            "routine",
+            Some(&home.jerry),
+            json!({"type": "routine", "actions": actions}),
+        ),
+        (
+            "rule",
+            Some(&home.liz),
+            json!({"type": "sensor_trigger", "source": source, "actions": actions}),
+        ),
+        // Made while she was a member.
+        (
+            "adas",
+            Some(&home.ada),
+            json!({"type": "agent_prompt", "prompt": "her own words"}),
+        ),
+    ] {
+        scheduler.create_task(says(id, maker, kind)).await.unwrap();
+    }
+    scheduler.pause_task("hook").await.unwrap();
+
+    let lists = [
+        "/api/v1/schedules",
+        "/api/v1/schedules/upcoming",
+        "/api/v1/rules",
+        "/api/v1/rules/rule",
+    ];
+    for uri in lists {
+        for token in [JERRY, LIZ] {
+            let (status, body) = home.send(Method::GET, uri, token, None).await;
+            assert_eq!(status, StatusCode::OK, "{token} {uri}: {body}");
+            assert!(
+                body.to_string().contains("house secret"),
+                "{token} {uri}: {body}"
+            );
+        }
+        for token in [ADA, TABLET] {
+            let (status, body) = home.send(Method::GET, uri, token, None).await;
+            assert_eq!(status, StatusCode::OK, "{token} {uri}: {body}");
+            let text = body.to_string();
+            assert!(!text.contains("house secret"), "{token} {uri}: {text}");
+            for member in [&home.jerry, &home.liz] {
+                assert!(!text.contains(member.as_str()), "{token} {uri}: {text}");
+            }
+        }
+    }
+
+    for (token, own) in [(ADA, "her own words"), (TABLET, "")] {
+        let (_, listed) = home
+            .send(Method::GET, "/api/v1/schedules", token, None)
+            .await;
+        let listed = listed.as_array().unwrap();
+        assert_eq!(listed.len(), 5, "{token}: every one is still listed");
+        let of = |id: &str| listed.iter().find(|s| s["id"] == id).unwrap();
+        assert_eq!(of("brief")["label"], "The brief");
+        assert_eq!(of("brief")["cron"], "0 0 7 * * *");
+        assert_eq!(of("hook")["paused"], true);
+        assert_eq!(of("adas")["kind"]["prompt"], own, "{token}");
+    }
+
+    // In a home of one, a phone linked to nobody is that person's.
+    for member in [&home.liz, &home.ada] {
+        let uri = format!("/api/v1/profiles/{member}");
+        let (status, body) = home.send(Method::DELETE, &uri, JERRY, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (_, listed) = home
+        .send(Method::GET, "/api/v1/schedules", TABLET, None)
+        .await;
+    assert!(listed.to_string().contains("house secret"), "{listed}");
+}
+
 #[tokio::test]
 async fn a_member_sets_a_private_reminder_only_for_themselves() {
     let (home, scheduler, _dir) = home().await;
@@ -361,6 +472,58 @@ async fn a_member_sets_a_private_reminder_only_for_themselves() {
         .send(Method::DELETE, "/api/v1/schedules/mine", JERRY, None)
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// A client sends every action back with an edit, blanks and all, once its member is no guest.
+#[tokio::test]
+async fn a_routine_read_by_a_visitor_is_not_saved_back_blank() {
+    let (home, scheduler, _dir) = home().await;
+    let routine = json!({
+        "id": "s", "name": "Evening", "cron": "0 0 19 * * *",
+        "kind": {"type": "routine", "actions": [
+            {"type": "device_power", "device_id": "porch", "on": true},
+            {"type": "notify", "title": "Gate", "body": "Lock it"},
+        ]},
+    });
+    let uri = "/api/v1/schedules";
+    let (status, made) = home.send(Method::POST, uri, LIZ, Some(routine)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let (_, listed) = home.send(Method::GET, uri, ADA, None).await;
+    let shown = &listed[0]["kind"];
+    assert_eq!(shown["actions"][1]["title"], "", "{listed}");
+
+    let edit = json!({"kind": shown});
+    let (status, answer) = home
+        .send(Method::PUT, "/api/v1/schedules/s", LIZ, Some(edit))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("title"));
+    assert_eq!(json!(stored(&scheduler, "s").await.kind), made["kind"]);
+}
+
+#[tokio::test]
+async fn a_caller_the_pond_cannot_place_is_told_to_ask_again_for_the_schedules() {
+    let (home, _scheduler, _dir) = home().await;
+    for (kind, body) in [("schedules", brief("s")), ("rules", rule("r"))] {
+        let uri = format!("/api/v1/{kind}");
+        let (status, made) = home.send(Method::POST, &uri, LIZ, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+    }
+    sqlx::query("ALTER TABLE profiles RENAME TO unreadable")
+        .execute(&home.state.db.system)
+        .await
+        .unwrap();
+    for uri in [
+        "/api/v1/schedules",
+        "/api/v1/schedules/upcoming",
+        "/api/v1/rules",
+        "/api/v1/rules/r",
+    ] {
+        let (status, body) = home.send(Method::GET, uri, LIZ, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {body}");
+        let told = body["error"].as_str().unwrap();
+        assert!(told.contains("try again"), "{uri}: {body}");
+    }
 }
 
 #[tokio::test]

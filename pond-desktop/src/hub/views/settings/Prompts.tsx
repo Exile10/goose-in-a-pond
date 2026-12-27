@@ -4,8 +4,10 @@ import { HubIco } from "../../primitives/HubIco";
 import { DetailShell } from "./DetailShell";
 import { Card, Chip } from "./controls";
 import { api } from "../../../api/PondApiClient";
-import { promptTemplateIsOutdated } from "../../../api/types";
+import { promptTemplateIsKept, promptTemplateIsOutdated } from "../../../api/types";
 import type { PromptTemplate } from "../../../api/types";
+import { useViewer } from "../../../hooks/useViewer";
+import i18n from "../../../i18n";
 
 const CPU_PATH =
   "M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3";
@@ -119,6 +121,11 @@ interface PromptsDetailProps {
 }
 
 export function PromptsDetail({ go }: PromptsDetailProps) {
+  const { turn } = useViewer();
+  return <PromptsPage key={turn} go={go} />;
+}
+
+function PromptsPage({ go }: PromptsDetailProps) {
   const [prompts, setPrompts]   = useState<PromptTemplate[]>([]);
   const [active, setActive]     = useState<string>("");
   const [bodies, setBodies]     = useState<Record<string, string>>({});
@@ -247,6 +254,7 @@ export function PromptsDetail({ go }: PromptsDetailProps) {
   const outdated = activeTemplate
     ? promptTemplateIsOutdated(activeTemplate)
     : false;
+  const kept = !loading && activeTemplate !== undefined && promptTemplateIsKept(activeTemplate);
 
   return (
     <DetailShell
@@ -347,82 +355,88 @@ export function PromptsDetail({ go }: PromptsDetailProps) {
 
       {/* System prompt editor */}
       <Card title="System prompt">
-        {loading ? (
-          <div style={{ padding: "4px 0 8px" }}>
-            <SkeletonTextarea />
-          </div>
+        {kept ? (
+          <p className="srow__sub">{i18n.t("viewer.notShown")}</p>
         ) : (
-          <textarea
-            className="prompt-ta"
-            value={body}
-            onChange={(e) =>
-              setBodies((prev) => ({ ...prev, [active]: e.target.value }))
-            }
-            rows={7}
-            aria-label="System prompt editor"
-            spellCheck={false}
-            disabled={isBusy}
-            style={{ opacity: isBusy ? 0.6 : 1, transition: "opacity 150ms" }}
-          />
-        )}
-        {outdated && (
-          <div className="prompt-outdated" role="status">
-            <span>
-              A newer built-in version of this prompt has shipped since you
-              edited it. Your version is kept — Reset adopts the new one and
-              discards your changes.
-            </span>
-          </div>
-        )}
-        <div className="prompt-foot">
-          <span className="prompt-foot__tok">
-            <HubIco d={CPU_PATH} size={13} color="var(--color-text-tertiary)" />
-            ~{tokens.toLocaleString()} tokens
-            {dirty && !loading && (
-              <span
-                style={{
-                  marginLeft: 6,
-                  fontSize: 11,
-                  fontWeight: 600,
-                  color: "#d97706",
-                  background: "#fef3c7",
-                  border: "1px solid #fde68a",
-                  borderRadius: 4,
-                  padding: "1px 5px",
-                }}
-              >
-                Unsaved
-              </span>
+          <>
+            {loading ? (
+              <div style={{ padding: "4px 0 8px" }}>
+                <SkeletonTextarea />
+              </div>
+            ) : (
+              <textarea
+                className="prompt-ta"
+                value={body}
+                onChange={(e) =>
+                  setBodies((prev) => ({ ...prev, [active]: e.target.value }))
+                }
+                rows={7}
+                aria-label="System prompt editor"
+                spellCheck={false}
+                disabled={isBusy}
+                style={{ opacity: isBusy ? 0.6 : 1, transition: "opacity 150ms" }}
+              />
             )}
-          </span>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button
-              className="ghost-btn"
-              type="button"
-              disabled={isBusy || loading}
-              onClick={handleReset}
-              aria-label="Reset prompt to default"
-            >
-              {resetting ? (
-                <Loader2 size={12} style={{ animation: "spin 1s linear infinite" }} />
-              ) : null}
-              {resetting ? "Resetting…" : "Reset"}
-            </button>
-            <button
-              className="primary-btn"
-              type="button"
-              style={{ padding: "9px 16px" }}
-              disabled={isBusy || loading || !dirty}
-              onClick={handleSave}
-              aria-label="Save prompt"
-            >
-              {saving ? (
-                <Loader2 size={12} color="#fff" style={{ animation: "spin 1s linear infinite" }} />
-              ) : null}
-              {saving ? "Saving…" : "Save"}
-            </button>
-          </div>
-        </div>
+            {outdated && (
+              <div className="prompt-outdated" role="status">
+                <span>
+                  A newer built-in version of this prompt has shipped since you
+                  edited it. Your version is kept — Reset adopts the new one and
+                  discards your changes.
+                </span>
+              </div>
+            )}
+            <div className="prompt-foot">
+              <span className="prompt-foot__tok">
+                <HubIco d={CPU_PATH} size={13} color="var(--color-text-tertiary)" />
+                ~{tokens.toLocaleString()} tokens
+                {dirty && !loading && (
+                  <span
+                    style={{
+                      marginLeft: 6,
+                      fontSize: 11,
+                      fontWeight: 600,
+                      color: "#d97706",
+                      background: "#fef3c7",
+                      border: "1px solid #fde68a",
+                      borderRadius: 4,
+                      padding: "1px 5px",
+                    }}
+                  >
+                    Unsaved
+                  </span>
+                )}
+              </span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  className="ghost-btn"
+                  type="button"
+                  disabled={isBusy || loading}
+                  onClick={handleReset}
+                  aria-label="Reset prompt to default"
+                >
+                  {resetting ? (
+                    <Loader2 size={12} style={{ animation: "spin 1s linear infinite" }} />
+                  ) : null}
+                  {resetting ? "Resetting…" : "Reset"}
+                </button>
+                <button
+                  className="primary-btn"
+                  type="button"
+                  style={{ padding: "9px 16px" }}
+                  disabled={isBusy || loading || !dirty}
+                  onClick={handleSave}
+                  aria-label="Save prompt"
+                >
+                  {saving ? (
+                    <Loader2 size={12} color="#fff" style={{ animation: "spin 1s linear infinite" }} />
+                  ) : null}
+                  {saving ? "Saving…" : "Save"}
+                </button>
+              </div>
+            </div>
+          </>
+        )}
       </Card>
 
       {/* Variables reference */}

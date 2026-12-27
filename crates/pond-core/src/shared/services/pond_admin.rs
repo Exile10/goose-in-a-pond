@@ -15,7 +15,7 @@ use crate::shared::domain::pond_admin::{
 };
 use crate::shared::ports::long_task::{LongTaskOwnerFilter, LongTaskRepository};
 use crate::shared::ports::pond_admin::PondAdministrator;
-use crate::shared::services::long_task_queue::reaches;
+use crate::shared::services::long_task_queue::{reaches, Viewer};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DirectoryListing {
@@ -145,9 +145,14 @@ impl PondAdminService {
             .tasks
             .list_tasks(LongTaskOwnerFilter::Everyone, true)
             .await?;
+        // `pond-api` gives a visitor no administrator's card.
+        let viewer = Viewer {
+            member: Some(member),
+            visitor: false,
+        };
         let mut out = Vec::with_capacity(tasks.len());
         for task in tasks {
-            let own = reaches(Some(member), &task);
+            let own = reaches(viewer, &task);
             let artifacts = self.tasks.list_artifacts(task.id()).await?;
             out.push(AdminTask {
                 id: task.id().to_string(),

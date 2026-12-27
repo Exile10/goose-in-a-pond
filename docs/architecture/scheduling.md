@@ -237,6 +237,11 @@ field, and for a timer, so whoever hears one can stop it.
   maker is a guest now, or cannot be read, is a visitor's turn: it reads no camera event and no sensor
   history (`RunReach`), and nor does a guest's own reminder. What a run said is read by those who live here
   and by its maker.
+- **Read**: everyone paired sees that a schedule is there, its name, its time and whether it is paused. A
+  visitor (a guest, or a phone linked to nobody in a home of several) reads no words of one they did not
+  make, nor whose it is or when it last ran: `Schedule::withhold_words`, over REST, in `list_schedules`
+  and in the list of what is coming up that a chat turn is given. `schedule_action` finds one for them by no
+  more than that. Over REST a caller whose role cannot be read is answered 503, not taken for a visitor.
 - **In chat**, someone Goose cannot tell apart (a voice nobody recognised, a phone linked to nobody)
   may still make a schedule and change one with no maker: it may well be a member. Anyone at all
   stops a timer.

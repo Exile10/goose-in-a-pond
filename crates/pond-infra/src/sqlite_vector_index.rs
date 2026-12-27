@@ -362,9 +362,13 @@ fn scope_sql(corpus: Corpus, scope: &ProfileScope) -> (String, Option<String>) {
         (_, ProfileScope::Guest) => ("AND 1 = 0".into(), None),
         (Corpus::Context, ProfileScope::Household) => (format!("AND NOT {}", guests_home()), None),
         (_, ProfileScope::Household) => (String::new(), None),
+        // Like `sqlite_memory::scope_sql`: an unattributed memory is the household's, so no guest's.
         (Corpus::Memory, ProfileScope::Owner(id)) => (
-            // Like `sqlite_memory::scope_sql`: unattributed memories are shared household context.
-            "AND (s.profile_id = ? OR s.profile_id IS NULL)".into(),
+            format!(
+                "AND EXISTS (SELECT 1 FROM (SELECT ? AS id) me \
+                 WHERE s.profile_id = me.id OR (s.profile_id IS NULL AND NOT {}))",
+                is_a_guest("sys.", "me.id"),
+            ),
             Some(id.clone()),
         ),
         (Corpus::Context, ProfileScope::Owner(id)) => {
@@ -393,13 +397,17 @@ fn scope_sql(corpus: Corpus, scope: &ProfileScope) -> (String, Option<String>) {
             ),
             Some(id.clone()),
         ),
+        // What a member shared, and the household's own reports, are not a guest's.
+        (Corpus::Personal | Corpus::Report, ProfileScope::Owner(id)) => (
+            format!(
+                "AND EXISTS (SELECT 1 FROM (SELECT ? AS id) me \
+                 WHERE s.profile_id = me.id OR (s.shared = 1 AND NOT {}))",
+                is_a_guest("sys.", "me.id"),
+            ),
+            Some(id.clone()),
+        ),
         (
-            Corpus::Personal
-            | Corpus::Message
-            | Corpus::Digest
-            | Corpus::Story
-            | Corpus::Report
-            | Corpus::Idea,
+            Corpus::Message | Corpus::Digest | Corpus::Story | Corpus::Idea,
             ProfileScope::Owner(id),
         ) => (
             "AND (s.profile_id = ? OR s.shared = 1)".into(),
@@ -1314,7 +1322,7 @@ mod tests {
         // Household is unrestricted, and an owner is restricted with a bind.
         assert_eq!(scope_sql(Corpus::Memory, &ProfileScope::Household).0, "");
         let (pred, bind) = scope_sql(Corpus::Memory, &ProfileScope::Owner("jerry".into()));
-        assert!(pred.contains("profile_id = ?"), "got: {pred}");
+        assert!(pred.contains("s.profile_id = me.id"), "got: {pred}");
         assert_eq!(bind.as_deref(), Some("jerry"));
     }
 
@@ -1358,6 +1366,22 @@ mod tests {
             "an owner must see their own rows and unattributed household ones, \
              and never another member's"
         );
+
+        sqlx::query("UPDATE profiles SET role = 'guest' WHERE id = 'jerry'")
+            .execute(&db.system)
+            .await
+            .unwrap();
+        let visiting = index
+            .search(
+                &[1.0, 0.0],
+                "nomic-embed-text-v1.5",
+                &ProfileScope::Owner("jerry".into()),
+                10,
+            )
+            .await
+            .unwrap();
+        let ids: Vec<&str> = visiting.iter().map(|h| h.row_id.as_str()).collect();
+        assert_eq!(ids, vec!["mine"], "a guest was handed a shared memory");
     }
 }
 
@@ -2043,6 +2067,64 @@ mod write_through_tests {
             assert_eq!(ids, expected, "{role}");
             let plain = index.search(&[1.0, 0.0], model, &mum, 10).await.unwrap();
             assert_eq!(plain.len(), expected.len(), "{role}");
+        }
+    }
+
+    /// What nobody owns is the household's, and so is what a member shared with it.
+    #[tokio::test]
+    async fn a_guest_recalls_no_household_report_and_nothing_a_member_shared() {
+        let tmp = TempDir::new().unwrap();
+        let db = crate::db::Database::init(tmp.path()).await.unwrap();
+        let index = SqliteVectorIndex::new(db.vectors.clone());
+        household_with_everything(&db.system).await;
+        for statement in [
+            "INSERT INTO long_tasks (id, owner_profile_id, scope, goal, state, max_steps, \
+             created_at, updated_at) VALUES \
+             ('house', NULL, 'household', 'Plan the week', 'completed', 5, '2026-11-01', \
+              '2026-11-01'), \
+             ('mums', 'mum', 'owner', 'Find a clinic', 'completed', 5, '2026-11-01', '2026-11-01')",
+            "INSERT INTO long_task_artifacts (id, task_id, kind, title, summary, body, tokens, \
+             created_at) VALUES \
+             ('house-report', 'house', 'findings', 'The week', 'Away on Friday.', 'All of it.', \
+              10, '2026-11-01'), \
+             ('mums-report', 'mums', 'findings', 'Clinics', 'Two are open.', 'Both of them.', \
+              10, '2026-11-01')",
+            "INSERT INTO saved_items (id, profile_id, kind, title, fields, body, shared, \
+             created_at, updated_at) VALUES \
+             ('codes', 'jerry', 'note', 'Gate codes', '{}', 'For the house.', 1, '2026-11-01', \
+              '2026-11-01')",
+        ] {
+            sqlx::query(statement).execute(&db.system).await.unwrap();
+        }
+        index_everything(&index).await;
+
+        let mum = ProfileScope::Owner("mum".into());
+        let own = [
+            "personal:saved:recipe",
+            "personal:saved:gift",
+            "report:mums-report",
+        ];
+        let households = ["personal:saved:codes", "report:house-report"];
+        for (role, reads) in [("member", true), ("guest", false), ("member", true)] {
+            sqlx::query("UPDATE profiles SET role = ? WHERE id = 'mum'")
+                .bind(role)
+                .execute(&db.system)
+                .await
+                .unwrap();
+            let ids = found(&index, &mum, &Exclusions::default()).await;
+            for id in own {
+                assert!(ids.contains(&id.to_string()), "{role} {id}: {ids:?}");
+            }
+            for id in households {
+                assert_eq!(ids.contains(&id.to_string()), reads, "{role} {id}: {ids:?}");
+            }
+        }
+        let jerry = ProfileScope::Owner("jerry".into());
+        for (scope, who) in [(jerry, "a member"), (ProfileScope::Household, "the home")] {
+            let ids = found(&index, &scope, &Exclusions::default()).await;
+            for id in households {
+                assert!(ids.contains(&id.to_string()), "{who} {id}: {ids:?}");
+            }
         }
     }
 

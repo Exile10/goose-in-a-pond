@@ -352,9 +352,10 @@ async fn a_guest_connects_and_disconnects_nothing_the_whole_home_shares() {
     }
 }
 
-/// The address of a camera can carry its login, which would let a guest open it themselves.
+/// The address of a camera can carry its login, which would let a guest open it themselves; the
+/// address alone says where on the network it is.
 #[tokio::test]
-async fn a_guest_reads_a_cameras_address_without_its_login() {
+async fn a_guest_reads_no_camera_address_and_a_form_keeps_its_login() {
     const STORED: &str = "rtsp://user:pass@10.0.0.9/live";
     const SHOWN: &str = "rtsp://***@10.0.0.9/live";
     let h = household().await;
@@ -364,34 +365,11 @@ async fn a_guest_reads_a_cameras_address_without_its_login() {
         .await
         .unwrap();
 
-    for (token, address) in [
-        (JERRY, STORED),
-        (LIZ, STORED),
-        (ADA, SHOWN),
-        (TABLET, SHOWN),
-    ] {
+    for (token, address) in [(JERRY, STORED), (LIZ, STORED), (ADA, ""), (TABLET, "")] {
         let (status, body) = h.send(Method::GET, "/api/v1/settings", token, None).await;
         assert_eq!(status, StatusCode::OK, "{token}: {body}");
         assert_eq!(body["vision_camera_url"], address, "{token}");
     }
-
-    // Some cameras take their login as settings.
-    settings
-        .set_key(
-            "vision_camera_url",
-            "http://10.0.0.9/v?usr=ann&channel=2".into(),
-        )
-        .await
-        .unwrap();
-    let (_, body) = h.send(Method::GET, "/api/v1/settings", ADA, None).await;
-    assert_eq!(
-        body["vision_camera_url"],
-        "http://10.0.0.9/v?usr=***&channel=2"
-    );
-    settings
-        .set_key("vision_camera_url", STORED.into())
-        .await
-        .unwrap();
 
     // A form that was shown the short address sends it back with the rest of the page.
     for (sent, kept) in [

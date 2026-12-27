@@ -25,6 +25,7 @@ import {
   type ContextItem,
   type ContextSource,
   type Device,
+  type DeviceSelf,
   type DiskUsage,
   type DownloadControlResult,
   type DownloadEntry,
@@ -750,6 +751,11 @@ export class PondApiClient {
       (r) =>
         Array.isArray(r) ? r : ((r as { devices: Device[] }).devices ?? []),
     );
+  }
+
+  /** 404 for a caller that is no paired device, such as the pond's own screen. */
+  deviceSelf(): Promise<DeviceSelf> {
+    return this.get("/api/v1/devices/self");
   }
 
   registerDevice(req: {

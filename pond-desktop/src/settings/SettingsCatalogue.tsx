@@ -33,6 +33,7 @@ import { modelLabel, rolesFor } from "../sections/models/modelsView";
 import { diffSettings, foldServerState } from "./state";
 import { parseText, summariseRetitle, textValue } from "./catalogueView";
 import { ErrorBanner, SkeletonList } from "../components/shared";
+import { keptLine, useViewer, type Viewer } from "../hooks/useViewer";
 import { FactoryResetModal } from "./FactoryResetModal";
 import {
   CATALOGUE,
@@ -287,6 +288,7 @@ function EntryRow({
   onChange,
   extra,
   dev = false,
+  kept = null,
 }: {
   entry: Entry;
   value: unknown;
@@ -296,6 +298,8 @@ function EntryRow({
   extra?: React.ReactNode;
   /** Developer view: reveals field names, types and the consumer marks. */
   dev?: boolean;
+  /** What to say in place of a value the pond did not send, or may not have sent, to this browser. */
+  kept?: string | null;
 }) {
   // A control nothing reads is not offered: it would be a decision that changes nothing.
   const inert = entry.consumer === "none";
@@ -363,7 +367,13 @@ function EntryRow({
         )}
       </div>
 
-      {control.kind !== "radio" && (
+      {kept && (
+        <div className="scat__ctl">
+          <span className="muted">{kept}</span>
+        </div>
+      )}
+
+      {!kept && control.kind !== "radio" && (
         <div className="scat__ctl">
           {control.kind === "toggle" && (
             <span
@@ -494,9 +504,12 @@ function EntryRow({
 
 // ─── Page ─────────────────────────────────────────────────────────────────
 
-export function SettingsCatalogueView({
-  onBack,
-}: { onBack?: () => void } = {}) {
+export function SettingsCatalogueView({ onBack }: { onBack?: () => void } = {}) {
+  const { viewer, turn } = useViewer();
+  return <SettingsCataloguePage key={turn} viewer={viewer} onBack={onBack} />;
+}
+
+function SettingsCataloguePage({ viewer, onBack }: { viewer: Viewer | null; onBack?: () => void }) {
   const [settings, setSettings] = useState<Partial<Settings>>({});
   const [baseline, setBaseline] = useState<Partial<Settings>>({});
   const [models, setModels] = useState<ModelEntry[] | null>(null);
@@ -1009,7 +1022,7 @@ export function SettingsCatalogueView({
         </p>
       )}
 
-      {loading ? (
+      {loading || viewer === null ? (
         <SkeletonList rows={8} />
       ) : (
         <>
@@ -1348,6 +1361,7 @@ export function SettingsCatalogueView({
                           onChange={patch}
                           extra={extraFor(e)}
                           dev={dev}
+                          kept={e.membersOnly && !baseline[e.key] ? keptLine(viewer) : null}
                         />
                       ))}
                     </section>

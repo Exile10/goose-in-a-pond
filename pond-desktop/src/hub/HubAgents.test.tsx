@@ -76,6 +76,7 @@ const MORNING_COPY: AgentRecipe = {
 
 function stubPond(recipes: AgentRecipe[], suggestions: AgentSuggestion[] = []) {
   vi.spyOn(api, "listRecipes").mockResolvedValue(recipes);
+  vi.spyOn(api, "deviceSelf").mockResolvedValue({ device_id: "d1", profile: null, role: "owner" });
   vi.spyOn(api, "listExtensions").mockResolvedValue({ extensions: [] });
   vi.spyOn(api, "listProfiles").mockResolvedValue({
     profiles: [

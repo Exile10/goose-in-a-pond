@@ -86,17 +86,19 @@ impl Geocoder {
             url.push_str(&format!("&countryCode={}", urlencoding::encode(code)));
         }
 
-        tracing::debug!("geocoding: {url}");
+        tracing::debug!(count, "geocoding a place name");
 
         let resp = crate::traced_send(self.client.get(&url).timeout(Duration::from_secs(5)), &url)
             .await
             .context("geocoding request failed")?
             .error_for_status()
+            .map_err(reqwest::Error::without_url)
             .context("geocoding API returned error status")?;
 
         let geo: GeoResponse = resp
             .json()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("failed to parse geocoding response")?;
 
         Ok(geo

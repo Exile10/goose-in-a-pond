@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/PondApiClient";
 import { PageHeader, useConfirm } from "../components/shared";
+import { keptLine, useViewer, type Viewer } from "../hooks/useViewer";
 import type { UserSkill } from "../api/types";
 
 // ── Icon set — a small curated palette, one lucide icon per skill kind ──
@@ -54,6 +55,11 @@ function SkillIcon({ icon, name, size = 16 }: { icon: string; name?: string; siz
 }
 
 export function Skills() {
+  const { viewer, turn } = useViewer();
+  return <SkillsPage key={turn} viewer={viewer} />;
+}
+
+function SkillsPage({ viewer }: { viewer: Viewer | null }) {
   const confirm = useConfirm();
   const [skills, setSkills] = useState<UserSkill[]>([]);
   const [loading, setLoading] = useState(true);
@@ -66,6 +72,8 @@ export function Skills() {
   const [showForm, setShowForm] = useState(false);
   const [editingSkill, setEditingSkill] = useState<UserSkill | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The pond sends a visitor every skill with its instructions blank.
+  const contentKept = editingSkill && !editingSkill.content ? keptLine(viewer) : null;
 
   function load() {
     setLoading(true);
@@ -197,15 +205,24 @@ export function Skills() {
                   </button>
                 ))}
               </div>
-              <label htmlFor="skill-content" className="ext-form-label">Instructions</label>
-              <textarea
-                id="skill-content"
-                className="skills-form__textarea"
-                placeholder="The full instructions Pond follows once this skill activates..."
-                value={content}
-                onChange={(e) => setContent(e.target.value)}
-                rows={4}
-              />
+              {contentKept ? (
+                <>
+                  <span className="ext-form-label">Instructions</span>
+                  <p className="muted-12">{contentKept}</p>
+                </>
+              ) : (
+                <>
+                  <label htmlFor="skill-content" className="ext-form-label">Instructions</label>
+                  <textarea
+                    id="skill-content"
+                    className="skills-form__textarea"
+                    placeholder="The full instructions Pond follows once this skill activates..."
+                    value={content}
+                    onChange={(e) => setContent(e.target.value)}
+                    rows={4}
+                  />
+                </>
+              )}
               <div className="skills-form__actions">
                 <Button
                   variant="ghost"
@@ -230,7 +247,7 @@ export function Skills() {
         <p className="text-error text-error--sm">{error}</p>
       )}
 
-      {loading ? (
+      {loading || viewer === null ? (
         <p className="muted-12">Loading...</p>
       ) : skills.length === 0 && !showForm ? (
         <Card className="card">

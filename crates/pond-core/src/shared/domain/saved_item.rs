@@ -224,11 +224,6 @@ impl SavedItem {
             updated_at: now,
         })
     }
-
-    /// Whether `member` may see it: the owner always, anyone once shared.
-    pub fn visible_to(&self, member: &str) -> bool {
-        self.owner == member || self.shared
-    }
 }
 
 /// A collection's name as kept: trimmed, bounded, none when blank. Names differing only in case
@@ -357,7 +352,7 @@ mod tests {
         assert_eq!(price.as_deref(), Some("KES 1,450,000"));
         assert!(mileage.is_none() && link.is_none());
         assert_eq!(photos, &vec!["https://img.example/1.jpg".to_string()]);
-        assert!(item.visible_to("amina") && !item.visible_to("baraka"));
+        assert!(!item.shared);
         let blank = SavedItem::new(
             "c2".into(),
             "a".into(),

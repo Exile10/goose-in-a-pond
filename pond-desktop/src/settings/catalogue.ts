@@ -49,6 +49,8 @@ export interface Entry {
    *  so a control here would lose to the next sync. `web-search`: its switch sits beside the town it
    *  sends and cannot turn on without one, which a plain toggle here could not say. */
   ownedBy?: "models" | "web-search";
+  /** The pond sends a visitor this one blank, so the page says it is not shown rather than draw the blank. */
+  membersOnly?: boolean;
   /** Checked on every edit; a message blocks Save (see `validation.ts` for why). */
   validate?: Validator;
 }
@@ -92,7 +94,7 @@ export const CATALOGUE: CatalogueCategory[] = [
       {
         name: "Who lives here",
         entries: [
-          { key: "user_name", label: "Your name", description: "What the pond should call you.", control: { kind: "text", placeholder: "Friend" }, consumer: "live" },
+          { key: "user_name", label: "Your name", description: "What the pond should call you.", control: { kind: "text", placeholder: "Friend" }, consumer: "live", membersOnly: true },
           // A picker, never a text box: the value is a member's id, and a typed name was stored and matched nobody.
           { key: "primary_profile_id", label: "Household profile", description: "The main person this pond belongs to.", control: { kind: "lookup", source: "household-members", placeholder: "Not set" }, consumer: "live" },
         ],
@@ -115,8 +117,8 @@ export const CATALOGUE: CatalogueCategory[] = [
           { key: "weather_location_name", label: "Location", description: "The place name used when the pond talks about the weather.", control: { kind: "text", placeholder: "Nairobi" }, consumer: "live" },
           { key: "weather_enabled", label: "Use local weather", description: "Let the pond know the local weather.", control: { kind: "toggle" }, consumer: "live" },
           // The server geocodes a saved location name into these unless either was edited by hand.
-          { key: "weather_latitude", label: "Latitude", description: "Latitude of the place used for weather.", control: { kind: "number", step: 0.0001, min: -90, max: 90, unit: "°" }, consumer: "live", validate: optional(latitude) },
-          { key: "weather_longitude", label: "Longitude", description: "Longitude of the place used for weather.", control: { kind: "number", step: 0.0001, min: -180, max: 180, unit: "°" }, consumer: "live", validate: optional(longitude) },
+          { key: "weather_latitude", label: "Latitude", description: "Latitude of the place used for weather.", control: { kind: "number", step: 0.0001, min: -90, max: 90, unit: "°" }, consumer: "live", membersOnly: true, validate: optional(latitude) },
+          { key: "weather_longitude", label: "Longitude", description: "Longitude of the place used for weather.", control: { kind: "number", step: 0.0001, min: -180, max: 180, unit: "°" }, consumer: "live", membersOnly: true, validate: optional(longitude) },
         ],
       },
     ],
@@ -131,7 +133,7 @@ export const CATALOGUE: CatalogueCategory[] = [
         name: "Voice and manner",
         entries: [
           { key: "assistant_name", label: "Assistant name", description: "What the pond calls itself.", control: { kind: "text", placeholder: "Goose" }, consumer: "live" },
-          { key: "assistant_personality", label: "Personality", description: "A short note on the manner it should answer in.", control: { kind: "text", placeholder: "friendly and concise" }, consumer: "live" },
+          { key: "assistant_personality", label: "Personality", description: "A short note on the manner it should answer in.", control: { kind: "text", placeholder: "friendly and concise" }, consumer: "live", membersOnly: true },
           {
             key: "prompt_style", label: "Prompt style", description: "The overall tone it writes in.", consumer: "live",
             control: { kind: "radio", options: [
@@ -147,8 +149,8 @@ export const CATALOGUE: CatalogueCategory[] = [
       {
         name: "Advanced",
         entries: [
-          { key: "prompt_addendum", label: "Extra instructions", description: "An extra standing instruction, added to everything it already knows.", control: { kind: "text", placeholder: "Always answer in Swahili." }, consumer: "live" },
-          { key: "custom_system_prompt", label: "Replace the system prompt", description: "Replace its standing instructions entirely. Leave empty to keep the built-in ones.", control: { kind: "text", placeholder: "Uses the prompt style above" }, consumer: "live" },
+          { key: "prompt_addendum", label: "Extra instructions", description: "An extra standing instruction, added to everything it already knows.", control: { kind: "text", placeholder: "Always answer in Swahili." }, consumer: "live", membersOnly: true },
+          { key: "custom_system_prompt", label: "Replace the system prompt", description: "Replace its standing instructions entirely. Leave empty to keep the built-in ones.", control: { kind: "text", placeholder: "Uses the prompt style above" }, consumer: "live", membersOnly: true },
         ],
       },
     ],
@@ -608,7 +610,7 @@ export const CATALOGUE: CatalogueCategory[] = [
           { key: "vision_enabled", label: "Watch the camera", description: "Watch the camera for movement. Needs a camera attached.", control: { kind: "toggle" }, consumer: "live" },
           {
             key: "vision_camera_url", label: "Camera address", description: "Where the camera is: a network address or a socket on this device.",
-            control: { kind: "text", placeholder: "rtsp://… or /dev/video0" }, consumer: "live",
+            control: { kind: "text", placeholder: "rtsp://… or /dev/video0" }, consumer: "live", membersOnly: true,
             validate: optional((v) => {
               const t = String(v).trim();
               if (t.startsWith("/dev/")) return null;

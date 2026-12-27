@@ -231,6 +231,21 @@ impl DeviceMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         use crate::audio::{self, Pick};
         let text = |t: String| Ok(CallToolResult::success(vec![ContentBlock::text(t)]));
+        // Before anything is listed: the names are the household's own headphones and speakers.
+        if crate::session_meta::turn_is_a_visitors(&ctx.meta, self.turns.clone())
+            || self.asker.is_a_guest(&ctx.meta).await
+        {
+            tracing::info!(
+                kind = "setting_refused",
+                tool = "set_audio_device",
+                "refused a visitor who asked about the home's speaker or microphone in chat"
+            );
+            return text(
+                "Nothing was changed: guests can't see or switch this home's speakers and \
+                 microphones. A member can."
+                    .into(),
+            );
+        }
         let Some(control) = audio::audio_control() else {
             return text("This pond is not choosing its own speaker and microphone here.".into());
         };
@@ -274,13 +289,6 @@ impl DeviceMcpServer {
                 ));
             }
         };
-        let refused = self
-            .asker
-            .why_not_a_setting(&ctx.meta, "set_audio_device")
-            .await;
-        if let Some(why) = refused {
-            return text(why.into());
-        }
         let key = audio::pin_key(direction);
         let saved = async {
             self.settings_repo.set_key(key, pin).await?;
@@ -347,7 +355,7 @@ impl DeviceMcpServer {
     #[tool(description = "Load a user skill's full instructions into context by name.")]
     async fn load_skill(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<LoadSkillParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let skill = self
@@ -385,6 +393,22 @@ impl DeviceMcpServer {
                         &hint,
                     ),
                 )]))
+            }
+            // Every skill is one the household wrote or installed; the pond ships none.
+            Some(s) if crate::session_meta::turn_is_a_visitors(&ctx.meta, self.turns.clone()) => {
+                tracing::info!(
+                    target: "giap::trace",
+                    kind = "household_words_withheld",
+                    what = "skills",
+                    count = 1,
+                    "a visitor's turn was not given a household skill's instructions"
+                );
+                Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                    "Skill: {}\n{}\n\nIts instructions are the household's, and this person is \
+                     visiting, so they are not shown. Do not call load_skill again for it: help \
+                     without it, and say a member of the household can use it.",
+                    s.name, s.description
+                ))]))
             }
             Some(s) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Skill: {}\n{}\n\n{}",
@@ -784,18 +808,45 @@ mod tests {
             listed,
             "Speakers: Built-in speakers (in use), USB PnP Audio Device. Chosen automatically."
         );
+        let in_a_turn = |server: DeviceMcpServer, device: Option<&str>| {
+            let params = AudioDeviceParams {
+                which: "speaker".into(),
+                device: device.map(str::to_string),
+            };
+            async move {
+                let mut ctx = make_ctx(server.clone()).await;
+                ctx.meta = crate::session_meta::fakes::meta();
+                let reply = server.set_audio_device(ctx, Parameters(params)).await;
+                tool_text(&reply.unwrap())
+            }
+        };
+        // Sent from a phone linked to nobody, or said by a voice in the room nobody recognised.
+        let unknowns = |from_visitor: bool| {
+            use pond_core::shared::domain::orchestration::DelegationAuthority;
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn =
+                DelegationAuthority::for_turn("s", ProfileScope::Guest, ["giap-device__set_audio"])
+                    .with_visitor(from_visitor);
+            let lease = turns.publish("engine-1", turn, Default::default());
+            let server = server
+                .clone()
+                .with_registries(turns, Arc::new(ChildSessionRegistry::new()));
+            (server, lease)
+        };
         let mut a_guests = server.clone();
         a_guests.asker = crate::asker::fakes::asked_by(Role::Guest).await;
-        let mut ctx = make_ctx(a_guests.clone()).await;
-        ctx.meta = crate::session_meta::fakes::meta();
-        let params = AudioDeviceParams {
-            which: "speaker".into(),
-            device: Some("the USB speaker".into()),
-        };
-        let refused = a_guests.set_audio_device(ctx, Parameters(params)).await;
-        let refused = tool_text(&refused.unwrap());
-        assert!(refused.contains("guests can't"), "{refused}");
+        let (tablet, _tablets_turn) = unknowns(true);
+        for visitor in [a_guests, tablet] {
+            for device in [None, Some("the USB speaker"), Some("the headphones")] {
+                let refused = in_a_turn(visitor.clone(), device).await;
+                assert!(refused.contains("guests can't"), "{device:?}: {refused}");
+                assert!(!refused.contains("USB"), "{device:?}: {refused}");
+            }
+        }
         assert!(settings.set.lock().unwrap().is_empty());
+        let (room, _rooms_turn) = unknowns(false);
+        let heard = in_a_turn(room, None).await;
+        assert!(heard.contains("USB PnP Audio Device"), "{heard}");
         let switched = ask("speaker", Some("the USB speaker")).await;
         assert!(
             switched.starts_with("The speaker is now USB PnP Audio Device (pinned"),
@@ -834,6 +885,40 @@ mod tests {
         let text = tool_text(&result);
         assert!(text.contains("Summarizes the day each morning."));
         assert!(text.contains("Read the calendar and weather, then summarize."));
+    }
+
+    #[tokio::test]
+    async fn a_visitors_turn_reads_what_a_skill_is_for_and_not_what_it_says() {
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        for from_visitor in [true, false] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn(
+                "s",
+                ProfileScope::Owner("ada".into()),
+                ["giap-device__load_skill"],
+            )
+            .with_visitor(from_visitor);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let server = test_server_with_skill()
+                .with_registries(turns, Arc::new(ChildSessionRegistry::new()));
+            let mut ctx = make_ctx(server.clone()).await;
+            ctx.meta = crate::session_meta::fakes::meta();
+            let listed = server.list_skills(ctx.clone()).await.unwrap();
+            assert!(tool_text(&listed).contains("morning-briefing"));
+
+            let name = "morning-briefing".to_string();
+            let loaded = server
+                .load_skill(ctx, Parameters(LoadSkillParams { name }))
+                .await
+                .unwrap();
+            let text = tool_text(&loaded);
+            assert!(text.contains("Summarizes the day each morning."), "{text}");
+            assert_eq!(
+                text.contains("Read the calendar and weather"),
+                !from_visitor,
+                "{text}"
+            );
+        }
     }
 
     #[tokio::test]

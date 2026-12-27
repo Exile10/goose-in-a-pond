@@ -10,7 +10,7 @@ import { ApiError } from "../api/types";
 import { ScheduleCalendar } from "./ScheduleCalendar";
 import { ScheduleOrRecipe } from "./ScheduleOrRecipe";
 import { NewRoutineModal } from "./NewRoutineModal";
-import { useRoutines } from "../hub/state/hubDataStore";
+import { useRoutines, useRoutinesViewer } from "../hub/state/hubDataStore";
 import { HubIco } from "../hub/primitives/HubIco";
 import { HP_PATHS } from "../hub/primitives/icons";
 import { type RoutineId, ROUTINES } from "../hub/data/routines";
@@ -19,6 +19,7 @@ import { ZonePicker } from "../components/ZonePicker";
 import { MarkdownText } from "../components/MarkdownText";
 import { markdownToPlainText } from "../lib/markdownBlocks";
 import i18n from "../i18n";
+import { keptLine, useViewer, type Viewer } from "../hooks/useViewer";
 import {
   type RepeatPattern,
   type ScheduleConfig,
@@ -53,6 +54,13 @@ function ordinal(n: number): string {
   const s = ["th", "st", "nd", "rd"];
   const v = n % 100;
   return n + (s[(v - 20) % 10] || s[v] || s[0]);
+}
+
+/** Whether the pond kept back what `s` says and who made it, as it does for one a visitor did not make. */
+function isKept(viewer: Viewer | null, s: Schedule): boolean {
+  if (!viewer?.visitor || s.prompt) return false;
+  const reminds = s.kind?.type === "member_reminder" ? s.kind.profile_id : null;
+  return viewer.memberId === null || (s.made_by !== viewer.memberId && reminds !== viewer.memberId);
 }
 
 function humanPreview(repeat: RepeatPattern, cfg: ScheduleConfig, timezone: string): string {
@@ -105,6 +113,11 @@ const RUN_CHECK_EVERY_MS = 15_000;
 const RUN_CHECK_GRACE_MS = 20_000;
 
 export function Schedules() {
+  const { viewer, turn } = useViewer();
+  return <SchedulesPage key={turn} viewer={viewer} />;
+}
+
+function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
   const state = useAppState();
   const dispatch = useAppDispatch();
   const SCHED_PAGE = 10;
@@ -112,6 +125,7 @@ export function Schedules() {
 
   // Routines (one-tap macros from hub)
   const routines = useRoutines();
+  const routinesKept = keptLine(useRoutinesViewer(), "routinesNotShown");
   const [runningRoutine, setRunningRoutine] = useState<RoutineId | null>(null);
 
   function handleRunRoutine(id: RoutineId, name: string) {
@@ -744,33 +758,42 @@ export function Schedules() {
             {/* Separator between timing and prompt */}
             <Separator />
 
-            <div className="sched-modal__field">
-              <label className="sched-modal__label">Start from an example</label>
-              <select
-                className="sched-modal__select"
-                value={exampleKey}
-                onChange={(e) => handleExampleChange(e.target.value)}
-                aria-label="Example prompt"
-              >
-                {Object.keys(PROMPT_EXAMPLES).map((k) => (
-                  <option key={k} value={k}>
-                    {k}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {editingSchedule && isKept(viewer, editingSchedule) ? (
+              <div className="sched-modal__field">
+                <span className="sched-modal__label">Prompt</span>
+                <span className="muted-12">{keptLine(viewer)}</span>
+              </div>
+            ) : (
+              <>
+                <div className="sched-modal__field">
+                  <label className="sched-modal__label">Start from an example</label>
+                  <select
+                    className="sched-modal__select"
+                    value={exampleKey}
+                    onChange={(e) => handleExampleChange(e.target.value)}
+                    aria-label="Example prompt"
+                  >
+                    {Object.keys(PROMPT_EXAMPLES).map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-            <div className="sched-modal__field">
-              <label className="sched-modal__label">Prompt</label>
-              <textarea
-                className="sched-modal__textarea"
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                placeholder="Give me a morning briefing: weather, calendar, and top news."
-                aria-label="Schedule prompt"
-                rows={3}
-              />
-            </div>
+                <div className="sched-modal__field">
+                  <label className="sched-modal__label">Prompt</label>
+                  <textarea
+                    className="sched-modal__textarea"
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    placeholder="Give me a morning briefing: weather, calendar, and top news."
+                    aria-label="Schedule prompt"
+                    rows={3}
+                  />
+                </div>
+              </>
+            )}
           </div>
 
           <Separator />
@@ -796,12 +819,13 @@ export function Schedules() {
     );
   }
 
-  const routinesEl = routines.length > 0 ? (
+  const routinesEl = routines.length > 0 || routinesKept ? (
     <section className="sched-routines">
       <div className="sched-routines__head">
         <h2 className="sched-section__title">Routines</h2>
         <span className="sched-section__sub">Saved recipes · one tap runs now</span>
       </div>
+      {routinesKept && <p className="muted-12">{routinesKept}</p>}
       <div className="rt__grid">
         {routines.map((r) => {
           const isRunning = runningRoutine === r.id;
@@ -901,7 +925,7 @@ export function Schedules() {
       <ScheduleOrRecipe />
 
       {/* ── Schedule content ────────────────────────────────── */}
-      {loading ? (
+      {loading || viewer === null ? (
         <SkeletonList rows={4} />
       ) : schedules.length === 0 ? (
         <>
@@ -967,6 +991,7 @@ export function Schedules() {
 
                 {/* Chips: prompt snippet + status */}
                 <div className="sched-card__chips">
+                  {isKept(viewer, s) && <span className="sched-card__chip">{keptLine(viewer)}</span>}
                   {s.prompt && (
                     <span className="sched-card__chip">
                       {s.prompt.length > 40 ? s.prompt.slice(0, 40) + "…" : s.prompt}

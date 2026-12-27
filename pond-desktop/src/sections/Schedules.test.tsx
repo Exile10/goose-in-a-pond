@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
 import { Schedules } from "./Schedules";
 import { api } from "../api/PondApiClient";
 import type { HouseholdProfile, Schedule } from "../api/types";
@@ -8,6 +8,7 @@ import type { HouseholdProfile, Schedule } from "../api/types";
 
 vi.mock("../api/PondApiClient", () => ({
   api: {
+    deviceSelf: vi.fn(),
     listSchedules: vi.fn(),
     createSchedule: vi.fn(),
     updateSchedule: vi.fn(),
@@ -65,6 +66,7 @@ function renderSchedules() {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(api.listProfiles).mockResolvedValue({ profiles: [] });
+  vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "owner" });
   app.state = { serverOnline: true, sessionToken: "test-token" };
   app.dispatch = vi.fn();
 });
@@ -92,6 +94,62 @@ describe("Schedules section", () => {
 
     expect(await screen.findByText("Made by Liz")).toBeTruthy();
     expect(screen.getAllByText(/^Made by/)).toHaveLength(1);
+  });
+
+  describe("on a visitor's browser", () => {
+    const NOT_SHOWN = "Not shown on this device";
+    const kept: Schedule = { ...activeSchedule, prompt: "", kind: { type: "agent_prompt", prompt: "" }, made_by: null };
+
+    it("says what a schedule asks is not shown, on its card and in its form", async () => {
+      vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: null });
+      vi.mocked(api.listSchedules).mockResolvedValue([kept]);
+      renderSchedules();
+
+      expect(await screen.findByText("Morning Briefing")).toBeTruthy();
+      expect(screen.getAllByText(NOT_SHOWN)).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", { name: "Edit schedule" }));
+      expect(screen.getAllByText(NOT_SHOWN)).toHaveLength(2);
+      expect(screen.queryByLabelText("Schedule prompt")).toBeNull();
+    });
+
+    it("keeps nothing back of what the guest made themselves", async () => {
+      vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: { id: "sam", display_name: "Sam" }, role: "guest" });
+      vi.mocked(api.listSchedules).mockResolvedValue([
+        { ...pausedSchedule, made_by: "sam" },
+        { ...activeSchedule, prompt: "", kind: { type: "routine", actions: [{ type: "device_power" }] }, made_by: "sam" },
+        { ...kept, id: "hers", name: "Bins" },
+      ]);
+      renderSchedules();
+
+      expect(await screen.findByText("Summarize the day")).toBeTruthy();
+      expect(screen.getAllByText(NOT_SHOWN)).toHaveLength(1);
+    });
+
+    it("closes a form opened on a blank once the browser is a member's, and reads what it asks", async () => {
+      vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: null });
+      vi.mocked(api.listSchedules).mockResolvedValue([kept]);
+      renderSchedules();
+      fireEvent.click(await screen.findByRole("button", { name: "Edit schedule" }));
+
+      vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "member" });
+      vi.mocked(api.listSchedules).mockResolvedValue([activeSchedule]);
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      expect(screen.queryByLabelText("Schedule prompt")).toBeNull();
+      expect(screen.getByText("Give me a morning briefing")).toBeTruthy();
+      expect(screen.queryByText(NOT_SHOWN)).toBeNull();
+    });
+
+    it("is not what a member with a schedule that asks nothing is on", async () => {
+      vi.mocked(api.listSchedules).mockResolvedValue([
+        { ...activeSchedule, prompt: "", kind: { type: "webhook", webhook_url: "http://nas.local/run" }, made_by: null },
+      ]);
+      renderSchedules();
+
+      expect(await screen.findByText("Morning Briefing")).toBeTruthy();
+      expect(screen.queryByText(NOT_SHOWN)).toBeNull();
+    });
   });
 
   it("renders list of schedules from API", async () => {

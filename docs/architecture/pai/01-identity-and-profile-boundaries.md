@@ -13,7 +13,8 @@ Verified against code 2026-08-03.
 > and the chat routes were closed 2026-11-05 (section 4f); what one member may change of another's,
 > 2026-12-22 (sections 4g and 4h). **2026-12-23:** sections 4i to 4k and 4o are done here, 4l and 4m
 > are on branches of their own, and what needs a decision is in one list, section 4n.
-> **2026-12-24:** a guest is not shown the home (section 4p).
+> **2026-12-24:** a guest is not shown the home (section 4p). **2026-12-27:** nor what the household wrote
+> and set up.
 > Programme summary: [checklist section 0](./00-checklist.md).
 
 ---
@@ -1283,7 +1284,8 @@ so; the other four are open.
 - **A member may roll the model back but not choose one.** `POST /models/rollback` is any member's;
   `activate_model` is the owner's.
 - **A shared memory can be reworded or re-tiered by any member**, and by a guest with a profile:
-  `update_memory` checks only that the caller can read it. Deleting one is the owner's.
+  `update_memory` checks only that the caller can read it. Deleting one is the owner's. **2026-12-27:** no
+  longer by a guest, who is not shown it (4p).
 - **Every paired device reads `GET /activity`**, a guest's included. **2026-12-24:** closed (4p).
 - **Removing a member does not sign their phones out.** `delete_profile` revokes no token; the phone
   stays paired and linked to nobody.
@@ -1438,6 +1440,57 @@ is let through (`member_access::lives_here`).
   phone may not be linked yet.
 - `GET /settings` leaves `user_name` blank for them, which is what the apps greet by.
 
+**2026-12-27: what the household wrote and set up.** The same two callers could still read the household's
+prompts, webhook addresses, agents, skills and notes, where the home is, and a live token for its music
+account. `member_access::is_a_visitor` is `lives_here` turned round, and the one place that decides it over
+HTTP. A caller whose role cannot be read is told to ask again (503, `cannot_tell`) by every read that would
+give a visitor a blank, since a member shown one could save it over their own words. In a chat turn, where
+nothing is saved back, they are a visitor. There it is `session_meta::turn_is_a_visitors`, from the same
+`from_visitor`, which a helper the turn starts now carries too (`TaskSpec::from_visitor`,
+`ChildSessionLease::with_visitor`).
+
+- **The music account.** `GET /player/user-token` hands out the household's live Spotify token, so it is
+  `MEMBERS` now, and so is `GET /connections/bluetooth/devices`, where phones are named after their owners.
+- **What the pond hears and speaks through.** `GET /audio/devices` and `POST /audio/devices/test` name the
+  household's Bluetooth headphones and speakers, so they are `MEMBERS` too; no visitor's app asks for them.
+  `set_audio_device` refuses a visitor before it lists any.
+- **Schedules and rules.** One the visitor did not make keeps its name, its time and whether it is paused;
+  its prompt, webhook address and the words of its actions are blank, and `made_by` and `last_run` null
+  (`Schedule::withhold_words`, called in `withhold_firings`). `list_schedules` and the list of what is coming
+  up that a turn is given do the same, and say only paused or active of any rule (`ScheduleReader`).
+  `schedule_action` and `create_schedule` match a visitor's words against no more than that, or a right guess
+  would say what a schedule does, and a refusal names its maker to nobody who is visiting (`why_not_theirs`).
+- **Agents.** `GET /recipes` gives a visitor the agents they own, and an unlinked phone none. Since a recipe's
+  prompt is sent as the caller's own message, `POST /recipes/{name}/run` answers 404 for another's, and
+  `delegate` finds no such agent. `GET /agents/prefills` lists the shipped agents and theirs, and
+  `GET /agents/voice` shows the shipped one. A guest's long task is planned with the shipped helpers and
+  their own agents. `POST /recipes/validate` checks a draft's names against the agents its caller is shown, as
+  a near miss is answered with the name it is near.
+- **Prompts and assistant notes.** `GET /prompts` and `GET /prompts/{name}` give a visitor the shipped text of a
+  built-in the household edited, `soul` among them, and no text for one of its own making. `is_customized` stays
+  true, so nobody takes the shipped text for the one in use, and `updated_at` is blank, so an app that keeps a
+  draft by it starts again once its member is shown the real one. `GET /agent/extras` gives each note's key and
+  whether it is on, with `instruction` blank.
+- **Saved cards.** A card a member shared is the household's, so a guest does not list, open, search or watch it
+  (`sqlite_saved_item.rs :: visible`, which `saved_items` reads through too).
+- **Settings.** `GET /settings` leaves `custom_system_prompt`, `prompt_addendum`, `assistant_personality`, the
+  camera's address and the coordinates blank as well. The coordinates are withheld, not rounded: the pond
+  fetches the forecast itself. `PUT /settings` refuses a visitor every key, so no blank is written back.
+- **The weather.** A failed forecast is told and logged without the address asked, which holds the coordinates
+  (`reqwest::Error::without_url`), and a home set by coordinates alone is called "Home", not its position
+  (`Location::weather_target`).
+- **Blanks sent back.** A guest made a member while a page is open may send back what it was shown. A routine whose
+  notice says nothing and a skill with blank content are refused, as a rule or prompt schedule without words is.
+- **Skills.** `GET /skills` and `load_skill` give a visitor the name and what it is for. The pond ships no
+  skill and records no origin, so every skill's text is the household's.
+- **What nobody owns.** A long task or a note with no owner is the household's: a visitor does not list, open,
+  stop, extend or remove it (`long_task_queue::Viewer`, `sqlite_agent_notes.rs :: reached_by`). Nor does a
+  guest's recall bring back the household's reports or what a member shared (`sqlite_vector_index.rs ::
+  scope_sql`).
+
+What was kept back is logged once for an answer that held some of it (`household_words_withheld`), and a
+refusal as `route_refused`.
+
 **Other callers are untouched.** The REST chat routes set `from_visitor` from the device that sent the
 turn, and the schedule executor sets it on a run a guest left behind. A voice the room does not recognise,
 the household's own schedules, one a member made and any other unattended turn have no visitor behind them,
@@ -1458,10 +1511,34 @@ queue, history and recipients tests. `pond-core` `tool_selection.rs`, `run_say.r
 `pond-adapters-goose` `goose_agent.rs`. `scripts/live_checks.py ::
 section_what_each_phone_may_do` asks the same of a running pond.
 
+For 2026-12-27: `visitors_see_no_household.rs` (settings, agents, a draft's names, skills, prompts and
+notes, saved cards, audio devices, long tasks, a role that cannot be read, a home of one and the pond's own
+screen), `schedule_owners.rs`, `household_access.rs`, `pond-adapters-weather` `open_meteo.rs`, `pond-core`
+`location.rs` and `skill.rs`, `pond-infra` `sqlite_saved_item.rs`,
+`pond-core` `schedule.rs`, `long_task_queue.rs`, `child_sessions.rs` and `orchestration.rs`, `pond-infra`
+`sqlite_agent_notes.rs` and `sqlite_vector_index.rs`, `pond-mcp-server` `schedule.rs`, `device.rs`,
+`orchestrator.rs`, `long_task.rs` and `session_meta.rs`, and the same live check.
+
+**Shared memories, decided by the owner 2026-12-27.** A guest reads their own memories and none the
+household shared; a phone linked to nobody still reads none. The rule is in the two places every read
+goes through, `sqlite_memory.rs :: scope_sql` and the Memory arm of `sqlite_vector_index.rs :: scope_sql`,
+so `GET /memories`, `recall_memories`, what a turn is told and a change by id all follow it, and it reads
+the role each time. To a guest a shared memory answers `404`, so they can no longer reword one either.
+Tests: `a_guest_reads_their_own_rows_and_none_the_household_shared` and
+`a_visitor_is_not_shown_what_the_household_remembers`.
+
 ### Still open
 
-- A visitor still reads the rooms, devices and their states, the members' names, the rules (a camera's
-  among them) and the names of the household's schedules.
+- A visitor still reads the rooms, devices and their states, the members' names, which device and signal
+  each rule watches (a camera's among them), and the names and times of the household's schedules.
+- A guest may still save a memory as shared (`POST /memories` with `shared`). It is then the household's,
+  so their own list no longer shows it.
+- A visitor still reads the names of the household's own prompt templates, assistant notes and skills, and
+  what each skill is for.
+- `configure_vision_bus` in chat refuses a known guest, and not yet a phone linked to nobody
+  (`Asker::why_not_a_setting`).
+- `GET /musickit/developer-token` gives any paired phone Jarida's Apple developer token. It opens nobody's
+  account.
 - `POST /faces/identify` and `/faces/identify-burst` still name whom a picture shows, for a shared screen
   linked to nobody.
 - `GET /settings` gives every member `user_name`, the main member's. The phone greets by its own member's
@@ -1609,7 +1686,7 @@ On the Mac, on the code of section 4o:
 * The first pass with the role section is long enough for the pond to run a long-task step of its own,
   which failed "a job that never ran still says so". That check now asks the database which jobs ran.
 
-The code of section 4p (2026-12-24) has its tests and live checks written and no run recorded here yet.
+The code of section 4p (2026-12-24 and 2026-12-27) passed its tests and `scripts/live-test.sh` on the Mac on 2026-12-27 (471 live checks, with a guest's, a member's and an unlinked phone). It has not run on the Orin.
 
 **Not proved.** No run yet on the Orin with two linked phones and a guest. Until then these sections
 rest on tests and on a scratch pond on the Mac. 4l and 4m are on other branches and are not covered.

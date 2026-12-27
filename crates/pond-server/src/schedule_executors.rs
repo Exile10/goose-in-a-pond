@@ -10,7 +10,7 @@ use pond_core::shared::domain::agent::AgentRequest;
 use pond_core::shared::domain::turn_failure::TurnFailure;
 use pond_core::user_data::domain::profile::ProfileScope;
 use pond_core::user_data::domain::schedule::{
-    routine_rejection, ActionsFailed, TaskKind, TriggerAction,
+    routine_cannot_run, ActionsFailed, TaskKind, TriggerAction,
 };
 use pond_core::user_data::domain::session::{IdentificationSource, SessionIdentity};
 use pond_core::user_data::ports::device_control::DeviceControlPort;
@@ -539,7 +539,7 @@ impl AgentScheduleExecutor {
     /// Run every action of a routine, even after one fails: a dead plug must not leave the
     /// lights off. Fails if any action failed, naming those.
     async fn run_routine(&self, task_id: &str, actions: &[TriggerAction]) -> Result<String> {
-        if let Some(why) = routine_rejection(actions) {
+        if let Some(why) = routine_cannot_run(actions) {
             bail!("task {task_id}: {why}");
         }
         let mut outcomes = Vec::with_capacity(actions.len());

@@ -199,7 +199,8 @@ fn turns(session: &str) -> [(&'static str, Value); 4] {
     ]
 }
 
-async fn with_recipe(home: &Household) {
+/// Ada's own agent: a guest runs none but theirs, and a phone linked to nobody runs none.
+async fn with_adas_recipe(home: &Household) {
     SqliteRecipeRepository::new(home.state.db.system.clone())
         .upsert(&AgentRecipe {
             id: "r-bins".into(),
@@ -208,18 +209,23 @@ async fn with_recipe(home: &Household) {
             yaml: "title: Bins\ndescription: bins\nprompt: when do the bins go out?\n".into(),
             active: true,
             created_at: chrono::Utc::now().to_rfc3339(),
-            owner_profile_id: None,
+            owner_profile_id: Some(home.ada.clone()),
             template: None,
         })
         .await
         .unwrap();
 }
 
+/// Whether `token` is shown Ada's agent, so that its run gets as far as the conversation.
+fn runs_adas_recipe(token: &str, uri: &str) -> bool {
+    token != TABLET || !uri.contains("/recipes/")
+}
+
 #[tokio::test]
 async fn no_turn_runs_in_a_conversation_the_caller_may_not_read() {
     let Pond { home, agent } = pond().await;
     nobodys(&home).await;
-    with_recipe(&home).await;
+    with_adas_recipe(&home).await;
     conversation(&home, "liz-chat", Some("Liz's phone")).await;
     identify(
         &home,
@@ -245,9 +251,13 @@ async fn no_turn_runs_in_a_conversation_the_caller_may_not_read() {
                 StatusCode::NOT_FOUND,
                 "{token} {uri} in {session}: {answer}"
             );
+            let missing = match runs_adas_recipe(token, uri) {
+                true => "Session not found",
+                false => "Recipe 'bins' not found",
+            };
             assert!(
-                answer.to_string().contains("Session not found"),
-                "refused for the conversation: {answer}"
+                answer.to_string().contains(missing),
+                "{token} {uri}: {answer}"
             );
         }
         let said = home.state.session_storage.get_messages(session).await;
@@ -265,6 +275,9 @@ async fn no_turn_runs_in_a_conversation_the_caller_may_not_read() {
         (LIZ, "old-chat"),
     ] {
         for (uri, body) in turns(session) {
+            if !runs_adas_recipe(token, uri) {
+                continue;
+            }
             let (status, answer) = home.send(Method::POST, uri, token, Some(body)).await;
             assert_eq!(
                 status,

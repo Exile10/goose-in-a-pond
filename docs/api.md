@@ -269,13 +269,14 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | GET | /connections/wifi/networks | token | | Scan now: the ranked Wi-Fi list |
 | POST | /connections/wifi/join | token | changer | Join a Wi-Fi network |
 | DELETE | /connections/wifi/networks/{ssid} | token | changer | Forget a saved Wi-Fi network |
+| GET | /connections/bluetooth/devices | token | not a guest, unless setting the pond up | Bluetooth's state, and the devices it knows by name |
 | GET | /setup/status | token | | The setup card's state, never its code |
 
 ### Settings
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
-| GET | /settings | token | a camera's address comes without its login for a guest, or a device linked to nobody in a home of several, `user_name` comes blank for the same | The whole `Settings` record |
+| GET | /settings | token | a visitor gets the household's own words, the camera's address and the coordinates blank ([Settings](#settings)) | The whole `Settings` record |
 | PUT | /settings | wizard | not a guest, unless setting the pond up; owner, to change `primary_profile_id`, `chat_model` or `chat_provider` | Partial update; answers with the merged record, read by the same rule as `GET /settings` |
 
 ### Chat and runs
@@ -329,8 +330,8 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | PUT | /voice/room | token +onb | `{enabled}`, not a guest | Switch room voice on or off now, saved as `voice_room_enabled` |
 | GET | /voice/room/events | token +onb | `?levels=1` | SSE: each `data:` is one NDJSON line of the room's loop (`state`, `wake`, `interrupt`, ...); `audio_level` only with `levels=1`. A guest gets only `state`, `audio_level`, `interrupt`, `warmup` and `exit` |
 | POST | /voice/room/interrupt | token +onb | | End the room's turn in flight (204) |
-| GET | /audio/devices | token +onb | | Which microphone and speaker are in use, and why |
-| POST | /audio/devices/test | token +onb | | Re-test the audio devices, optionally with a chime |
+| GET | /audio/devices | token +onb | not a guest, unless setting the pond up | Which microphone and speaker are in use, and why |
+| POST | /audio/devices/test | token +onb | not a guest, unless setting the pond up | Re-test the audio devices, optionally with a chime |
 
 ### Models
 
@@ -428,9 +429,9 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | GET | /vision/config | token +onb | not a guest, unless setting the pond up | The vision settings as the pipeline applies them |
 | PUT | /vision/config | token +onb | not a guest | Change and save vision settings |
 | GET | /vision/events/stream | token +onb | consent, not a guest, unless setting the pond up | Camera events as they happen (SSE) |
-| GET | /rules | token +onb | | Every sensor rule. `last_fired` is null for a guest or an unlinked phone |
+| GET | /rules | token +onb | | Every sensor rule. For a guest or an unlinked phone `last_fired` is null, and one they did not make has blank words and a null `made_by` |
 | POST | /rules | token +onb | not a guest | Create a sensor rule |
-| GET | /rules/{id} | token +onb | | One rule, `last_fired` as above |
+| GET | /rules/{id} | token +onb | | One rule, as above |
 | PUT | /rules/{id} | token +onb | its maker or the owner | Replace a rule's name and spec |
 | DELETE | /rules/{id} | token +onb | its maker or the owner | Remove a rule |
 | POST | /rules/{id}/pause | token +onb | its maker or the owner | Stop it firing |
@@ -440,9 +441,9 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
-| GET | /schedules | token +onb | | All scheduled tasks. A rule's `last_run` is null for a guest or an unlinked phone |
+| GET | /schedules | token +onb | | All scheduled tasks. A guest or an unlinked phone reads the name, time and paused state of one they did not make, and none of its words ([Schedules](#schedules)) |
 | POST | /schedules | token +onb | not a guest | Create a task |
-| GET | /schedules/upcoming | token +onb | | Active tasks by next fire, a rule's `last_run` as above |
+| GET | /schedules/upcoming | token +onb | | Active tasks by next fire, as above |
 | PUT | /schedules/{id} | token +onb | its maker or the owner | Update a task |
 | DELETE | /schedules/{id} | token +onb | its maker or the owner | Delete a task |
 | POST | /schedules/{id}/pause | token +onb | its maker or the owner | Pause |
@@ -455,7 +456,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 
 | Method | Path | Auth | Also | Summary |
 |---|---|---|---|---|
-| GET | /memories | token +onb | | The 50 most recent memories |
+| GET | /memories | token +onb | scoped | The 50 most recent memories |
 | POST | /memories | token +onb | | Save a memory |
 | PUT | /memories/{id} | token +onb | | Reword or re-tier a memory |
 | DELETE | /memories/{id} | token +onb | scoped, owner if shared | Delete a memory |
@@ -534,28 +535,30 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | POST | /tools/invoke | token +onb | as the caller | Run an MCP tool directly |
 | POST | /mcp/tools/call | token +onb | as the caller | MCP Apps `callServerTool()` |
 | GET | /mcp/resources | token +onb | | An MCP App `ui://` resource |
-| GET | /agent/extras | token +onb | | System prompt extras |
+| GET | /agent/extras | token +onb | | System prompt extras; `instruction` is blank for a guest or an unlinked phone |
 | POST | /agent/extras | token +onb | not a guest | Create or replace an extra |
 | DELETE | /agent/extras/{key} | token +onb | not a guest | Delete an extra |
-| GET | /prompts | token +onb | | Prompt templates |
-| GET | /prompts/{name} | token +onb | | One template |
+| GET | /prompts | token +onb | | Prompt templates; a guest or an unlinked phone reads the shipped text of one the household edited |
+| GET | /prompts/{name} | token +onb | | One template, as above |
 | PUT | /prompts/{name} | token +onb | not a guest | Create or replace a template |
 | DELETE | /prompts/{name} | token +onb | not a guest | Delete a user template |
 | POST | /prompts/{name}/reset | token +onb | not a guest | Restore a built-in template |
-| GET | /skills | token +onb | | Skills |
+| GET | /skills | token +onb | | Skills; `content` is blank for a guest or an unlinked phone |
 | POST | /skills | token +onb | not a guest | Create a skill |
 | PUT | /skills/{id} | token +onb | not a guest | Update a skill |
 | DELETE | /skills/{id} | token +onb | not a guest | Delete a skill |
-| GET | /recipes | token +onb | | Recipes |
+| GET | /recipes | token +onb | a guest gets their own only | Recipes |
 | POST | /recipes | token +onb | not a guest | Create a recipe |
 | PUT | /recipes/{id} | token +onb | not a guest | Update a recipe |
 | DELETE | /recipes/{id} | token +onb | not a guest | Delete a recipe |
 | POST | /agents/suggestions/{template}/enable | token +onb | not a guest | Copy a shipped agent into the household's |
+| GET | /agents/voice | token +onb | | The household's Voice agent; a guest or an unlinked phone reads the shipped one |
 | PUT | /agents/voice | token +onb | not a guest | Edit the household's Voice agent |
 | DELETE | /agents/voice | token +onb | not a guest | Go back to the shipped Voice agent |
+| GET | /agents/prefills | token +onb | a guest gets the shipped agents and their own only | Each agent's saved prompt cache |
 | POST | /agents/prefills/rebuild | token +onb | not a guest | Rebuild every agent's saved prompt cache |
 | POST | /agents/{name}/prefill/rebuild | token +onb | not a guest | Rebuild one agent's |
-| POST | /recipes/{name}/run | token +onb | own chat | Run a recipe (SSE) |
+| POST | /recipes/{name}/run | token +onb | own chat; a guest, their own recipes only | Run a recipe (SSE) |
 
 ### Music player
 
@@ -566,7 +569,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | POST | /player/reply | token +onb | | The page answers a command |
 | GET | /player/state | token +onb | | The last state a page reported |
 | POST | /player/state | token +onb | | A page reports what is playing |
-| GET | /player/user-token | token +onb | | The page's access token for a service |
+| GET | /player/user-token | token +onb | not a guest, unless setting the pond up | The page's access token for a service |
 | POST | /player/egress-policy | token +onb | | Whether the network setting allows a service's script |
 | POST | /player/command | host +onb | internal | An extension asks the page to act |
 | GET | /player/status | host +onb | internal | Which services have a page and credentials |
@@ -722,7 +725,7 @@ carries `tls_spki_sha256`.
 | `POST /test/speak` | optional `{text}` | `{status, text, latency_ms}` |
 | `GET /dev/goose` | | `{goose_active, extension_count, extensions: [{name, kind, tools}], tool_count}`, or `{goose_active: false, message}` |
 | `PUT /location/device` | `{latitude, longitude, accuracy_m, name?, replace?}` | `{applied, reason?, name, latitude, longitude}`; `403 not_on_home_network`, `403` naming the owner for a guest's phone or one linked to nobody in a home of several, `422 invalid_coordinates` or `too_imprecise` |
-| `GET /weather` | | `{enabled: false}` when switched off or with no location, else the current conditions and `forecast`: the seven days after today, each `{d, i, t}` (short weekday, icon key, rounded high), fewer if the provider returns fewer |
+| `GET /weather` | | `{enabled: false}` when switched off or with no location, else the current conditions and `forecast`: the seven days after today, each `{d, i, t}` (short weekday, icon key, rounded high), fewer if the provider returns fewer. `location_name` is `Home` for a home set by coordinates alone; `502` when the forecast cannot be fetched, saying why without the address asked, which holds the coordinates |
 | `GET /usage/summary` | | `{total_prompt_tokens, total_completion_tokens, total_reasoning_tokens, counted_reasoning_turns, total_tokens, session_count, cloud_input_price_per_million, cloud_output_price_per_million}` |
 | `GET /lane` | | The lane's jobs: per job `title`, `enabled`, `since_last_run_secs`, `blocked_by`, refusal counters, plus `running` and `observed_secs_ago` |
 | `POST /lane/jobs/{job}/run` | | `{known, lane, job, woken, reason}`; `404` for no such job. The job still waits for the single slot |
@@ -1012,6 +1015,18 @@ pond with no setup record answers `id: null, claimed: false`.
 (`crates/pond-core/src/user_data/domain/settings.rs`). Every field, its default and where it is
 edited is in [architecture/settings-catalogue.md](architecture/settings-catalogue.md).
 
+To a visitor, a guest's phone or one linked to nobody in a home of several, `user_name`,
+`assistant_personality`, `prompt_addendum` and `vision_camera_url` come as `""`,
+`custom_system_prompt` as `null`, and `weather_latitude` and `weather_longitude` as `0` (2026-12-27).
+`weather_location_name` stays, and the pond fetches the forecast itself. `PUT /settings` refuses a
+visitor every key, so sending the blanks back changes nothing.
+
+A caller whose role the pond cannot read is not taken for a visitor here, since a member shown blanks
+could save them over their own words: `GET /settings` answers `503`, and may be asked again. So do
+`GET /schedules`, `/schedules/upcoming`, `/rules`, `/rules/{id}`, `/skills`, `/recipes`, `/agents/voice`,
+`/agents/prefills`, `/prompts`, `/prompts/{name}` and `/agent/extras`, and `POST /recipes/{name}/run`.
+Should it happen as a `PUT /settings` answers, the patch is already saved.
+
 `PUT /settings` takes any subset of the fields and writes only those keys, so concurrent writers do
 not revert each other. It answers with the merged record (floating-point fields echo widened, so
 diff against the patch you sent). Side effects apply at once: provider and model changes reload
@@ -1060,6 +1075,13 @@ A turn from a guest's phone, or from one linked to nobody in a home of several, 
 (`AgentRequest::from_visitor`, 2026-12-24), on `/chat/stream` and `/agent/chat/stream` too. It holds
 no camera or sensor-history tool, `get_user_profile` names the guest, or nobody for a phone linked to
 nobody, and the model is told not to take the speaker for the main member. The pond works it out; the body cannot say it.
+Since 2026-12-27 `list_schedules` and the turn's own list of what is coming up say no more of a schedule
+the visitor did not make than its name, time and kind, and of any rule only paused or active;
+`schedule_action` finds one by no more than that, and does not say who made one it may not change;
+`load_skill` gives a skill's name and what it is for; `delegate` finds only the agents the guest saved;
+`saved_items` brings no card a member shared; `set_audio_device` lists no speaker or microphone; and the
+household's long tasks are not theirs to read. In a turn a caller whose role cannot be read is still a
+visitor.
 
 ### `POST /chat/stream`
 
@@ -1116,7 +1138,8 @@ The agent loop with MCP tools, streamed. The body is read loosely: `message`, `s
 ### `POST /recipes/{name}/run`
 
 `RunRecipeRequest {session_id?, voice_mode?, canvas_mode?, parameters?}`. The SSE matches
-`/chat/stream` frame for frame; never resumable. `400` with `missing` names required parameters.
+`/chat/stream` frame for frame; never resumable. `400` with `missing` names required parameters. `404`
+when there is no such recipe, and for a guest or an unlinked phone when it is not one they saved.
 
 ## Sessions
 
@@ -1176,8 +1199,8 @@ Speech synthesis is the in-process Kokoro engine (`AppState.tts`).
 | `DELETE /voice/calibrate` | optional `?variant=` (one variant as heard, e.g. the one a take just added) | `{cleared, message}`; with `variant`, `{removed, all_variants}` |
 | `POST /voice/wake/check` | multipart `audio` (WAV, at most 8 s), optional `phrase_only` (`true`) | `{heard, phrase}`; `413 segment_too_long`, `400 audio_must_be_wav`, `503 speech_recognition_unavailable` |
 | `POST /transcribe` | multipart `audio` | `{text}` |
-| `GET /audio/devices` | | `AudioDeviceStatus {input, output, updated_at_ms, source, pid, raised?, sound_server?}` |
-| `POST /audio/devices/test` | empty, or `{chime: bool}` | `AudioDeviceStatus` after a re-test |
+| `GET /audio/devices` | | `AudioDeviceStatus {input, output, updated_at_ms, source, pid, raised?, sound_server?}`; `403` naming the owner for a guest or an unlinked phone, as it names the household's own headphones and speakers |
+| `POST /audio/devices/test` | empty, or `{chime: bool}` | `AudioDeviceStatus` after a re-test; `403` as above |
 
 `/voice/sample` reads one fixed sentence in an installed voice on the pond's speaker, changing no
 setting: `400` for any other body, `404 unknown_voice` (it never downloads one),
@@ -1526,7 +1549,9 @@ Every schedule route answers `503 {"error":"scheduler not configured"}` when the
 start. A task is `Schedule {id, label, cron, fire_at, timezone, kind, paused, currently_running, last_run, next_run, created_at, ask_if_missed, missed_run, made_by}`, where `missed_run` is `{due_at}` while a missed run waits for an answer and `null` otherwise;
 `kind` is tagged by `type`: `agent_prompt {prompt}`, `webhook {webhook_url}`, `sensor_trigger`,
 `routine {actions}`, where each action is a rule action (`device_power`, `notify`), or
-`member_reminder {profile_id, prompt}`.
+`member_reminder {profile_id, prompt}`. A `routine` with no action, an `agent_prompt` action or a
+`notify` with neither `title` nor `body` is refused with `400`, so one read with its words withheld is not saved
+back without them.
 
 `made_by` is the profile id of the member who made it, taken from the caller and never from the
 body, or `null` when nobody is known to have: older schedules, timers, and what an unidentified
@@ -1536,6 +1561,11 @@ the household's, so any member's. Any member runs it or answers its missed run. 
 linked to nobody in a home of several, does none of this. The `403` names the owner, as every role
 refusal does. `made_by` does not make a schedule run with that member's memories: its result is
 spoken and shown to everyone, so only a `member_reminder` runs as someone.
+
+To a guest, and a device linked to nobody in a home of several, `GET /schedules`, `/schedules/upcoming`,
+`GET /rules` and `GET /rules/{id}` show a schedule or rule they did not make with its `prompt`,
+`webhook_url` and the words of its actions empty and `made_by` and `last_run` null. Its name, its time,
+whether it is paused, which device or signal a rule watches and which devices it switches stay.
 
 A listing shows a `member_reminder` in full to its member. To anyone else `GET /schedules` and
 `/schedules/upcoming`, and to everyone the suggestions, show it with an empty `prompt` and the label
@@ -1577,7 +1607,7 @@ See [architecture/memory_system.md](architecture/memory_system.md).
 
 | Route | Request | Response |
 |---|---|---|
-| `GET /memories` | | `[MemoryFragment]`, the 50 most recent |
+| `GET /memories` | | `[MemoryFragment]`, the 50 most recent of the caller's own and the household's; a guest gets their own alone, a device linked to nobody none |
 | `POST /memories` | `SaveMemoryRequest {content, tags?, source? (default "api"), segment?, importance?, tier?}` | `201` with the fragment (household-scoped; embedded at write, or by the sweep when the embedder fails) |
 | `PUT /memories/{id}` | `{content?, tier?}`; at least one | `204`; new `content` is re-embedded, a tier-only change keeps the vector |
 | `DELETE /memories/{id}` | | `204` |
@@ -1680,19 +1710,19 @@ rooms open to guests or the devices they were given, and `list_registered_device
 name no others. A command for a device that does not exist answers `success: false`, as a refused
 one does.
 | `GET /mcp/resources` | `?uri=` | `{contents: [{uri, text, ...}]}` |
-| `GET /agent/extras` | | `[PromptExtra {key, instruction, active, sort_order}]` |
+| `GET /agent/extras` | | `[PromptExtra {key, instruction, active, sort_order}]`; `instruction` is `""`, which no stored extra is, for a guest or an unlinked phone |
 | `POST /agent/extras` | `UpsertExtraRequest {key, instruction, active? (true), sort_order? (0)}` | `{key, status: "ok"}` |
 | `DELETE /agent/extras/{key}` | | `204` |
-| `GET /prompts` | | `[PromptTemplate {name, content, description, is_system, is_customized, factory_version, updated_at}]` |
-| `GET /prompts/{name}` | | the template |
+| `GET /prompts` | | `[PromptTemplate {name, content, description, is_system, is_customized, factory_version, updated_at}]`. For a guest or an unlinked phone a built-in the household edited has its shipped `content` and `description`, and one of the household's own both blank; each keeps `is_customized: true` and has a blank `updated_at` |
+| `GET /prompts/{name}` | | the template, as `GET /prompts` lists it |
 | `PUT /prompts/{name}` | `{content, description?}` | the template |
 | `DELETE /prompts/{name}` | | `204`; `403` for a built-in |
 | `POST /prompts/{name}/reset` | | the factory template; `400` unless `balanced`, `concise`, `technical` or `warm` |
-| `GET /skills` | | `[UserSkill {id, name, description, icon, content, active, created_at}]` |
-| `POST /skills` | `{name, description?, icon?, content}` | `201` with the skill |
-| `PUT /skills/{id}` | `{name?, description?, icon?, content?, active?}` | the skill |
+| `GET /skills` | | `[UserSkill {id, name, description, icon, content, active, created_at}]`; `content` is `""` for a guest or an unlinked phone |
+| `POST /skills` | `{name, description?, icon?, content}` | `201` with the skill; `400` for a blank `name` or `content` |
+| `PUT /skills/{id}` | `{name?, description?, icon?, content?, active?}` | the skill; `400` as above |
 | `DELETE /skills/{id}` | | `204` |
-| `GET /recipes` | | `[AgentRecipe {id, name, description, yaml, active, created_at} + title, parameters, extensions, activities]` |
+| `GET /recipes` | | `[AgentRecipe {id, name, description, yaml, active, created_at} + title, parameters, extensions, activities]`; a guest's own only, and none for an unlinked phone |
 | `POST /recipes` | `{name, description?, yaml}` | `201`; `403` for a guest, and for a caller linked to nobody in a home of several |
 | `PUT /recipes/{id}` | `{description?, yaml?, active?}` | the recipe |
 | `DELETE /recipes/{id}` | | `204` |
@@ -1730,7 +1760,7 @@ reply; a failure the caller can act on is `200 {ok: false, code, error}`. See
 | `GET /musickit/developer-token` | `?probe=true` | `{token, expires_at}`, or with `probe` `{available}` |
 | `GET /player/state` | `?service=` | `{attached, state}` |
 | `GET /player/status` | | `{attached, configured}` |
-| `GET /player/user-token` | `?service=spotify&refresh=` | `{token}` |
+| `GET /player/user-token` | `?service=spotify&refresh=` | `{token}`; `403` naming the owner for a guest or an unlinked phone |
 | `POST /player/egress-policy` | `{url, method?}` | whether the network setting allows it |
 | `POST /extension/egress` | `{url, method?, extension}` | the same, logged as `giap-<extension>` |
 | `GET /music/now-playing` | | `{connected, service, player, playing, ...}`, or `204` |

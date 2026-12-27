@@ -597,6 +597,8 @@ pub struct ChildPlan {
     pub prefill_rebuild: bool,
     /// [`TaskSpec::nudge`].
     pub nudge: Option<ReportNudge>,
+    /// [`TaskSpec::from_visitor`].
+    pub from_visitor: bool,
 }
 
 /// Turns a nudge may take: one to report, and one in case the report call is refused once.
@@ -877,6 +879,7 @@ pub fn build_child_plan(
         prefill_retention: spec.prefill_retention(),
         prefill_rebuild: spec.rebuilds_prefill(),
         nudge: spec.nudge().cloned(),
+        from_visitor: spec.from_visitor(),
     })
 }
 
@@ -1054,11 +1057,9 @@ async fn drive_run(
     );
 
     let max_turns = plan.max_turns;
-    let _bound = pond_core::shared::services::child_sessions::process_child_sessions().bind(
-        &plan_child_session_id,
-        &parent_session_id,
-        plan_scope,
-    );
+    let _bound = pond_core::shared::services::child_sessions::process_child_sessions()
+        .bind(&plan_child_session_id, &parent_session_id, plan_scope)
+        .with_visitor(plan.from_visitor);
     // A child's engine calls take the model's one context rather than a second beside the parent's.
     let (compile, retention) = (plan.compile_shape.clone(), plan.prefill_retention);
     let rebuild = plan.prefill_rebuild;
