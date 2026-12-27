@@ -122,6 +122,8 @@ void i18n.use(initReactI18next).init({
       food_health: 'Food and health', place: 'Place', date: 'Date', instruction: 'Standing instruction',
     },
   }, chat: {
+    heard: 'Goose heard: “{{words}}”',
+    voiceNote: 'Voice note',
     steps: 'Steps',
   }, faces: {
     downloading: 'Face recognition is getting ready. The Pond is downloading its face models, which can take a while on a slow connection. It switches on by itself when they arrive; there is no need to restart anything.',

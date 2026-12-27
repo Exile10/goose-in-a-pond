@@ -4433,6 +4433,8 @@ async fn drive_turn(
     // ── Persist the assistant turn ────────────────────────────────────
     // A cancel with no output drops the orphaned user message; output or a timeout keeps both.
     let said_nothing = turn.full_text.trim().is_empty() && turn.tool_results.is_empty();
+    // Whether the words of a voice note are in its row's note, for a client that shows them.
+    let mut hearing = false;
     if cancelled && said_nothing {
         match state
             .session_storage
@@ -4465,6 +4467,11 @@ async fn drive_turn(
                 Some(&model_name_for_done),
             )
             .await;
+        if let Some(note) = pond_core::models::domain::audio_input::unworded_note(&req.audio) {
+            hearing = chat_service
+                .keep_words_used_for(note, &user_message_id)
+                .await;
+        }
     }
 
     // Resolved once so telemetry and the growth monitor agree. The catalog row (rung 3) is the
@@ -4629,6 +4636,8 @@ async fn drive_turn(
         "interrupted": cancelled || timed_out,
         "run_id": run.run_id,
         "session_id": session_id,
+        "user_message_id": user_message_id,
+        "hearing": hearing,
         "model_role": model_role,
         "model_name": model_name_for_done,
         "usage": {
@@ -5084,9 +5093,7 @@ async fn list_sessions(
                 .ok()
                 .flatten()
                 .as_deref()
-                .map(|text| {
-                    derived_session_label(pond_core::models::domain::audio_input::as_shown(text))
-                })
+                .map(derived_session_label)
                 .filter(|t| !t.is_empty()),
         };
 
@@ -5176,10 +5183,18 @@ async fn session_picture(state: &AppState, session_id: &str, fetches: &mut usize
     None
 }
 
-/// Short label from a session's first user message, for the untitled-session fallback.
+/// Short label from a session's first user message, for the untitled-session fallback. A voice note
+/// is named only when nothing was typed with it.
 fn derived_session_label(text: &str) -> String {
+    use pond_core::models::domain::audio_input::{is_wordless, typed_text};
     const MAX_CHARS: usize = 40;
-    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if is_wordless(text) {
+        return "Voice note".to_string();
+    }
+    let cleaned = typed_text(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let cleaned = cleaned.trim_matches('"').trim_matches('\'').trim();
     if cleaned.chars().count() <= MAX_CHARS {
         cleaned.to_string()
@@ -14685,10 +14700,14 @@ async fn agent_chat_stream(
             &audio,
             &documents,
         );
-        if let Err(e) = chat_service.persist_user_message_with_images(&saved_text, images.clone()).await {
-            yield Ok(Event::default().data(json!({"error": format!("Failed to persist user message: {}", e)}).to_string()));
-            return;
-        }
+        let user_message_id = match chat_service.persist_user_message_with_images(&saved_text, images.clone()).await {
+            Ok(id) => id,
+            Err(e) => {
+                yield Ok(Event::default().data(json!({"error": format!("Failed to persist user message: {}", e)}).to_string()));
+                return;
+            }
+        };
+        let recording = pond_core::models::domain::audio_input::unworded_note(&audio).cloned();
 
         // As every turn path does before the model: wait out a quiet compaction in the way.
         if let Some(wait) = state.runs.quiet_passes().turn_arrives(&session_id) {
@@ -14753,8 +14772,19 @@ async fn agent_chat_stream(
                                     Event::default().data(turn_stats_frame(&s))
                                 );
                             }
+                            let hearing = match &recording {
+                                Some(note) => {
+                                    chat_service.keep_words_used_for(note, &user_message_id).await
+                                }
+                                None => false,
+                            };
                             yield Ok::<Event, std::convert::Infallible>(Event::default().data(
-                                json!({"done": true, "session_id": session_id.clone()}).to_string()
+                                json!({
+                                    "done": true,
+                                    "session_id": session_id.clone(),
+                                    "user_message_id": user_message_id.clone(),
+                                    "hearing": hearing,
+                                }).to_string()
                             ));
                         }
                     }
@@ -24194,6 +24224,17 @@ mod tests {
     #[test]
     fn derived_session_label_strips_wrapping_quotes() {
         assert_eq!(derived_session_label("\"hello world\""), "hello world");
+    }
+
+    #[test]
+    fn derived_session_label_never_shows_a_voice_notes_stored_mark() {
+        for (row, label) in [
+            ("[Voice note]", "Voice note"),
+            ("[spoken]", "Voice note"),
+            ("About the roof\n[Voice note]", "About the roof"),
+        ] {
+            assert_eq!(derived_session_label(row), label, "{row:?}");
+        }
     }
 
     #[test]

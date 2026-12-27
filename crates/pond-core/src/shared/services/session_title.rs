@@ -7,8 +7,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
+use crate::models::domain::audio_input::typed_text;
 use crate::models::domain::message::{ChatMessage, Role};
 use crate::models::ports::provider::LlmProvider;
+use crate::user_data::domain::session::SessionMessage;
 use crate::user_data::ports::session_storage::SessionStorage;
 
 pub const MAX_TITLE_WORDS: usize = 10;
@@ -377,7 +379,7 @@ fn derive_fallback_title(text: &str) -> String {
     const MAX_WORDS: usize = 6;
     const MAX_CHARS: usize = 60;
 
-    let cleaned = text.trim().trim_matches('"').trim_matches('\'');
+    let cleaned = typed_text(text).trim_matches('"').trim_matches('\'');
     let title = cleaned
         .split_whitespace()
         .take(MAX_WORDS)
@@ -388,32 +390,38 @@ fn derive_fallback_title(text: &str) -> String {
     title.chars().take(MAX_CHARS).collect()
 }
 
+/// A message's words: a recording's mark in a user row is not something anybody said.
+fn words_of(m: &SessionMessage) -> &str {
+    match m.message.role {
+        Role::User => typed_text(&m.message.content),
+        _ => &m.message.content,
+    }
+}
+
 /// First user message plus the tail: what the conversation was for, and what it became.
-fn transcript_evidence(messages: &[crate::user_data::domain::session::SessionMessage]) -> String {
+fn transcript_evidence(messages: &[SessionMessage]) -> String {
     let mut lines: Vec<String> = Vec::new();
 
-    let unsaid = |m: &crate::user_data::domain::session::SessionMessage| {
-        m.message.role == Role::User
-            && crate::models::domain::audio_input::is_wordless(&m.message.content)
-    };
-    if let Some(first_user) = messages
+    if let Some(opening) = messages
         .iter()
-        .find(|m| m.message.role == Role::User && !unsaid(m))
+        .filter(|m| m.message.role == Role::User)
+        .map(words_of)
+        .find(|words| !words.is_empty())
     {
         lines.push(format!(
             "Opened with: {}",
-            truncate(&first_user.message.content, EVIDENCE_CHARS_PER_MESSAGE)
+            truncate(opening, EVIDENCE_CHARS_PER_MESSAGE)
         ));
     }
 
     let tail_start = messages.len().saturating_sub(EVIDENCE_MESSAGES);
-    for m in messages[tail_start..].iter().filter(|m| !unsaid(m)) {
+    for m in &messages[tail_start..] {
         let who = match m.message.role {
             Role::User => "User",
             Role::Assistant => "Assistant",
             _ => continue,
         };
-        let body = truncate(&m.message.content, EVIDENCE_CHARS_PER_MESSAGE);
+        let body = truncate(words_of(m), EVIDENCE_CHARS_PER_MESSAGE);
         if !body.trim().is_empty() {
             lines.push(format!("{who}: {body}"));
         }
@@ -691,7 +699,6 @@ mod tests {
 
     #[test]
     fn a_recording_is_no_evidence_of_what_was_asked() {
-        use crate::user_data::domain::session::SessionMessage;
         let rows: Vec<SessionMessage> = [
             ChatMessage::user("[spoken]"),
             ChatMessage::assistant("Nine degrees and rain."),
@@ -707,6 +714,19 @@ mod tests {
             transcript_evidence(&rows),
             "Opened with: and on Sunday?\nAssistant: Nine degrees and rain.\n\
              Assistant: Tomorrow is dry.\nUser: and on Sunday?"
+        );
+    }
+
+    #[test]
+    fn text_typed_with_a_recording_is_evidence_without_the_recordings_mark() {
+        let row = SessionMessage::new(
+            "m0".to_string(),
+            "s".to_string(),
+            ChatMessage::user("About the roof\n[Voice note]"),
+        );
+        assert_eq!(
+            transcript_evidence(&[row]),
+            "Opened with: About the roof\nUser: About the roof"
         );
     }
 
@@ -962,5 +982,9 @@ mod tests {
             "so I was wondering whether we"
         );
         assert_eq!(derive_fallback_title("   "), "");
+        assert_eq!(
+            derive_fallback_title("About the roof\n[Voice note]"),
+            "About the roof"
+        );
     }
 }

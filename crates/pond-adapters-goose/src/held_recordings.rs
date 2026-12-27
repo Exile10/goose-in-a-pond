@@ -84,6 +84,13 @@ pub(crate) fn words_for(data: &str) -> Option<String> {
     find(&id_of(data).0).and_then(|clip| clip.words.map(|w| w.to_string()))
 }
 
+/// The words the model was given in place of the recording whose base64 is `data`, if it was.
+pub(crate) fn settled_words(data: &str) -> Option<String> {
+    find(&id_of(data).0)
+        .filter(|clip| clip.as_words)
+        .and_then(|clip| clip.words.map(|words| words.to_string()))
+}
+
 /// A recording as the text that stands for it.
 pub(crate) fn worded(words: &str) -> MessageContent {
     MessageContent::text(format!("The voice note, as words: {words}"))
@@ -283,7 +290,9 @@ mod tests {
     fn one_settled_as_words_stays_words_and_needs_no_encoder() {
         let first = clip(6);
         let id = hold_heard(&first, "audio/wav", Some(""));
+        assert_eq!(settled_words(&first), None, "the sound itself still goes");
         settle_as_words(&first, "what time is it");
+        assert_eq!(settled_words(&first).as_deref(), Some("what time is it"));
         let words = "The voice note, as words: what time is it";
         let this_turn = resolve(&[spoken("", &id)], |_| panic!("nothing earlier to hear"))
             .expect("a reference was found");

@@ -218,11 +218,38 @@ extraction and research briefs leave it out. Older rows say `[spoken]`; they are
 the same way, and clients are given `[Voice note]` for them. A wordless recording that no model can
 hear makes no turn.
 
+### What Goose heard
+
+A voice note the model hears as sound leaves no words, so a misheard name looks like a wrong answer.
+The chat shows words under a voice note only when the pond already has them: when memory was short and
+the model was given a transcription in place of the sound. The engine adapter looks them up
+(`Agent::words_used_for`), and they are kept in the message's note as `heard`, `by: whisper`. In a
+room they are also told as a `heard` event before `turn_complete`. No model is called and nothing waits
+for them. Any other voice note is shown as "Voice note", with nothing under it.
+
+The recording is not kept, so the desktop's Regenerate asks again with the typed text and these words, and
+is not offered for a voice note without them.
+
+**Asking the model afterwards was tried and dropped (2026-12-27).** The idea was to ask the model that
+heard the sound which words were in it, once its turn was over. Measured on six recordings with Gemma
+E4B, one quantisation, on a Mac:
+
+| How it was asked | Result |
+|---|---|
+| A question behind the turn's last call, with the sound still in the cache | Right on 1 of 6 |
+| The same with two other wordings | 0 of 6 for both: it says it cannot access voice messages |
+| The recording sent again with Google's documented transcription prompt | 5 of 6 finished: 3 right, 2 answered "no audio was provided". 24 to 166 s each |
+
+A wrong caption is worse than none, since it blames the hearing for an answer that heard correctly, and
+a minute of the model's time is too much for a caption. It was not tried on the Orin, or with another
+quantisation or model, so this says nothing about those.
+
 | `kind` | Meaning |
 |---|---|
 | `room_request_path` | What the ear did with what it heard (`path`, `voiced_ms`): `wake_recording`, `wake_words`, `wake_phrase_alone`, `wake_then_listening_on`, `short_request`, `recording`, `words`, `too_little_speech`, `only_noise`, `nothing_said`, `listen_ended`, and `capture_*` for a capture from outside the ear |
 | `room_wake_in_a_listen` | The wake word ended a listen under way; its request is a new one |
 | `room_listen_while_paused` | A listen asked for while the ear is paused ended at once |
+| `voice_note_words` | A transcription had stood in for a voice note, and its words were looked up to be kept (`chars`) |
 | `voice_turn_heard` | The model gets the recording (`seconds`, `voiced_ms`, `worded`) |
 | `voice_turn_unheard` | A wordless recording had no model to hear it, so no turn was made |
 | `voice_follow_up` | Whether the next listen is open (`listening`, `asked`, `unheard_follow_ups`) |

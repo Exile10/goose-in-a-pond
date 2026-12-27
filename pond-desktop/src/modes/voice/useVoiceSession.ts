@@ -265,6 +265,13 @@ export function useVoiceSession(): VoiceSessionAPI {
       }),
     );
 
+    // voice-heard: the words made out in a request whose transcript had none.
+    unlistenersRef.current.push(
+      listen("voice-heard", (payload) => {
+        if (payload?.text) dispatch({ type: "SET_HEARD_WORDS", payload: payload.text });
+      }),
+    );
+
     // voice-audio-level: live mic RMS during wait/recording, throttled Rust-side.
     unlistenersRef.current.push(
       listen("voice-audio-level", (payload) => {

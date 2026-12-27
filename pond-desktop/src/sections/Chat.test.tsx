@@ -43,6 +43,7 @@ vi.mock("../api/PondApiClient", () => ({
     compactSession: vi.fn(),
     retitleSession: vi.fn(),
     renameSession: vi.fn(),
+    deleteMessagesFrom: vi.fn(),
   },
 }));
 
@@ -1075,6 +1076,33 @@ describe("Chat history, a result the pond did not keep", () => {
     render(<Chat />);
     await screen.findByText("Power should be back by 6 pm.");
     expect(document.querySelector(".kept-note")).toBeNull();
+  });
+});
+
+describe("Chat: asking a voice note again", () => {
+  const openWith = async (over: Parameters<typeof userRow>[0]) => {
+    vi.mocked(api.getSessionMessages).mockResolvedValue([userRow(over), assistantRow()]);
+    await openSession("sess-1");
+    render(<Chat />);
+    await screen.findByText("Power should be back by 6 pm.");
+  };
+
+  it("sends what was typed and the words the pond has, not the stored mark", async () => {
+    vi.mocked(api.deleteMessagesFrom).mockResolvedValue(undefined);
+    vi.mocked(api.chatStream).mockReturnValue(makeStream([{ done: true, session_id: "sess-1", type: "done" }]));
+    await openWith({ content: "For Saturday\n[Voice note]", note: { heard: { text: "how far is Ndenderu" } } });
+
+    fireEvent.click(screen.getByTitle("Regenerate response"));
+
+    await waitFor(() => expect(api.chatStream).toHaveBeenCalled());
+    expect(api.deleteMessagesFrom).toHaveBeenCalledWith("sess-1", "user-1");
+    expect(vi.mocked(api.chatStream).mock.calls[0][0]).toBe("For Saturday\nhow far is Ndenderu");
+  });
+
+  it("is not offered when the pond has no words for the note", async () => {
+    await openWith({ content: "For Saturday\n[Voice note]" });
+    expect(screen.queryByTitle("Regenerate response")).toBeNull();
+    expect(screen.getByTitle("Good response — use for training")).toBeTruthy();
   });
 });
 

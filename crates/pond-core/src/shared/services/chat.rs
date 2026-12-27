@@ -1,5 +1,5 @@
-use crate::models::domain::audio_input::is_wordless;
-use crate::models::domain::message::{ChatMessage, Role, ToolCallRecord};
+use crate::models::domain::audio_input::{is_wordless, typed_text, unworded_note};
+use crate::models::domain::message::{AudioAttachment, ChatMessage, Role, ToolCallRecord};
 use crate::models::ports::agent::Agent;
 use crate::models::ports::interrupt::InterruptWatch;
 use crate::models::ports::provider::LlmProvider;
@@ -343,7 +343,7 @@ fn derive_title_from_text(text: &str) -> String {
     const MAX_WORDS: usize = 6;
     const MAX_CHARS: usize = 60;
 
-    let cleaned = text.trim().trim_matches('"').trim_matches('\'');
+    let cleaned = typed_text(text).trim_matches('"').trim_matches('\'');
     let title = cleaned
         .split_whitespace()
         .take(MAX_WORDS)
@@ -1881,21 +1881,53 @@ impl ChatService {
         Ok(())
     }
 
-    /// Persist a confirmed voice turn exactly once, keyed to the confirmed transcript.
+    /// Keeps the words the model was given in place of `recording` in the note of the message stored
+    /// as `message_id`, and says whether there were any.
+    pub async fn keep_words_used_for(&self, recording: &AudioAttachment, message_id: &str) -> bool {
+        let Some(heard) = self.agent.words_used_for(recording) else {
+            return false;
+        };
+        let note = MessageNote {
+            heard: Some(heard),
+            ..Default::default()
+        };
+        let kept = self
+            .session_storage
+            .set_message_note(&self.session_id(), message_id, &note)
+            .await;
+        if let Err(e) = &kept {
+            tracing::warn!(error = %e, "could not keep the words made out in a voice note");
+        }
+        kept.is_ok()
+    }
+
+    /// Persist a confirmed voice turn exactly once, keyed to the confirmed transcript. `recording`
+    /// is the request's, when the transcript has no words for it.
     async fn persist_confirmed_turn(
         &self,
         confirmed_message: &str,
+        recording: Option<&AudioAttachment>,
         response_text: &str,
         usage: Option<&crate::models::ports::provider::UsageStats>,
     ) -> Result<()> {
         self.ensure_session().await;
         let user_msg = ChatMessage::user(confirmed_message.to_string());
+        let heard = recording.and_then(|clip| self.agent.words_used_for(clip));
+        let words = heard.as_ref().map(|h| h.text.clone());
         let session_msg =
-            SessionMessage::new(Uuid::new_v4().to_string(), self.session_id(), user_msg);
+            SessionMessage::new(Uuid::new_v4().to_string(), self.session_id(), user_msg).with_note(
+                MessageNote {
+                    heard,
+                    ..Default::default()
+                },
+            );
         self.session_storage
             .add_message(self.session_id(), session_msg)
             .await?;
         self.member_turn_saved().await;
+        if let Some(text) = words {
+            self.emit_event(WorkflowEvent::Heard { text });
+        }
 
         self.persist_assistant_response(response_text, usage)
             .await?;
@@ -2278,6 +2310,7 @@ impl ChatService {
                 });
             }
 
+            let recording = unworded_note(&audio).cloned();
             let input_for_task = input.clone();
             let chat_handle = reusable_speculative.unwrap_or_else(|| {
                 let svc = self.clone();
@@ -2371,7 +2404,9 @@ impl ChatService {
                         true => DOUBTFUL_FOLLOW_UPS,
                         false => WORDLESS_FOLLOW_UPS,
                     };
-                    let kept = self.finalize_confirmed_turn(chat_result, &input).await;
+                    let kept = self
+                        .finalize_confirmed_turn(chat_result, &input, recording.as_ref())
+                        .await;
                     // A room keeps talking after a reply; only an asked question expects an answer,
                     // and noise answers every "say it again?" until something stops asking.
                     let listening = kept && asked && unheard_follow_ups < most;
@@ -2446,12 +2481,18 @@ impl ChatService {
         &self,
         chat_result: std::result::Result<Result<TurnOutcome>, tokio::task::JoinError>,
         input: &str,
+        recording: Option<&AudioAttachment>,
     ) -> bool {
         match chat_result {
             Ok(Ok(outcome)) => {
                 let response_text = outcome.text.clone();
                 if let Err(e) = self
-                    .persist_confirmed_turn(input, &response_text, outcome.usage.as_ref())
+                    .persist_confirmed_turn(
+                        input,
+                        recording,
+                        &response_text,
+                        outcome.usage.as_ref(),
+                    )
                     .await
                 {
                     // E.g. SQLITE_BUSY: serve and the child both write the WAL.
@@ -2541,6 +2582,12 @@ impl ChatService {
                 tracing::debug!(
                     who = who.as_ref().map(|w| w.profile_id.as_str()),
                     "Wake word heard"
+                );
+            }
+            WorkflowEvent::Heard { text } => {
+                tracing::debug!(
+                    chars = text.chars().count(),
+                    "Request went to the model as words"
                 );
             }
             WorkflowEvent::Interrupt { why } => {
@@ -3236,6 +3283,7 @@ mod tests {
         service
             .persist_confirmed_turn(
                 "what's the weather",
+                None,
                 &response.text,
                 response.usage.as_ref(),
             )
@@ -3900,11 +3948,22 @@ mod tests {
         }
     }
 
+    use crate::user_data::domain::message_note::{Heard, HeardBy};
+
     /// Answers every turn with a question, as a model does that could not make a recording out.
     #[derive(Default)]
     struct AsksAgain {
         requests: std::sync::Mutex<Vec<AgentRequest>>,
         uses_a_tool: bool,
+        /// The words its model was given in place of every recording.
+        heard: Option<Heard>,
+    }
+
+    fn heard(text: &str) -> Heard {
+        Heard {
+            text: text.to_string(),
+            by: HeardBy::Whisper,
+        }
     }
 
     const SAY_IT_AGAIN: &str = "I could not make out that voice note. Could you say it again?";
@@ -3942,6 +4001,97 @@ mod tests {
             });
             events.push(done);
             Ok(futures::stream::iter(events.into_iter().map(Ok)).boxed())
+        }
+
+        fn words_used_for(&self, _recording: &AudioAttachment) -> Option<Heard> {
+            self.heard.clone()
+        }
+    }
+
+    /// One wordless room request to an agent whose model was given `heard` in its place: the row
+    /// saved for it, and what the shell was told after its transcript.
+    async fn room_request_worded_as(heard: Option<Heard>) -> (SessionMessage, Vec<WorkflowEvent>) {
+        let storage = Arc::new(InMemorySessionStorage::new());
+        storage
+            .create_session("unworded".to_string())
+            .await
+            .unwrap();
+        let collector = EventCollector::default();
+        let agent = Arc::new(AsksAgain {
+            heard,
+            ..Default::default()
+        });
+        let svc = ChatService::new(agent, "unworded".to_string(), storage.clone())
+            .with_voice_input(Unworded::recorded(&[3000]))
+            .with_voice_output(Arc::new(CapturingSpeak::default()))
+            .with_model_hearing(Arc::new(Hears(true)))
+            .with_event_sink(collector.sink());
+        run_bounded(&svc).await.unwrap();
+
+        let asked = storage.get_messages("unworded").await.unwrap()[0].clone();
+        assert_eq!(asked.message.content, UNWORDED_SPEECH);
+        let events = collector.events.lock().unwrap().clone();
+        let told = events
+            .into_iter()
+            .skip_while(|e| !matches!(e, WorkflowEvent::Transcript { .. }))
+            .collect();
+        (asked, told)
+    }
+
+    #[tokio::test]
+    async fn words_the_model_was_given_for_a_room_request_are_kept_and_told_before_it_ends() {
+        let words = heard("how far is Ndenderu");
+        let (asked, told) = room_request_worded_as(Some(words.clone())).await;
+        assert_eq!(asked.note.unwrap().heard, Some(words));
+        let at = |wanted: fn(&WorkflowEvent) -> bool| told.iter().position(wanted);
+        let heard_at =
+            at(|e| matches!(e, WorkflowEvent::Heard { text } if text == "how far is Ndenderu"));
+        assert!(heard_at.is_some(), "{told:?}");
+        assert!(heard_at < at(|e| matches!(e, WorkflowEvent::TurnComplete { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_room_request_the_model_heard_itself_has_no_words_to_keep_or_tell() {
+        let (asked, told) = room_request_worded_as(None).await;
+        assert_eq!(asked.note, None);
+        assert!(!told
+            .iter()
+            .any(|e| matches!(e, WorkflowEvent::Heard { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_sent_notes_words_are_kept_under_it_and_without_words_nothing_is_stored_or_awaited() {
+        let storage = Arc::new(InMemorySessionStorage::new());
+        storage
+            .create_session("unworded".to_string())
+            .await
+            .unwrap();
+        let recording = AudioAttachment {
+            data: "UklGRg==".to_string(),
+            mime_type: "audio/wav".to_string(),
+            name: None,
+            heard_as: None,
+        };
+        for words in [Some(heard("tea at four")), None] {
+            let agent = Arc::new(AsksAgain {
+                heard: words.clone(),
+                ..Default::default()
+            });
+            let svc = ChatService::new(agent.clone(), "unworded".to_string(), storage.clone());
+            let id = svc
+                .persist_user_message_with_images(UNWORDED_SPEECH, Vec::new())
+                .await
+                .unwrap();
+            // What the route tells the phone to look for: without words, nothing is to come.
+            let kept = svc.keep_words_used_for(&recording, &id).await;
+            assert_eq!(kept, words.is_some());
+            let saved = storage.get_messages("unworded").await.unwrap();
+            let row = saved.into_iter().find(|m| m.id == id).unwrap();
+            assert_eq!(row.note.and_then(|n| n.heard), words);
+            assert!(
+                agent.requests.lock().unwrap().is_empty(),
+                "the model is never asked for them"
+            );
         }
     }
 
@@ -4075,6 +4225,19 @@ mod tests {
             .unwrap();
         svc.ensure_session_title().await;
         assert_eq!(title().await.as_deref(), Some("water the plants on Friday"));
+    }
+
+    #[tokio::test]
+    async fn a_note_sent_with_typed_text_titles_a_session_by_the_text_alone() {
+        let storage = Arc::new(InMemorySessionStorage::new());
+        storage.create_session("s".to_string()).await.unwrap();
+        let svc = ChatService::new(Arc::new(MockAgent::new()), "s".to_string(), storage.clone());
+        svc.persist_user_message("About the roof\n[Voice note]")
+            .await
+            .unwrap();
+        svc.ensure_session_title().await;
+        let title = storage.get_session("s").await.unwrap().title;
+        assert_eq!(title.as_deref(), Some("About the roof"));
     }
 
     async fn voice_turn_request(hears: Hears, wav: &[u8]) -> AgentRequest {
@@ -4437,6 +4600,7 @@ mod tests {
                     barged_in: None,
                 })),
                 "what is the answer",
+                None,
             )
             .await;
 

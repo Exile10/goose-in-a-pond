@@ -21,7 +21,8 @@ import { ToolCallChip } from "../components/ToolCallChip";
 import { AskQuestionsCard } from "../components/AskQuestionsCard";
 import { ASK_TOOL } from "../mygoose/questionShape";
 import { KeptResultNote } from "../components/KeptResultNote";
-import { NoteFromLine, ReceiptChips, SuggestionOffer } from "../components/MessageNoteView";
+import { HeardLine, NoteFromLine, ReceiptChips, SuggestionOffer, VoiceNoteText } from "../components/MessageNoteView";
+import { askAgainText, typedWithVoiceNote } from "../state/messageNote";
 import { ChatHistory, type OpenOrigin } from "./ChatHistory";
 import { WaitingLine } from "../components/WaitingLine";
 import { ThinkingPlaceholder } from "../components/ThinkingPlaceholder";
@@ -508,7 +509,7 @@ export function Chat() {
 
   const startEditing = useCallback((msg: Message) => {
     setEditingId(msg.id);
-    setEditText(msg.text);
+    setEditText(typedWithVoiceNote(msg.text) ?? msg.text);
   }, []);
 
   const cancelEditing = useCallback(() => {
@@ -523,13 +524,24 @@ export function Chat() {
     void truncateAndResend(msg, trimmed);
   }, [editText, truncateAndResend]);
 
+  const precedingUser = useCallback((agentMsg: Message) => {
+    const idx = messages.findIndex((m) => m.id === agentMsg.id);
+    return idx === -1 ? undefined : [...messages.slice(0, idx)].reverse().find((m) => m.role === "user");
+  }, [messages]);
+
   // Regenerates from the preceding user message, so the old pair is replaced by one fresh pair.
   const refreshResponse = useCallback((agentMsg: Message) => {
-    const idx = messages.findIndex((m) => m.id === agentMsg.id);
-    const precedingUser = idx === -1 ? undefined : [...messages.slice(0, idx)].reverse().find((m) => m.role === "user");
-    if (!precedingUser) return;
-    void truncateAndResend(precedingUser, precedingUser.text);
-  }, [messages, truncateAndResend]);
+    const asked = precedingUser(agentMsg);
+    const text = asked && askAgainText(asked.text, asked.note);
+    if (!asked || text == null) return;
+    void truncateAndResend(asked, text);
+  }, [precedingUser, truncateAndResend]);
+
+  // A voice note without words cannot be asked again: the pond does not keep the recording.
+  const canRefresh = (agentMsg: Message) => {
+    const asked = precedingUser(agentMsg);
+    return !asked || askAgainText(asked.text, asked.note) !== null;
+  };
 
   // Clicking the active thumb clears the vote (`null`). Optimistic; reverted if the PUT fails.
   const setFeedback = useCallback((msg: Message, liked: boolean) => {
@@ -840,6 +852,8 @@ export function Chat() {
                   ) : (
                     msg.role === "agent" && msg.text && !msg.error
                       ? <MarkdownText source={msg.text} />
+                      : msg.role === "user" && typedWithVoiceNote(msg.text) !== null
+                      ? <VoiceNoteText text={msg.text} />
                       : msg.text || (msg.streaming
                       ? msg.waiting && msg.status
                         ? <WaitingLine message={msg.status} />
@@ -850,13 +864,14 @@ export function Chat() {
                   )}
                 </div>
                 {msg.role === "agent" && <ReceiptChips note={msg.note} />}
+                {msg.role === "user" && <HeardLine note={msg.note} />}
                 {msg.role === "agent" && !msg.streaming && (
                   <SuggestionOffer localId={msg.id} messageId={msg.backendId} sessionId={run.sessionId} note={msg.note} />
                 )}
-                {/* Copy / edit — user messages only */}
-                {msg.role === "user" && editingId !== msg.id && (
+                {/* Copy / edit — user messages only, and not a voice note with nothing typed */}
+                {msg.role === "user" && editingId !== msg.id && typedWithVoiceNote(msg.text) !== "" && (
                   <div className="ch-bubble__actions" role="group" aria-label="Message actions">
-                    <button type="button" className="ch-bubble__action" title="Copy" onClick={() => copyMessageText(msg.text)}>
+                    <button type="button" className="ch-bubble__action" title="Copy" onClick={() => copyMessageText(typedWithVoiceNote(msg.text) ?? msg.text)}>
                       <Copy size={13} aria-hidden />
                     </button>
                     <button
@@ -876,15 +891,17 @@ export function Chat() {
                     <button type="button" className="ch-bubble__action" title="Copy" onClick={() => copyMessageText(msg.text)}>
                       <Copy size={13} aria-hidden />
                     </button>
-                    <button
-                      type="button"
-                      className="ch-bubble__action"
-                      title="Regenerate response"
-                      disabled={!msg.backendId || busy}
-                      onClick={() => refreshResponse(msg)}
-                    >
-                      <RefreshCw size={13} aria-hidden />
-                    </button>
+                    {canRefresh(msg) && (
+                      <button
+                        type="button"
+                        className="ch-bubble__action"
+                        title="Regenerate response"
+                        disabled={!msg.backendId || busy}
+                        onClick={() => refreshResponse(msg)}
+                      >
+                        <RefreshCw size={13} aria-hidden />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className={`ch-bubble__action${msg.liked === true ? " ch-bubble__action--liked" : ""}`}

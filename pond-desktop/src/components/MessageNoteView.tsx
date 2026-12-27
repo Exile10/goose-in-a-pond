@@ -1,15 +1,37 @@
 import { useState } from "react";
-import { AlertTriangle, Check, Loader2 } from "lucide-react";
+import { AlertTriangle, Check, Loader2, Mic } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { api } from "../api/PondApiClient";
 import { ApiError } from "../api/types";
 import type { MessageNote, NoteReceipt } from "../api/types";
 import { openSession, patchMessage, sendTurn } from "../state/chatRunStore";
-import { OFFER_CLOSED_LABEL, fromLine, receiptLine } from "../state/messageNote";
+import { OFFER_CLOSED_LABEL, fromLine, receiptLine, typedWithVoiceNote } from "../state/messageNote";
 
 /** The one quiet line above a message that the pond wrote on its own. */
 export function NoteFromLine({ note }: { note: MessageNote | undefined }) {
   if (!note?.from) return null;
   return <p className="msg-note__from">{fromLine(note.from)}</p>;
+}
+
+/** A spoken message nobody wrote down, with what was typed beside it, in place of the mark the pond stores. */
+export function VoiceNoteText({ text }: { text: string }) {
+  const { t } = useTranslation();
+  const typed = typedWithVoiceNote(text);
+  return (
+    <>
+      {typed && <>{typed}<br /></>}
+      <span className="msg-note__voice">
+        <Mic size={14} aria-hidden /> {t("chat.voiceNote")}
+      </span>
+    </>
+  );
+}
+
+/** Under a voice note: the words Goose made out, so a misheard name shows. */
+export function HeardLine({ note }: { note: MessageNote | undefined }) {
+  const { t } = useTranslation();
+  if (!note?.heard) return null;
+  return <p className="msg-note__from">{t("chat.heard", { words: note.heard.text })}</p>;
 }
 
 function Chip({ receipt }: { receipt: NoteReceipt }) {

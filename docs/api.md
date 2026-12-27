@@ -311,7 +311,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | POST | /transcribe | token +onb | | Transcribe multipart audio |
 | GET | /voice/room | token +onb | | Room voice: switched on, able to listen or why not, its state, wake detector and last speaker |
 | PUT | /voice/room | token +onb | `{enabled}` | Switch room voice on or off now, saved as `voice_room_enabled` |
-| GET | /voice/room/events | token +onb | `?levels=1` | SSE: each `data:` is one NDJSON line of the room's loop (`state`, `wake`, `interrupt`, ...); `audio_level` only with `levels=1` |
+| GET | /voice/room/events | token +onb | `?levels=1` | SSE: each `data:` is one NDJSON line of the room's loop (`state`, `wake`, `interrupt`, `heard`, ...); `audio_level` only with `levels=1` |
 | POST | /voice/room/interrupt | token +onb | | End the room's turn in flight (204) |
 | GET | /audio/devices | token +onb | | Which microphone and speaker are in use, and why |
 | POST | /audio/devices/test | token +onb | | Re-test the audio devices, optionally with a chime |
@@ -1045,7 +1045,11 @@ The same `ChatRequest`, answered as Server-Sent Events. Every frame is an unname
 | `cancelled` | `run_id, at_seq` | The run was cancelled |
 
 An error frame is `{"error": "..."}` with no `type`. The last frame is
-`{"done": true, "interrupted", "run_id", "session_id", "model_role", "model_name", "usage": {prompt_tokens, completion_tokens}}`.
+`{"done": true, "interrupted", "run_id", "session_id", "user_message_id", "hearing", "model_role", "model_name", "usage": {prompt_tokens, completion_tokens}}`.
+`hearing` is true when the request was a voice note without words and the pond has words for it: they
+are in the note of message `user_message_id` by then. It is false for every other request, a voice
+note the model heard as sound included ([why](voice-pipeline-efficiency.md#what-goose-heard)).
+`/agent/chat/stream` carries both fields too.
 
 Before the stream opens the route can answer: `400` bad body; `409 {"code":"no_model"}` when no
 conversation model is chosen; `409` with `code` `vision_unsupported` or `vision_not_ready` for
@@ -1119,6 +1123,7 @@ A message may carry `note`, which is stored with it and never derived from its w
 | `from` | `{kind, label, ref_id?}`; `kind` is `schedule`, `reminder`, `task`, `lookup`, `watch`, `heartbeat` or `suggestion` | What produced a message the pond wrote by itself |
 | `receipts` | `[{kind, outcome: "set" \| "not_set", what, id?, reason?}]`; `kind` is `reminder`, `todo`, `timer`, `schedule`, `watch`, `task` or `standing` | What the turn's tools set, and what they did not, as the tools reported it |
 | `suggestion` | `{noticed, action, prompt, state: "open" \| "done" \| "dismissed", suggestion_id?}` | An offer: what Goose noticed, the button's words, and what taking it asks |
+| `heard` | `{text, by: "whisper"}` | On a voice note: the words the transcriber made out in it, when the model was given them instead of the sound. A voice note the model heard itself has none |
 
 A live turn's `tool_result` frame carries the same entry as `receipt`. A reply that says something
 was set when its tool said otherwise ends with a fixed `Not set: ...` line per failure.

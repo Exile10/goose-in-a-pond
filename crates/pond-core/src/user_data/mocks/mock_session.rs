@@ -1,4 +1,5 @@
 use crate::models::domain::message::ImageAttachment;
+use crate::user_data::domain::message_note::MessageNote;
 use crate::user_data::domain::session::{
     ExtractionCursor, MessageAttachment, Session, SessionIdentity, SessionMessage,
 };
@@ -108,6 +109,21 @@ impl SessionStorage for InMemorySessionStorage {
         }
 
         Ok(message)
+    }
+
+    async fn set_message_note(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        note: &MessageNote,
+    ) -> Result<(), SessionStorageError> {
+        let mut messages = self.messages.write().await;
+        let message = messages
+            .get_mut(session_id)
+            .and_then(|all| all.iter_mut().find(|m| m.id == message_id))
+            .ok_or_else(|| SessionStorageError::MessageNotFound(message_id.to_string()))?;
+        message.note = (!note.is_empty()).then(|| note.clone());
+        Ok(())
     }
 
     async fn get_messages(

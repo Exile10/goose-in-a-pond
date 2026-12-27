@@ -12,11 +12,30 @@ pub struct MessageNote {
     pub receipts: Vec<Receipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<SuggestionOffer>,
+    /// On a voice note stored without words: the ones the model was given in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard: Option<Heard>,
+}
+
+/// The words in a voice note, and who made them out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heard {
+    pub text: String,
+    pub by: HeardBy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeardBy {
+    Whisper,
 }
 
 impl MessageNote {
     pub fn is_empty(&self) -> bool {
-        self.from.is_none() && self.receipts.is_empty() && self.suggestion.is_none()
+        self.from.is_none()
+            && self.receipts.is_empty()
+            && self.suggestion.is_none()
+            && self.heard.is_none()
     }
 
     pub fn from_source(kind: SourceKind, label: impl Into<String>, ref_id: Option<String>) -> Self {

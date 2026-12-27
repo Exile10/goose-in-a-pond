@@ -1,3 +1,4 @@
+import { typedWithVoiceNote } from "./messageNote";
 import {
   type DesktopMode,
   type GuiSection,
@@ -107,6 +108,7 @@ export type AppAction =
   | { type: "SET_VOICE_ERROR"; payload: string | null }
   | { type: "APPEND_TRANSCRIPT"; payload: TranscriptMessage }
   | { type: "APPEND_AGENT_TOKEN"; payload: { token: string; done: boolean } }
+  | { type: "SET_HEARD_WORDS"; payload: string }
   | { type: "CLEAR_TRANSCRIPT" }
   | { type: "PUSH_CONTEXT_CARD"; payload: ContextCard }
   | {
@@ -255,6 +257,16 @@ export function reducer(state: AppState, action: AppAction): AppState {
           ? updated.slice(updated.length - TRANSCRIPT_CAP)
           : updated;
       return { ...state, transcript: trimmed };
+    }
+
+    // The words made out in the last request, whose transcript had none.
+    case "SET_HEARD_WORDS": {
+      const last = state.transcript.map((m) => m.role).lastIndexOf("user");
+      if (last < 0 || typedWithVoiceNote(state.transcript[last].text) !== "") return state;
+      return {
+        ...state,
+        transcript: state.transcript.map((m, i) => (i === last ? { ...m, text: action.payload } : m)),
+      };
     }
 
     case "APPEND_AGENT_TOKEN": {

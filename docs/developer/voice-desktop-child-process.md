@@ -52,6 +52,7 @@ the turn, and a turn is persisted once, only when it completes (`persist_confirm
 | `{"event":"tool_call","tool":"...","id":"..."}` | `voice-tool-call` | |
 | `{"event":"tool_result","tool":"...","id":"...","content":"..."}` | `voice-tool-result` | `content` truncated to 2000 chars |
 | `{"event":"turn_complete","session_id":"<uuid>"}` | `voice-done` | Only after the turn was persisted |
+| `{"event":"heard","text":"..."}` | `voice-heard` | Before `turn_complete`, when the `transcript` was `[Voice note]` and the model was given a transcription in place of the sound: those words. Not sent when the model heard the sound |
 | `{"event":"error","message":"..."}` | `voice-error` | Recoverable; the session continues |
 | `{"event":"audio_level","rms":0.42}` | `voice-audio-level` | Mic level while waiting or recording, playback level while speaking; throttled to 100 ms and a 0.02 change |
 | `{"event":"exit","reason":"..."}` | held, then `voice-session-ended` | Reasons below |

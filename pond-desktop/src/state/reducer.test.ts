@@ -253,6 +253,14 @@ describe("reducer — transcript", () => {
     expect(next.transcript[49].text).toBe("new");
   });
 
+  it("SET_HEARD_WORDS fills in the last request when nobody wrote it down, and only then", () => {
+    const words = { type: "SET_HEARD_WORDS", payload: "how far is Ndenderu" } as const;
+    const said = (text: string) => ({ ...BASE, transcript: [msg({ role: "user", text }), msg({ role: "agent", text: "20 km" })] });
+    expect(reducer(said("[Voice note]"), words).transcript.map((m) => m.text)).toEqual(["how far is Ndenderu", "20 km"]);
+    expect(reducer(said("hello"), words).transcript[0].text).toBe("hello");
+    expect(reducer(BASE, words)).toBe(BASE);
+  });
+
   it("APPEND_AGENT_TOKEN appends token to last agent message", () => {
     const s = {
       ...BASE,

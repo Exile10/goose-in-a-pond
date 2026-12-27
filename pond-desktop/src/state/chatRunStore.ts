@@ -685,7 +685,7 @@ async function consume(
                   note: mergeStoredNote(m.note, readNote(lastAgent.note)),
                 };
               if (m.id === forUser && lastUser)
-                return { ...m, backendId: lastUser.id };
+                return { ...m, backendId: lastUser.id, note: mergeStoredNote(m.note, readNote(lastUser.note)) };
               return m;
             }),
           );

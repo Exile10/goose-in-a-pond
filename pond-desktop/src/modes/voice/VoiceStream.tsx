@@ -5,6 +5,8 @@ import { useEffect, useRef } from "react";
 import type { ContextCard, TranscriptMessage } from "../../state/reducer";
 import { ContextCard as ContextCardView } from "../../components/ContextCard";
 import { ThinkingPlaceholder } from "../../components/ThinkingPlaceholder";
+import { VoiceNoteText } from "../../components/MessageNoteView";
+import { typedWithVoiceNote } from "../../state/messageNote";
 
 interface Props {
   messages: TranscriptMessage[];
@@ -57,7 +59,9 @@ export function VoiceStream({ messages, contextCards = [] }: Props) {
             style={{ gridRow: idx + 1 }}
           >
             <p className="vm-said__text">
-              {msg.text || (msg.role === "agent" ? <ThinkingPlaceholder compact /> : "")}
+              {msg.role === "user" && typedWithVoiceNote(msg.text) !== null
+                ? <VoiceNoteText text={msg.text} />
+                : msg.text || (msg.role === "agent" ? <ThinkingPlaceholder compact /> : "")}
             </p>
 
             {inlineCards.length > 0 && (

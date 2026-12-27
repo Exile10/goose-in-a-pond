@@ -348,6 +348,7 @@ pub enum InterruptReason {
 /// {"event":"wake","who":null}                 // or {"profile_id":"..","name":".."}
 /// {"event":"interrupt","why":"wake_word"}     // voice | wake_word | button
 /// {"event":"waiting","reason":"making_room","message":"..."}  // until the turn's next event
+/// {"event":"heard","text":"..."}              // before turn_complete, or never
 /// ```
 ///
 /// `wake` and `interrupt` come only from a loop with an interrupt watch (the ear); without one
@@ -390,6 +391,9 @@ pub enum WorkflowEvent {
     AudioLevel { rms: f32 },
     /// The wake word was heard; `who` is the member Voice Match recognised, if any.
     Wake { who: Option<VoiceSpeaker> },
+    /// The words the transcriber made out in this turn's request, whose `transcript` had none. Only
+    /// when the model was given them in place of the sound.
+    Heard { text: String },
     /// The turn in flight was ended early, persisting nothing.
     Interrupt { why: InterruptReason },
     /// The turn waits before its reply can start; `message` is for the household.
@@ -626,6 +630,17 @@ mod ndjson_golden_tests {
                 format!(r#"{{"event":"waiting","reason":"{name}","message":"One moment."}}"#)
             );
         }
+    }
+
+    #[test]
+    fn heard_line_matches_contract() {
+        let heard = WorkflowEvent::Heard {
+            text: "how far is Ndenderu".into(),
+        };
+        assert_eq!(
+            heard.to_ndjson().unwrap(),
+            r#"{"event":"heard","text":"how far is Ndenderu"}"#
+        );
     }
 
     #[test]

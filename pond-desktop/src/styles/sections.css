@@ -6470,6 +6470,11 @@
   line-height: 1.4;
   color: var(--color-text-secondary);
 }
+.msg-note__voice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .msg-note__chips {
   list-style: none;
   margin: 6px 0 0;

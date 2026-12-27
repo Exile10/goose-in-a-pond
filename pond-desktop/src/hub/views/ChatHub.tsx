@@ -23,7 +23,8 @@ import { SubagentTree } from "../../components/SubagentTree";
 import { LongTaskCards, LongTaskStrays } from "../../longtasks/LongTaskCards";
 import { useLongTasks } from "../../longtasks/useLongTasks";
 import { KeptResultNote } from "../../components/KeptResultNote";
-import { NoteFromLine, ReceiptChips, SuggestionOffer } from "../../components/MessageNoteView";
+import { HeardLine, NoteFromLine, ReceiptChips, SuggestionOffer, VoiceNoteText } from "../../components/MessageNoteView";
+import { typedWithVoiceNote } from "../../state/messageNote";
 import type { KeptResult } from "../../state/keptResults";
 import type { SubagentRun } from "../../components/subagentRuns";
 import { AttachmentTray } from "../../components/AttachmentTray";
@@ -438,6 +439,8 @@ export function ChatHubView() {
                 )}
                 {m.who === "goose" && m.text
                   ? <MarkdownText source={m.text} />
+                  : m.who !== "goose" && typedWithVoiceNote(m.text) !== null
+                  ? <VoiceNoteText text={m.text} />
                   : m.text || (m.streaming
                     ? m.status
                       ? m.waiting
@@ -450,6 +453,7 @@ export function ChatHubView() {
                 <KeptResultNote key={`${kept.callId}-${i}`} result={kept} />
               ))}
               {m.who === "goose" && <ReceiptChips note={m.note} />}
+              {m.who !== "goose" && <HeardLine note={m.note} />}
               {m.who === "goose" && !m.streaming && m.localId !== undefined && (
                 <SuggestionOffer localId={m.localId} messageId={m.backendId} sessionId={run.sessionId} note={m.note} />
               )}

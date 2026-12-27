@@ -87,6 +87,16 @@ pub trait Agent: Send + Sync {
         Err(anyhow::anyhow!("call_tool not supported by this agent"))
     }
 
+    /// The words the model was given in place of `recording`, when it could not be given the sound.
+    /// A lookup, never a model call. `None` when the model heard the recording itself: then nobody
+    /// has its words.
+    fn words_used_for(
+        &self,
+        _recording: &crate::models::domain::message::AudioAttachment,
+    ) -> Option<crate::user_data::domain::message_note::Heard> {
+        None
+    }
+
     /// Release engine-side state for a GIAP session id. Call BEFORE dropping the
     /// `engine_session_map` pairing: after that the engine-side id is unrecoverable.
     async fn forget_session(&self, _session_id: &str) {}

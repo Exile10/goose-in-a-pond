@@ -5502,6 +5502,24 @@ impl AgentPort for GooseAdapter {
         }
     }
 
+    fn words_used_for(
+        &self,
+        recording: &pond_core::models::domain::message::AudioAttachment,
+    ) -> Option<pond_core::user_data::domain::message_note::Heard> {
+        use pond_core::user_data::domain::message_note::{Heard, HeardBy};
+        let text = crate::held_recordings::settled_words(&recording.data)?;
+        tracing::info!(
+            target: "giap::trace",
+            kind = "voice_note_words",
+            chars = text.chars().count(),
+            "the transcriber's words stood in for a voice note"
+        );
+        Some(Heard {
+            text,
+            by: HeardBy::Whisper,
+        })
+    }
+
     /// Deletes the engine session paired with a deleted GIAP session, if one was ever paired.
     /// Not via `resolve_goose_session`: it would create (and hydrate) one just to delete it.
     async fn forget_session(&self, session_id: &str) {

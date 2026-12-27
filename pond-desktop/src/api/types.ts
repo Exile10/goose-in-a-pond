@@ -1701,6 +1701,8 @@ export interface MessageNote {
   from?: { kind: NoteFromKind; label: string; ref_id?: string };
   receipts?: NoteReceipt[];
   suggestion?: NoteSuggestion;
+  /** The words the pond's transcriber made out in a voice note stored without any. */
+  heard?: { text: string };
 }
 
 export interface OfferAnswer {

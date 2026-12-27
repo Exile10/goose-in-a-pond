@@ -42,6 +42,7 @@ It maps them onto app state:
 | `voice-ready` | session active, `SET_SESSION_ID`, state `wait` |
 | `voice-state` | `CHILD_STATE_MAP` (`listen` -> `recording`, `speak` -> `speaking`) |
 | `voice-transcript` | appends the user message and an empty agent message for tokens to fill |
+| `voice-heard` | `SET_HEARD_WORDS`: puts the words in place of the last request, when its transcript had none |
 | `voice-token` | buffered, one `APPEND_AGENT_TOKEN` per animation frame |
 | `voice-tool-call` / `voice-tool-result` | a context card, updated with its result by call id |
 | `voice-done` | flushes tokens, marks the reply done, state `wait` |
