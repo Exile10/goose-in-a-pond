@@ -191,6 +191,9 @@ impl std::io::Write for Captured {
 
 #[tokio::test]
 async fn starting_a_sign_in_logs_neither_the_client_id_nor_the_state() {
+    // With one subscriber alive, a log line first reached on another test's thread is switched off
+    // for every thread. A second one, kept for the whole program, stops that.
+    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
     let p = pond().await;
     let captured = Captured::default();
     let writer = captured.clone();
