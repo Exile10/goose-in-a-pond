@@ -111,6 +111,8 @@ until onboarding reaches `Completed`, whatever credential the caller holds.
 
 A missing, malformed or invalid token answers `401` with
 `{"error": "Missing Authorization header" | "Invalid Authorization header format. Use: Authorization: Bearer <token>" | "Invalid or expired token", "status": 401}`.
+When the pond could not check the token, because its database failed, the answer is
+`503 {"error": "Could not check this token; try again", "status": 503}`: keep the token and retry.
 
 ### The onboarding gate
 
@@ -154,7 +156,7 @@ The route summary's "Also" column names these.
 ## Limits, CORS and errors
 
 - **Rate limits** (`build_transport_router`): non-loopback clients get 600 requests per 60 s per
-  IP; `/handshake` and `/handshake/*` have their own 30 per 60 s; `/handshake/pake/verify` and
+  IP, not counting `GET /health`, which is never limited; `/handshake` and `/handshake/*` have their own 30 per 60 s; `/handshake/pake/verify` and
   `/handshake/verify` add 10 per 60 s per IP (`verify_limiter`). The remote-access companion
   routes have 20 per 60 s. Loopback is never limited. A limit answers
   `429 {"error":"Rate limit exceeded","status":429}` with `Retry-After`.

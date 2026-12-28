@@ -11,6 +11,7 @@ pub mod hf_cache_migration;
 pub mod hooks_runner;
 pub mod host_credential;
 pub mod intention_runner;
+pub mod late_timer;
 pub mod listeners;
 pub mod llm_memory_consolidator;
 pub mod notice_follow_up;

@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Pool, Sqlite};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 
@@ -58,6 +59,9 @@ const PAIRING_CODE_TTL_MIN: i64 = 10;
 const CHALLENGE_TTL_SEC: i64 = 60;
 const SESSION_TTL_HOURS: i64 = 24;
 const REFRESH_TTL_DAYS: i64 = 30;
+/// A token's `last_seen_at` is written at most this often, since every request validates one.
+/// Its readers compare days, or show it to a person.
+const LAST_SEEN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// CPace confirmation attempts one pairing code allows; the attempt that spends it retires the
 /// code. Bounds online guessing at 10 in 10^6 per code, whatever addresses an attacker holds.
@@ -85,6 +89,29 @@ pub struct SqliteHandshakeAdapter {
     pake: Mutex<PakeState>,
     /// `None` refuses every setup-code run as `setup_code_unavailable`, and latches nothing.
     setup_claims: Option<Arc<SetupClaimService>>,
+    last_seen: Mutex<LastSeenWrites>,
+}
+
+/// When each token's `last_seen_at` was last written, by token hash. Holds one interval's worth.
+#[derive(Default)]
+struct LastSeenWrites(HashMap<String, Instant>);
+
+impl LastSeenWrites {
+    /// Whether a write is due at `now`; claiming it holds back others for the interval, also after
+    /// a write that failed, so a full disk is not asked and logged again on every request.
+    fn claim(&mut self, token_hash: &str, now: Instant) -> bool {
+        self.0
+            .retain(|_, at| now.saturating_duration_since(*at) < LAST_SEEN_INTERVAL);
+        if self.0.contains_key(token_hash) {
+            return false;
+        }
+        self.0.insert(token_hash.to_string(), now);
+        true
+    }
+}
+
+fn lock_last_seen(writes: &Mutex<LastSeenWrites>) -> std::sync::MutexGuard<'_, LastSeenWrites> {
+    writes.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// CPace state between `init_pake` and `verify_pake`. In memory only: a restart forgets every
@@ -180,6 +207,7 @@ impl SqliteHandshakeAdapter {
             spki_pin,
             pake: Mutex::new(PakeState::default()),
             setup_claims: None,
+            last_seen: Mutex::default(),
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             capabilities: POND_CAPABILITIES.iter().map(|c| c.to_string()).collect(),
         }
@@ -190,6 +218,33 @@ impl SqliteHandshakeAdapter {
     pub fn with_setup_claims(mut self, claims: Arc<SetupClaimService>) -> Self {
         self.setup_claims = Some(claims);
         self
+    }
+
+    /// Record a valid token's contact in the background: the write waits for any other writer,
+    /// and the request must not.
+    fn note_last_seen(&self, token_hash: String, now: String) {
+        if !lock_last_seen(&self.last_seen).claim(&token_hash, Instant::now()) {
+            return;
+        }
+        let pool = self.pool.clone();
+        tokio::spawn(async move {
+            match sqlx::query("UPDATE session_tokens SET last_seen_at = ? WHERE token_hash = ?")
+                .bind(&now)
+                .bind(&token_hash)
+                .execute(&pool)
+                .await
+            {
+                Ok(_) => tracing::debug!(
+                    kind = "token_last_seen_recorded",
+                    "recorded when a device last reached the pond"
+                ),
+                Err(error) => tracing::warn!(
+                    kind = "token_last_seen_not_recorded",
+                    %error,
+                    "could not record when a device last reached the pond; tried again in a minute"
+                ),
+            }
+        });
     }
 
     pub fn into_dyn(self) -> Arc<dyn Handshake> {
@@ -1158,17 +1213,11 @@ impl Handshake for SqliteHandshakeAdapter {
         .fetch_optional(&self.pool)
         .await?;
 
-        if row.is_some() {
-            // Best-effort device-tracking touch.
-            let _ = sqlx::query("UPDATE session_tokens SET last_seen_at = ? WHERE token_hash = ?")
-                .bind(&now)
-                .bind(&token_hash)
-                .execute(&self.pool)
-                .await;
-            Ok(true)
-        } else {
-            Ok(false)
+        let valid = row.is_some();
+        if valid {
+            self.note_last_seen(token_hash, now);
         }
+        Ok(valid)
     }
 
     async fn revoke_device(&self, device_id: &str) -> Result<u64> {
@@ -1596,6 +1645,93 @@ mod tests {
         // Keep the tempdir alive, or the sqlite file vanishes under the pool.
         std::mem::forget(tmp);
         adapter
+    }
+
+    async fn last_seen(hs: &SqliteHandshakeAdapter) -> String {
+        sqlx::query_scalar("SELECT last_seen_at FROM session_tokens WHERE revoked_at IS NULL")
+            .fetch_one(&hs.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn set_last_seen(hs: &SqliteHandshakeAdapter, at: &str) {
+        sqlx::query("UPDATE session_tokens SET last_seen_at = ?")
+            .bind(at)
+            .execute(&hs.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Waits for the background write to replace `old`.
+    async fn last_seen_moves_from(hs: &SqliteHandshakeAdapter, old: &str) -> bool {
+        for _ in 0..100 {
+            if last_seen(hs).await != old {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// Checking a token only reads: another writer holding the database for seconds must not
+    /// hold up every phone's requests.
+    #[tokio::test]
+    async fn a_token_is_checked_while_another_writer_holds_the_database() {
+        const OLD: &str = "2026-01-01T00:00:00+00:00";
+        let hs = fresh().await;
+        let code = hs.issue_pairing_code().await.unwrap().code;
+        let token = pair(&hs, &code, "phone-1").await.session_token.unwrap();
+        set_last_seen(&hs, OLD).await;
+
+        let mut writer = hs.pool.acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let checked =
+            tokio::time::timeout(std::time::Duration::from_secs(1), hs.validate_token(&token))
+                .await
+                .expect("the check waited for the other writer");
+        assert!(checked.unwrap());
+        sqlx::query("ROLLBACK").execute(&mut *writer).await.unwrap();
+        drop(writer);
+
+        assert!(
+            last_seen_moves_from(&hs, OLD).await,
+            "the contact was never recorded"
+        );
+    }
+
+    /// The second check inside the minute writes nothing, and a revoked token is still refused
+    /// at once however recently it was seen.
+    #[tokio::test]
+    async fn a_token_seen_twice_in_a_minute_is_recorded_once() {
+        const OLD: &str = "2026-01-01T00:00:00+00:00";
+        let hs = fresh().await;
+        let code = hs.issue_pairing_code().await.unwrap().code;
+        let token = pair(&hs, &code, "phone-1").await.session_token.unwrap();
+        set_last_seen(&hs, OLD).await;
+        assert!(hs.validate_token(&token).await.unwrap());
+        assert!(last_seen_moves_from(&hs, OLD).await);
+
+        set_last_seen(&hs, OLD).await;
+        assert!(hs.validate_token(&token).await.unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(last_seen(&hs).await, OLD);
+
+        hs.revoke_token(&token).await.unwrap();
+        assert!(!hs.validate_token(&token).await.unwrap());
+    }
+
+    #[test]
+    fn a_last_seen_write_is_due_once_an_interval_whether_or_not_it_worked() {
+        let mut writes = LastSeenWrites::default();
+        let start = Instant::now();
+        assert!(writes.claim("a", start));
+        assert!(writes.claim("b", start), "each token has its own interval");
+        assert!(!writes.claim("a", start + LAST_SEEN_INTERVAL / 2));
+        assert!(writes.claim("a", start + LAST_SEEN_INTERVAL));
+        assert_eq!(writes.0.len(), 1, "an expired claim is dropped");
     }
 
     /// As `fresh`, plus the pool and two household members.

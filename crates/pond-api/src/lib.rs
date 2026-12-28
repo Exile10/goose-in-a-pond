@@ -811,6 +811,10 @@ fn build_transport_router(state: Arc<AppState>, static_dir: Option<std::path::Pa
             state.clone(),
             middleware::auth_middleware,
         ))
+        // Outside auth, so the time a token check takes is counted.
+        .layer(axum::middleware::from_fn(
+            middleware::slow_requests::warn_when_slow,
+        ))
         .layer(axum::middleware::from_fn(move |req, next| {
             let limiter = rate_limiter.clone();
             let handshake_limiter = handshake_limiter.clone();
@@ -895,6 +899,12 @@ fn is_handshake_path(path: &str) -> bool {
     }
 }
 
+/// The one route outside the per-IP limit. It reads nothing, and a phone asks it whether the Pond
+/// is there: a 429 would read as a Pond that is gone.
+fn is_health_check(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::GET && path == "/api/v1/health"
+}
+
 async fn rate_limit_with_limiter(
     req: axum::extract::Request,
     next: Next,
@@ -913,6 +923,9 @@ async fn rate_limit_with_limiter(
 
     // Loopback is the local web dashboard: never rate limited.
     if connect_info.map(|a| a.ip().is_loopback()).unwrap_or(false) {
+        return Ok(next.run(req).await);
+    }
+    if is_health_check(req.method(), req.uri().path()) {
         return Ok(next.run(req).await);
     }
 
@@ -1010,6 +1023,49 @@ mod rate_limit_tests {
             !entry.is_running(),
             "the task ended or died: nothing holds it"
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_health_check_answers_an_address_that_spent_its_budget() {
+        use axum::http::{Method, StatusCode};
+        use tower::ServiceExt;
+
+        let minute = std::time::Duration::from_secs(60);
+        let api = Arc::new(middleware::RateLimiter::new(1, minute));
+        let handshake = Arc::new(middleware::RateLimiter::new(1, minute));
+        let answer = || async { "ok" };
+        let app: Router = Router::new()
+            .route("/api/v1/health", axum::routing::get(answer).post(answer))
+            .route("/api/v1/settings", axum::routing::get(answer))
+            .layer(axum::middleware::from_fn(move |req, next| {
+                rate_limit_with_limiter(req, next, api.clone(), handshake.clone())
+            }));
+        for (method, path, expected) in [
+            (Method::GET, "/api/v1/settings", StatusCode::OK),
+            (
+                Method::GET,
+                "/api/v1/settings",
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (Method::GET, "/api/v1/health", StatusCode::OK),
+            (Method::GET, "/api/v1/health", StatusCode::OK),
+            (
+                Method::POST,
+                "/api/v1/health",
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+        ] {
+            let mut request = axum::http::Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                std::net::SocketAddr::from(([192, 0, 2, 7], 50000)),
+            ));
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{method} {path}");
+        }
     }
 
     #[tokio::test]

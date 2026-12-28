@@ -524,12 +524,15 @@ pub struct RemoteAccessReading {
 /// The remote-access state machine, apart from the clock and the helper.
 struct RemoteAccessWatch {
     gate: OutageGate,
+    /// The last look saw it running.
+    was_running: bool,
 }
 
 impl RemoteAccessWatch {
     fn new() -> Self {
         Self {
             gate: OutageGate::new(REMOTE_GRACE, REMOTE_COOLDOWN),
+            was_running: false,
         }
     }
 
@@ -537,9 +540,16 @@ impl RemoteAccessWatch {
         // Switched off, or never set up: the household's own doing, so neither down nor back.
         if !reading.enabled || !reading.registered {
             self.gate.forget(REMOTE_COMPONENT);
+            self.was_running = false;
             return None;
         }
         let running = reading.state == "Running";
+        // One look can catch a helper that keeps crashing between two of its restarts, so only a
+        // second in a row ends an outage.
+        let was_running = std::mem::replace(&mut self.was_running, running);
+        if running && !was_running {
+            return None;
+        }
         match self.gate.observe(REMOTE_COMPONENT, running, now)? {
             OutageNotice::Recovered => Some(SystemEvent::RemoteAccessRestored),
             OutageNotice::Down
@@ -1136,8 +1146,32 @@ mod tests {
         );
         assert_eq!(
             watch.observe(&reading(true, true, "Running"), t0 + 8 * MIN),
+            None
+        );
+        assert_eq!(
+            watch.observe(&reading(true, true, "Running"), t0 + 9 * MIN),
             Some(SystemEvent::RemoteAccessRestored)
         );
+    }
+
+    /// Runs of 20 s between waits of 60 s: down three quarters of the time, and one look in four
+    /// sees it running.
+    #[test]
+    fn a_helper_that_keeps_crashing_is_an_outage() {
+        let mut watch = RemoteAccessWatch::new();
+        let t0 = Instant::now();
+        let told: Vec<_> = (0..30u64)
+            .filter_map(|look| {
+                let state = if look * 60 % 80 < 20 {
+                    "Running"
+                } else {
+                    "Unavailable"
+                };
+                let now = t0 + Duration::from_secs(look * 60);
+                watch.observe(&reading(true, true, state), now)
+            })
+            .collect();
+        assert_eq!(told, [SystemEvent::RemoteAccessDown]);
     }
 
     #[test]

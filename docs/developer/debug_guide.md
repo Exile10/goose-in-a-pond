@@ -47,6 +47,13 @@ RUST_LOG=info,pond_adapters_goose=debug cargo run -p pond-server -- serve
 `bash scripts/giap.sh logs` tails today's file and has canned greps for errors, turn telemetry
 (`turn_end`) and the engine/context lines. A systemd unit logs to these files, not to journald.
 
+Two WARN lines say whether the pond was slow when a phone said it was away.
+`kind="slow_response"` is a request whose response headers took over 2 s, token check included, or
+whose client gave up first (`answered=false`), with its route template. Routes that wait for a
+device or a model by design are left out (`crates/pond-api/src/middleware/slow_requests.rs`).
+`kind="late_timer"` is a one-second timer that woke over 500 ms late, so the whole process was held
+up. `kind="token_check_failed"` is a request answered `503` because its token could not be checked.
+
 Structured events use explicit targets (`giap::trace`, `giap::kv`, `giap::vision`, `giap::runs`),
 so a crate-level filter cannot hide them. Every settings, extension and schedule change is one
 such line (`kind = "setting_changed"`, `"extension_changed"` or `"schedule_changed"`); see
@@ -62,7 +69,8 @@ Every route outside the public allowlist (`PUBLIC_ROUTES` in
 |---|---|---|
 | `401` | No token, or an unknown one | Pair, or run the server with `POND_DEV_ALLOW_LOOPBACK=1` (development only: any local process then reaches every protected route) |
 | `403 onboarding_required` | Onboarding is not `Completed` | Finish onboarding; see the [onboarding guide](../Onboarding_Doc/Onboarding_guide.md) |
-| `429` | Rate limit: 600 requests/min per remote IP, 30/min on `/handshake*`; loopback is exempt | Slow down, or call from the host |
+| `503` "Could not check this token" | The database failed while the token was checked | Retry; look for `kind="token_check_failed"` |
+| `429` | Rate limit: 600 requests/min per remote IP (`GET /health` is not counted), 30/min on `/handshake*`; loopback is exempt | Slow down, or call from the host |
 
 `pond-server dashboard` prints a one-time sign-in link for a browser on the host.
 

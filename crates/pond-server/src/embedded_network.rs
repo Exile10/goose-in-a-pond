@@ -40,6 +40,7 @@ use tokio::{
 
 mod diagnostics;
 mod recovery;
+mod restart;
 mod revocation;
 
 const PEER_HEADER: &str = "x-pond-embedded-peer";
@@ -131,6 +132,8 @@ pub struct Runtime {
     status: RwLock<Status>,
     process: Mutex<Option<Process>>,
     generation: AtomicU64,
+    /// Counts restarts of a helper that keeps exiting; see [`restart`].
+    restarts: std::sync::Mutex<restart::Waits>,
     /// Held only across a read-modify-write of the revocation queue or enrollment record,
     /// never across a helper call.
     files: std::sync::Mutex<()>,
@@ -201,6 +204,7 @@ impl Runtime {
                 }),
                 process: Mutex::new(None),
                 generation: AtomicU64::new(0),
+                restarts: std::sync::Mutex::default(),
                 files: std::sync::Mutex::new(()),
                 device_locks: std::sync::Mutex::new(BTreeMap::new()),
                 sightings_written: std::sync::Mutex::new(BTreeMap::new()),
@@ -823,7 +827,8 @@ impl Runtime {
     }
 
     /// The networking helper's state as it last reported it: `Running`, `Starting`, `NeedsLogin`,
-    /// `Unavailable` when the helper died, `Stopped` when it was stopped.
+    /// `Unavailable` when the helper died and waits to be started again, `Stopped` when it was
+    /// stopped.
     pub fn state(&self) -> String {
         self.status
             .read()
@@ -850,8 +855,15 @@ impl Runtime {
             .clone()
     }
 
-    /// Start once, keeping stdin open so a normal shutdown stops the helper.
+    /// Start once, keeping stdin open so a normal shutdown stops the helper. A helper that later
+    /// exits by itself is started again (`embedded_network/restart.rs`).
     pub async fn start(self: &Arc<Self>, config: Config) -> Result<()> {
+        self.launch(config, None).await.map(|_| ())
+    }
+
+    /// Start the helper. `after_exit` is the generation whose helper exited, for a restart: it
+    /// does nothing and answers false once remote access was stopped or started since then.
+    async fn launch(self: &Arc<Self>, config: Config, after_exit: Option<u64>) -> Result<bool> {
         ensure!(config.enabled, "remote access must be explicitly enabled");
         let config = with_default_coordinator(config);
         ensure!(
@@ -887,13 +899,16 @@ impl Runtime {
             );
         }
         let mut process = self.process.lock().await;
+        if after_exit.is_some_and(|exited| exited != self.generation.load(Ordering::SeqCst)) {
+            return Ok(false);
+        }
         if let Some(current) = process.as_mut() {
             if current.child.try_wait()?.is_none() {
                 ensure!(
                     self.config()?.control_url == config.control_url,
                     "stop remote access before changing the control server"
                 );
-                return Ok(());
+                return Ok(true);
             }
             *process = None;
         }
@@ -925,7 +940,12 @@ impl Runtime {
                 .take()
                 .context("embedded diagnostics unavailable")?,
         );
-        self.persist(&config)?;
+        // A restart runs the saved settings, and must not write them back over a `disable` that
+        // is waiting for this lock.
+        if after_exit.is_none() {
+            self.persist(&config)?;
+            *self.restarts.lock().unwrap_or_else(|p| p.into_inner()) = restart::Waits::default();
+        }
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *process = Some(Process {
             child,
@@ -936,6 +956,7 @@ impl Runtime {
             ..Status::default()
         });
         let runtime = self.clone();
+        let started = std::time::Instant::now();
         tokio::spawn(async move {
             let mut reader = BufReader::new(output);
             loop {
@@ -981,14 +1002,20 @@ impl Runtime {
                 if let Some(mut failed) = process.take() {
                     let _ = failed.child.kill().await;
                 }
-                tracing::error!("embedded networking helper stopped unexpectedly");
+                let lasted = started.elapsed();
+                tracing::error!(
+                    kind = "remote_access_helper_exited",
+                    lasted_secs = lasted.as_secs(),
+                    "embedded networking helper stopped unexpectedly"
+                );
                 runtime.publish(Status {
                     state: "Unavailable".into(),
                     ..Status::default()
                 });
+                runtime.restart_after_exit(generation, lasted);
             }
         });
-        Ok(())
+        Ok(true)
     }
 
     /// Stop and persist disablement without deleting the registered node identity.
@@ -1001,9 +1028,11 @@ impl Runtime {
 
     /// Stop the helper when the Pond exits, retaining the startup preference.
     pub async fn shutdown(&self) -> Result<()> {
+        // Under the lock, so a restart either sees this stop or has already put its helper here.
+        let mut current = self.process.lock().await;
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.recovery.clear();
-        if let Some(mut process) = self.process.lock().await.take() {
+        if let Some(mut process) = current.take() {
             drop(process._stdin);
             if tokio::time::timeout(std::time::Duration::from_secs(10), process.child.wait())
                 .await
@@ -2855,6 +2884,80 @@ mod tests {
             );
             assert!(!line.trim().is_empty());
         }
+    }
+
+    /// A helper that runs `body` each time it is started, and the runtime it belongs to. Each
+    /// start adds a line to `runs` beside the script.
+    async fn started_with(dir: &Path, data: &Path, body: &str) -> Arc<Runtime> {
+        let script = dir.join("pondnet");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ndir=$(dirname \"$0\")\necho run >> \"$dir/runs\"\n{body}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (runtime, _listener) = Runtime::with_helper(data, 4443, script).unwrap();
+        runtime
+            .start(Config {
+                enabled: true,
+                control_url: "https://coord.example".into(),
+                enrollment_url: "https://enroll.example".into(),
+            })
+            .await
+            .unwrap();
+        runtime
+    }
+
+    fn runs(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("runs"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    async fn reaches(runtime: &Runtime, state: &str) -> bool {
+        for _ in 0..500 {
+            if runtime.state() == state {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// Without a restart, one crash of the helper cuts off every phone away from home until
+    /// somebody restarts the Pond.
+    #[tokio::test]
+    async fn a_helper_that_exits_by_itself_is_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let runtime = started_with(
+            dir.path(),
+            data.path(),
+            "if [ ! -f \"$dir/crashed\" ]; then : > \"$dir/crashed\"; exit 1; fi\n\
+             echo '{\"state\":\"Running\",\"addresses\":[]}'\n\
+             cat > /dev/null",
+        )
+        .await;
+        let running = reaches(&runtime, "Running").await;
+        runtime.shutdown().await.unwrap();
+        assert!(running, "the helper was not started again");
+        assert_eq!(runs(dir.path()), 2);
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_was_switched_off_is_not_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let runtime = started_with(dir.path(), data.path(), "exit 1").await;
+        assert!(reaches(&runtime, "Unavailable").await);
+        runtime.disable().await.unwrap();
+        let before = runs(dir.path());
+        // Past the first two waits, 1 s and 2 s.
+        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+        assert_eq!(runs(dir.path()), before);
+        assert_eq!(runtime.state(), "Stopped");
+        assert!(!runtime.config().unwrap().enabled);
     }
 
     /// A stand-in helper: records each call, and answers an action from `<action>.out` and

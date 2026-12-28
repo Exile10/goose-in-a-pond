@@ -4462,6 +4462,8 @@ async fn run_server(
         ));
     }
 
+    tokio::spawn(pond_server::late_timer::run());
+
     // Clock and presence publishers; both hold the bus weakly (see `run_time_ticker`).
     tokio::spawn(run_time_ticker(Arc::downgrade(&event_bus)));
     tokio::spawn(run_session_activity_observer(
