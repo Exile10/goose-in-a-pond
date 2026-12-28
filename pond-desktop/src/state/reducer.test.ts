@@ -254,9 +254,9 @@ describe("reducer — transcript", () => {
   });
 
   it("SET_HEARD_WORDS fills in the last request when nobody wrote it down, and only then", () => {
-    const words = { type: "SET_HEARD_WORDS", payload: "how far is Ndenderu" } as const;
+    const words = { type: "SET_HEARD_WORDS", payload: "how far is Naivasha" } as const;
     const said = (text: string) => ({ ...BASE, transcript: [msg({ role: "user", text }), msg({ role: "agent", text: "20 km" })] });
-    expect(reducer(said("[Voice note]"), words).transcript.map((m) => m.text)).toEqual(["how far is Ndenderu", "20 km"]);
+    expect(reducer(said("[Voice note]"), words).transcript.map((m) => m.text)).toEqual(["how far is Naivasha", "20 km"]);
     expect(reducer(said("hello"), words).transcript[0].text).toBe("hello");
     expect(reducer(BASE, words)).toBe(BASE);
   });

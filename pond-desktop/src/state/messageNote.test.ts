@@ -22,7 +22,7 @@ describe("readNote", () => {
 describe("what Goose heard", () => {
   it("reads the words whoever made them out, and nothing from a note without any", () => {
     for (const by of ["whisper", "someone new", undefined]) {
-      expect(readNote({ heard: { text: "how far is Ndenderu", by } })).toEqual({ heard: { text: "how far is Ndenderu" } });
+      expect(readNote({ heard: { text: "how far is Naivasha", by } })).toEqual({ heard: { text: "how far is Naivasha" } });
     }
     expect(readNote({ heard: { text: " ", by: "whisper" } })).toBeUndefined();
   });
@@ -35,9 +35,9 @@ describe("what Goose heard", () => {
   });
 
   it("asks again in words, never with the mark, and not at all without words", () => {
-    const heard = { heard: { text: "how far is Ndenderu" } };
-    expect(askAgainText("[Voice note]", heard)).toBe("how far is Ndenderu");
-    expect(askAgainText("For Saturday\n[Voice note]", heard)).toBe("For Saturday\nhow far is Ndenderu");
+    const heard = { heard: { text: "how far is Naivasha" } };
+    expect(askAgainText("[Voice note]", heard)).toBe("how far is Naivasha");
+    expect(askAgainText("For Saturday\n[Voice note]", heard)).toBe("For Saturday\nhow far is Naivasha");
     expect(askAgainText("[Voice note]", undefined)).toBeNull();
     expect(askAgainText("For Saturday\n[Voice note]", {})).toBeNull();
     expect(askAgainText("what time is it?", undefined)).toBe("what time is it?");

@@ -35,8 +35,8 @@ describe("the note views", () => {
   });
 
   it("shows what Goose made of a voice note, and nothing under one without words", () => {
-    const { container } = render(<HeardLine note={{ heard: { text: "how far is Ndenderu" } }} />);
-    expect(container.textContent).toBe("Goose heard: \u201Chow far is Ndenderu\u201D");
+    const { container } = render(<HeardLine note={{ heard: { text: "how far is Naivasha" } }} />);
+    expect(container.textContent).toBe("Goose heard: \u201Chow far is Naivasha\u201D");
     cleanup();
     expect(render(<HeardLine note={{}} />).container.innerHTML).toBe("");
   });

@@ -4040,12 +4040,12 @@ mod tests {
 
     #[tokio::test]
     async fn words_the_model_was_given_for_a_room_request_are_kept_and_told_before_it_ends() {
-        let words = heard("how far is Ndenderu");
+        let words = heard("how far is Naivasha");
         let (asked, told) = room_request_worded_as(Some(words.clone())).await;
         assert_eq!(asked.note.unwrap().heard, Some(words));
         let at = |wanted: fn(&WorkflowEvent) -> bool| told.iter().position(wanted);
         let heard_at =
-            at(|e| matches!(e, WorkflowEvent::Heard { text } if text == "how far is Ndenderu"));
+            at(|e| matches!(e, WorkflowEvent::Heard { text } if text == "how far is Naivasha"));
         assert!(heard_at.is_some(), "{told:?}");
         assert!(heard_at < at(|e| matches!(e, WorkflowEvent::TurnComplete { .. })));
     }
