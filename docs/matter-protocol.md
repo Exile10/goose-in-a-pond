@@ -261,6 +261,10 @@ device as offline, `last_seen` would age past the registry's five-minute thresho
 and the card would go offline while readings kept arriving. A level report recovers
 from a missed, mistimed or lost transition within one tick.
 
+A device the bridge first meets while it is unreachable is registered through
+`DeviceRegistry::register_unseen`: offline, with no `last_seen`, until the first report that
+says it is reachable. Registered as usual it would read as seen at that moment.
+
 The bridge logs the **changes** at info (`matter_availability_changed`), not the
 reports, so a state change the user sees on a card is in the log file (the file
 filter admits debug from `pond_server` only).

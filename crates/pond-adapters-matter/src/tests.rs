@@ -215,6 +215,7 @@ fn reading(device: &str, sensor_type: &str, value: f64) -> Value {
 struct MockRegistry {
     devices: RwLock<HashMap<String, Device>>,
     heartbeats: Mutex<Vec<String>>,
+    unseen: Mutex<Vec<String>>,
     retypes: Mutex<Vec<(String, String)>>,
 }
 
@@ -238,6 +239,12 @@ impl DeviceRegistry for MockRegistry {
             room_id: request.room_id,
         };
         self.devices.write().await.insert(id, device.clone());
+        Ok(device)
+    }
+
+    async fn register_unseen(&self, request: RegisterDeviceRequest) -> Result<Device> {
+        let device = self.register(request).await?;
+        self.unseen.lock().unwrap().push(device.id.clone());
         Ok(device)
     }
 
@@ -380,6 +387,17 @@ async fn the_bridge_syncs_the_fabric_into_the_device_registry() {
     assert_eq!(kitchen.name, "Kitchen Light");
     assert_eq!(kitchen.device_type, "light");
     assert_eq!(kitchen.capabilities, vec!["power", "brightness"]);
+}
+
+#[tokio::test]
+async fn a_device_first_reported_offline_is_registered_as_never_seen() {
+    let mut lost = sensor();
+    lost["online"] = json!(false);
+    let (url, _) = mock_controller(snapshot(vec![light(), lost], vec![]), vec![], None).await;
+    let (_control, registry, _bus, _rx) = start_adapter(&url).await;
+
+    assert_eq!(registry.list_devices().await.unwrap().len(), 2);
+    assert_eq!(*registry.unseen.lock().unwrap(), ["matter-4"]);
 }
 
 #[tokio::test]

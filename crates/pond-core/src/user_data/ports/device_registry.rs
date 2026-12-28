@@ -1,5 +1,4 @@
 //! Driven port: registry of connected devices (phones, smart-home devices, other ponds).
-//! TODO: device status (online/offline/last_seen).
 //! TODO: device capabilities discovery.
 
 use anyhow::Result;
@@ -69,6 +68,12 @@ pub trait DeviceRegistry: Send + Sync {
     /// Register a new device with the pond.
     async fn register(&self, request: RegisterDeviceRequest) -> Result<Device>;
 
+    /// Register a device known of but not reached yet: it reads offline, with no `last_seen`, until
+    /// its first heartbeat. A registry that keeps no such state registers it as usual.
+    async fn register_unseen(&self, request: RegisterDeviceRequest) -> Result<Device> {
+        self.register(request).await
+    }
+
     /// List all registered devices.
     async fn list_devices(&self) -> Result<Vec<Device>>;
 
@@ -86,7 +91,8 @@ pub trait DeviceRegistry: Send + Sync {
         anyhow::bail!("this registry does not support renaming device '{device_id}'")
     }
 
-    /// Force a device to read as offline until its next heartbeat/turn-on.
+    /// Force a device to read as offline until its next heartbeat/turn-on. `last_seen` is kept: it
+    /// says when the device was heard from, not when somebody marked it.
     async fn set_offline(&self, device_id: &str) -> Result<()> {
         anyhow::bail!("this registry does not support setting device '{device_id}' offline")
     }

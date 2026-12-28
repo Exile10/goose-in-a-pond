@@ -1,17 +1,23 @@
 //! Device MCP server: registered devices, user profile and user skills.
 
+use chrono::{DateTime, Utc};
 use pond_core::models::domain::audio_device::{
     AudioDevice, AudioDeviceStatus, AudioDirection, ChoiceBasis,
 };
+use pond_core::shared::domain::todo::zone;
 use pond_core::shared::services::child_sessions::{process_child_sessions, ChildSessionRegistry};
+use pond_core::shared::services::connector_hub::ago;
 use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
-use pond_core::user_data::ports::device_registry::{device_type_label, DeviceRegistry};
+use pond_core::user_data::ports::device_registry::{
+    device_type_label, Device, DeviceRegistry, DESKTOP_DEVICE_TYPE,
+};
 use pond_core::user_data::ports::guest_device_access::GuestDeviceAccess;
 use pond_core::user_data::ports::guest_room_access::GuestRoomAccess;
 use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::ports::room_registry::RoomRegistry;
 use pond_core::user_data::ports::settings::SettingsRepository;
 use pond_core::user_data::ports::skill::UserSkillRepository;
+use pond_core::user_data::services::device_edit::is_paired_client;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
@@ -116,7 +122,7 @@ impl DeviceMcpServer {
     }
 
     #[tool(
-        description = "List registered devices, online status, and what each can be told to \
+        description = "List devices, status, when last online, and what each can be told to \
                        do. For exact accepted values (modes, limits, sensor units): \
                        describe_device."
     )]
@@ -145,10 +151,22 @@ impl DeviceMcpServer {
                     profiles,
                 )
                 .await;
-                let devices: Vec<_> = devices
+                // Whether a phone or dashboard is online tells when its owner is about, so a guest
+                // is told of none of them, not even one in a room they may use.
+                let visitor = reach.is_held()
+                    || crate::session_meta::turn_is_a_visitors(&ctx.meta, self.turns.clone());
+                let (withheld, devices): (Vec<_>, Vec<_>) = devices
                     .into_iter()
                     .filter(|d| reach.may_use(d).is_ok())
-                    .collect();
+                    .partition(|d| visitor && is_paired_client(&d.device_type));
+                if !withheld.is_empty() {
+                    tracing::info!(
+                        kind = "paired_devices_withheld",
+                        tool = "list_registered_devices",
+                        count = withheld.len(),
+                        "a guest was told of the home's devices without its phones and dashboards"
+                    );
+                }
 
                 // The model answers in room names, so it is never handed an id to read out.
                 let rooms: std::collections::HashMap<String, String> = match self
@@ -162,11 +180,17 @@ impl DeviceMcpServer {
                         Default::default()
                     }
                 };
-                let room_of = |d: &pond_core::user_data::ports::device_registry::Device| {
-                    room_name(d.room_id.as_deref(), &rooms)
+                let room_of = |d: &Device| room_name(d.room_id.as_deref(), &rooms);
+                let home_zone = match self.settings_repo.get().await {
+                    Ok(settings) => zone(&settings.timezone),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "list_registered_devices: could not read the home's timezone; times are in UTC");
+                        zone("")
+                    }
                 };
+                let now = Utc::now();
                 let text = if devices.is_empty() {
-                    if reach.is_held() {
+                    if visitor {
                         "No devices are available to a guest here.".to_string()
                     } else {
                         "No devices registered.".to_string()
@@ -186,7 +210,7 @@ impl DeviceMcpServer {
                                 d.name,
                                 device_type_label(&d.device_type),
                                 room_of(d),
-                                if d.is_online { "online" } else { "offline" }
+                                presence(d, now, home_zone)
                             )
                         })
                         .collect::<Vec<_>>()
@@ -200,6 +224,8 @@ impl DeviceMcpServer {
                             serde_json::json!({
                                 "name": d.name,
                                 "is_online": d.is_online,
+                                "last_seen": d.last_seen,
+                                "registered_at": d.registered_at,
                                 "device_type": d.device_type,
                                 "room": room_of(d),
                                 "kind_label": device_type_label(&d.device_type),
@@ -460,6 +486,41 @@ static DEVICE_DEPS: OnceLock<DeviceDeps> = OnceLock::new();
 /// What a device in no room is placed in, as the app and the dashboard name it.
 const UNASSIGNED: &str = "Unassigned";
 
+/// Whether a device is online, and when it last was if it is not, on the home's clock. A dashboard is
+/// open or not, as the app says it. A stored time that cannot be read leaves the state alone.
+fn presence(device: &Device, now: DateTime<Utc>, home_zone: chrono_tz::Tz) -> String {
+    if device.is_online {
+        return "online".to_string();
+    }
+    let (state, last) = if device.device_type == DESKTOP_DEVICE_TYPE {
+        ("not open", "last open")
+    } else {
+        ("offline", "last seen")
+    };
+    let read = |time: &str| {
+        DateTime::parse_from_rfc3339(time)
+            .ok()
+            .map(|at| at.with_timezone(&Utc))
+    };
+    match &device.last_seen {
+        Some(seen) => match read(seen) {
+            Some(at) => format!(
+                "{state}, {last} {} ({})",
+                ago(now, at),
+                crate::format::home_stamp(at, home_zone)
+            ),
+            None => state.to_string(),
+        },
+        None => match read(&device.registered_at) {
+            Some(added) => format!(
+                "{state}, never seen since it was added on {}",
+                added.with_timezone(&home_zone).format("%Y-%m-%d")
+            ),
+            None => format!("{state}, never seen"),
+        },
+    }
+}
+
 /// The name of the room `room_id` names, or "Unassigned" for none or one not found: never the id.
 fn room_name(room_id: Option<&str>, rooms: &std::collections::HashMap<String, String>) -> String {
     room_id
@@ -535,7 +596,7 @@ mod tests {
     use pond_core::user_data::domain::profile::{ProfileScope, Role};
     use pond_core::user_data::domain::settings::Settings;
     use pond_core::user_data::domain::skill::UserSkill;
-    use pond_core::user_data::ports::device_registry::{Device, RegisterDeviceRequest};
+    use pond_core::user_data::ports::device_registry::RegisterDeviceRequest;
 
     struct StubDeviceRegistry;
     #[async_trait]
@@ -1254,5 +1315,201 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("(gotg)"), "{text}");
+    }
+
+    /// A lock and a member's phone in the kitchen, and a dashboard nobody placed.
+    struct PhoneLockAndDashboard;
+    #[async_trait]
+    impl DeviceRegistry for PhoneLockAndDashboard {
+        async fn register(&self, _: RegisterDeviceRequest) -> anyhow::Result<Device> {
+            unimplemented!()
+        }
+        async fn list_devices(&self) -> anyhow::Result<Vec<Device>> {
+            let device = |id: &str, name: &str, device_type: &str, room: Option<&str>| Device {
+                id: id.into(),
+                name: name.into(),
+                device_type: device_type.into(),
+                hostname: None,
+                ip_address: None,
+                capabilities: vec![],
+                registered_at: "2026-12-01T22:30:00+00:00".into(),
+                last_seen: Some((Utc::now() - chrono::Duration::minutes(3 * 60 + 5)).to_rfc3339()),
+                is_online: false,
+                room_id: room.map(str::to_string),
+            };
+            Ok(vec![
+                device("lock-1", "Front door", "lock", Some("room-1")),
+                device("phone-1", "Jerry's phone", "gotg", Some("room-1")),
+                device("dash-1", "Kitchen screen", "desktop", None),
+            ])
+        }
+        async fn get_device(&self, _: &str) -> anyhow::Result<Option<Device>> {
+            Ok(None)
+        }
+        async fn unregister(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn heartbeat(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct NairobiSettings;
+    #[async_trait]
+    impl SettingsRepository for NairobiSettings {
+        async fn get(&self) -> anyhow::Result<Settings> {
+            Ok(Settings {
+                timezone: "Africa/Nairobi".into(),
+                ..Settings::default()
+            })
+        }
+        async fn update(&self, _: &Settings) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_key(&self, _: &str) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_key(&self, _: &str, _: String) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct KitchenOpenToGuests;
+    #[async_trait]
+    impl GuestRoomAccess for KitchenOpenToGuests {
+        async fn set_guest_accessible(&self, _: &str, _: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn accessible_room_ids(&self) -> anyhow::Result<std::collections::HashSet<String>> {
+            Ok(["room-1".to_string()].into())
+        }
+        async fn is_guest_accessible(&self, room: &str) -> anyhow::Result<bool> {
+            Ok(room == "room-1")
+        }
+    }
+
+    struct GivenLockAndPhone;
+    #[async_trait]
+    impl GuestDeviceAccess for GivenLockAndPhone {
+        async fn allow(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn revoke(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn allowed_devices(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<std::collections::HashSet<String>> {
+            Ok(["lock-1".to_string(), "phone-1".to_string()].into())
+        }
+    }
+
+    /// Jerry, a member, and Ada, a guest, in a home holding [`PhoneLockAndDashboard`].
+    async fn home_with_a_phone() -> (DeviceMcpServer, String, String) {
+        use pond_core::user_data::domain::profile::CreateProfileRequest;
+        let profiles =
+            Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new());
+        let mut ids = Vec::new();
+        for name in ["Jerry", "Ada"] {
+            let member = CreateProfileRequest {
+                display_name: name.into(),
+                avatar_emoji: "duck".into(),
+            };
+            ids.push(profiles.create(member).await.unwrap().id);
+        }
+        profiles.set_role(&ids[1], Role::Guest, None).await.unwrap();
+        let server = DeviceMcpServer::new(
+            Arc::new(PhoneLockAndDashboard),
+            Arc::new(OneRoomNamedKitchen),
+            Arc::new(KitchenOpenToGuests),
+            Arc::new(GivenLockAndPhone),
+            Arc::new(NairobiSettings),
+            Arc::new(StubSkills),
+            profiles,
+        );
+        let ada = ids.remove(1);
+        (server, ids.remove(0), ada)
+    }
+
+    async fn listed_for(server: &DeviceMcpServer, scope: ProfileScope) -> String {
+        let mut ctx = make_ctx(server.clone()).await;
+        ctx.extensions.insert(scope);
+        tool_text(&server.list_registered_devices(ctx).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_quiet_device_is_listed_with_when_it_was_last_online() {
+        let (server, jerry, _) = home_with_a_phone().await;
+        let nairobi = zone("Africa/Nairobi");
+        let hours_ago = || {
+            let seen = Utc::now() - chrono::Duration::minutes(3 * 60 + 5);
+            crate::format::home_stamp(seen, nairobi)
+        };
+        // The minute may turn while the list is read.
+        let before = hours_ago();
+        let text = listed_for(&server, ProfileScope::Owner(jerry)).await;
+        let after = hours_ago();
+        for said in ["offline, last seen", "not open, last open"] {
+            assert!(
+                [&before, &after]
+                    .iter()
+                    .any(|at| text.contains(&format!("{said} 3 hours ago ({at})"))),
+                "{said} {before}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_device_never_seen_says_since_when() {
+        let nairobi = zone("Africa/Nairobi");
+        let mut lock = Device {
+            id: "lock-1".into(),
+            name: "Front door".into(),
+            device_type: "lock".into(),
+            hostname: None,
+            ip_address: None,
+            capabilities: vec![],
+            registered_at: "2026-12-01T22:30:00+00:00".into(),
+            last_seen: None,
+            is_online: false,
+            room_id: None,
+        };
+        // Half past ten in the evening UTC is the next day at home.
+        assert_eq!(
+            presence(&lock, Utc::now(), nairobi),
+            "offline, never seen since it was added on 2026-12-02"
+        );
+        lock.last_seen = Some("whenever".into());
+        assert_eq!(presence(&lock, Utc::now(), nairobi), "offline");
+        lock.is_online = true;
+        assert_eq!(presence(&lock, Utc::now(), nairobi), "online");
+    }
+
+    #[tokio::test]
+    async fn the_card_carries_last_seen() {
+        let (server, jerry, _) = home_with_a_phone().await;
+        let text = listed_for(&server, ProfileScope::Owner(jerry)).await;
+        assert!(text.contains("\"last_seen\":\"20"), "{text}");
+        assert!(
+            text.contains("\"registered_at\":\"2026-12-01T22:30:00+00:00\""),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_guest_is_not_told_of_a_members_phone_in_chat() {
+        let (server, jerry, ada) = home_with_a_phone().await;
+        // A voice nobody knows, with the phone in an open room; and a guest given that phone.
+        for scope in [ProfileScope::Guest, ProfileScope::Owner(ada)] {
+            let text = listed_for(&server, scope.clone()).await;
+            assert!(text.contains("Front door"), "{scope:?}: {text}");
+            assert!(!text.contains("Jerry's phone"), "{scope:?}: {text}");
+            assert!(!text.contains("Kitchen screen"), "{scope:?}: {text}");
+        }
+        let members = listed_for(&server, ProfileScope::Owner(jerry)).await;
+        for name in ["Front door", "Jerry's phone", "Kitchen screen"] {
+            assert!(members.contains(name), "{members}");
+        }
     }
 }

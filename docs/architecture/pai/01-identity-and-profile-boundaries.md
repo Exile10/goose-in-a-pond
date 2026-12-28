@@ -1266,7 +1266,12 @@ so; the other four are open.
 - **Device names reach guests.** `list_registered_devices` narrows only for a speaker nobody
   recognises; an invited guest has a profile, so sees every device. The "No device matches" reply
   names them all to any guest (reproduced), and `GET /devices` is open to every paired device.
-  **2026-12-23:** closed in chat (4o). `GET /devices` is unchanged.
+  **2026-12-23:** closed in chat (4o). `GET /devices` is unchanged. **2026-12-28:** a guest, and a
+  phone linked to nobody in a home of several, no longer gets other people's phones and dashboards from
+  `GET /devices`, `GET /rooms/{id}/devices` or `list_registered_devices`, and cannot send a heartbeat or
+  mark one offline for them: when a phone was last online tells when its owner is about. The home's own
+  devices are still listed to every paired device over REST. Tests: `visitors_see_no_household.rs` and
+  `device.rs`. Not yet run on hardware.
 - **A guest can move a device into a room guests may use.** `PUT /devices/{id}` sets the room of
   anything that is not a paired phone or dashboard, for any paired device (`device_edit::may_edit`).
   A phone linked to nobody may use what is in those rooms, so it can give itself a device. Reproduced:

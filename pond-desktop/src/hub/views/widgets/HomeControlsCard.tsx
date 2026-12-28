@@ -22,7 +22,7 @@ interface WireDevice {
   capabilities: string[];
   device_type?: string;
   is_online: boolean;
-  last_seen?: string;
+  last_seen?: string | null;
 }
 
 /** The device-list read. Loading and failed are distinct: one says wait, the other offers a retry. */

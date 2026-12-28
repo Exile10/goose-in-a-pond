@@ -40,6 +40,7 @@ use pond_core::user_data::domain::session::{
 };
 use pond_core::user_data::domain::skill::UserSkill;
 use pond_core::user_data::ports::device_attribution::DeviceAttribution;
+use pond_core::user_data::ports::device_registry::RegisterDeviceRequest;
 use pond_core::user_data::ports::phone_presence::PhoneLinks;
 use pond_infra::broadcast_notification_sender::BroadcastNotificationSender;
 use pond_infra::sqlite_agent_notes::SqliteAgentNotes;
@@ -309,6 +310,115 @@ async fn a_caller_the_pond_cannot_place_is_told_to_ask_again() {
     assert_eq!(body["error"], "role_unavailable");
 }
 
+/// A lock beside everybody's phones, all in one room; answers the room and the lock.
+async fn a_room_with_a_lock_and_the_phones(home: &Household) -> (String, String) {
+    let kitchen = Some(json!({"name": "Kitchen"}));
+    let (status, room) = home
+        .send(Method::POST, "/api/v1/rooms", JERRY, kitchen)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{room}");
+    let room = room["id"].as_str().unwrap().to_string();
+    let lock = RegisterDeviceRequest {
+        id: None,
+        name: "Front door".into(),
+        device_type: "lock".into(),
+        hostname: None,
+        capabilities: vec![],
+        room_id: None,
+    };
+    let lock = home.state.device_registry.register(lock).await.unwrap().id;
+    sqlx::query("UPDATE devices SET room_id = ?")
+        .bind(&room)
+        .execute(&home.state.db.system)
+        .await
+        .unwrap();
+    (room, lock)
+}
+
+/// When a member's phone was last here tells when they are about.
+#[tokio::test]
+async fn a_visitor_is_not_shown_members_phones_or_when_they_were_online() {
+    let home = household().await;
+    let (room, lock) = a_room_with_a_lock_and_the_phones(&home).await;
+    for uri in [
+        "/api/v1/devices".to_string(),
+        format!("/api/v1/rooms/{room}/devices"),
+    ] {
+        for (token, all) in [(ADA, false), (TABLET, false), (LIZ, true), (JERRY, true)] {
+            let (status, body) = home.send(Method::GET, &uri, token, None).await;
+            assert_eq!(status, StatusCode::OK, "{token} {uri}: {body}");
+            let mut shown: Vec<String> = body["devices"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|d| d["id"].as_str().unwrap().to_string())
+                .collect();
+            shown.sort();
+            let mut wanted = vec![lock.clone(), device_of(&home, token).await];
+            if all {
+                wanted = vec![lock.clone()];
+                for phone in [JERRY, LIZ, ADA, TABLET] {
+                    wanted.push(device_of(&home, phone).await);
+                }
+            }
+            wanted.sort();
+            assert_eq!(shown, wanted, "{token} {uri}");
+            for row in body["devices"].as_array().unwrap() {
+                assert!(row["last_seen"].is_string(), "{row}");
+                assert!(row["registered_at"].is_string(), "{row}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_visitor_cannot_refresh_or_retire_anothers_phone() {
+    let home = household().await;
+    let (_, lock) = a_room_with_a_lock_and_the_phones(&home).await;
+    let lizs = device_of(&home, LIZ).await;
+    for token in [ADA, TABLET] {
+        let own = device_of(&home, token).await;
+        for report in ["offline", "heartbeat"] {
+            let uri = format!("/api/v1/devices/{lizs}/{report}");
+            let (status, body) = home.send(Method::POST, &uri, token, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token} {report}: {body}");
+            assert_eq!(body["error"], "device_not_yours", "{token} {report}");
+            for id in [&own, &lock] {
+                let uri = format!("/api/v1/devices/{id}/{report}");
+                let (status, body) = home.send(Method::POST, &uri, token, None).await;
+                assert_eq!(status, StatusCode::OK, "{token} {report}: {body}");
+            }
+        }
+    }
+    let read = home.state.device_registry.get_device(&lizs).await.unwrap();
+    assert!(read.unwrap().is_online, "a visitor marked it offline");
+
+    let uri = format!("/api/v1/devices/{lizs}/offline");
+    let (status, body) = home.send(Method::POST, &uri, JERRY, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A phone's own heartbeat asks nothing about its member, so a failed read never stops it.
+#[tokio::test]
+async fn a_phones_own_heartbeat_needs_no_role() {
+    let home = household().await;
+    let (own, other) = (device_of(&home, LIZ).await, device_of(&home, JERRY).await);
+    sqlx::query("ALTER TABLE profiles RENAME TO unreadable")
+        .execute(&home.state.db.system)
+        .await
+        .unwrap();
+    for (id, wanted) in [
+        (own, StatusCode::OK),
+        (other, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let uri = format!("/api/v1/devices/{id}/heartbeat");
+        let (status, body) = home.send(Method::POST, &uri, LIZ, None).await;
+        assert_eq!(status, wanted, "{body}");
+    }
+    let (status, body) = home.send(Method::GET, "/api/v1/devices", LIZ, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+}
+
 /// A camera or a sensor followed as personal context would file what the home sees under a guest.
 #[tokio::test]
 async fn a_guest_follows_no_camera_or_sensor_and_loses_one_they_had() {
@@ -448,7 +558,7 @@ async fn the_main_members_name_is_not_in_a_visitors_settings() {
     }
 }
 
-const WRITTEN: [(&str, &str); 9] = [
+const WRITTEN: [(&str, &str); 10] = [
     ("user_name", "Jerry"),
     ("assistant_personality", "Dry, like Jerry"),
     ("prompt_addendum", "Liz is on nights"),
@@ -459,6 +569,7 @@ const WRITTEN: [(&str, &str); 9] = [
         "vision_extra_cameras",
         r#"[{"id":"gate","url":"rtsp://10.0.0.8/live"}]"#,
     ),
+    ("vision_removed_cameras", r#"["/dev/v4l/by-id/usb-gate"]"#),
     ("weather_latitude", "-1.2921"),
     ("weather_longitude", "36.8219"),
 ];
@@ -472,6 +583,7 @@ fn tells_all(body: &Value) -> bool {
         && body["vision_camera_url"] == "rtsp://10.0.0.9/live"
         && body["vision_audio_url"] == "rtsp://10.0.0.9/sound"
         && body["vision_extra_cameras"][0]["url"] == "rtsp://10.0.0.8/live"
+        && body["vision_removed_cameras"][0] == "/dev/v4l/by-id/usb-gate"
         && body["weather_latitude"] == -1.2921
         && body["weather_longitude"] == 36.8219;
     let blank = body["user_name"] == ""
@@ -481,6 +593,7 @@ fn tells_all(body: &Value) -> bool {
         && body["vision_camera_url"] == ""
         && body["vision_audio_url"] == ""
         && body["vision_extra_cameras"] == json!([])
+        && body["vision_removed_cameras"] == json!([])
         && body["weather_latitude"] == 0.0
         && body["weather_longitude"] == 0.0;
     assert!(whole || blank, "half of it: {body}");

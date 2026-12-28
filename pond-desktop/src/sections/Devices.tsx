@@ -14,7 +14,7 @@ import { useConfirm, ErrorBanner } from "../components/shared";
 import { refreshHomeData } from "../hub/state/hubDataStore";
 import { openStateLabel } from "./clientPresence";
 import { powerStateOf } from "./devicePower";
-import { timeSince } from "./timeSince";
+import { lastHeard } from "./timeSince";
 import { DashboardLinkNotice } from "./DashboardLinkNotice";
 
 /** The server's own message, without the `ApiError:` prefix `String(e)` adds. */
@@ -71,9 +71,19 @@ function iconClass(kind: string | undefined, isOnline: boolean): string {
   return "device-card__icon device-card__icon--edge";
 }
 
-/** "now" while online (online means heard from recently); otherwise when it went quiet. */
-function lastSeen(device: Pick<Device, "is_online" | "last_seen">): string {
-  return device.is_online ? "now" : timeSince(device.last_seen);
+/** "now" while online (online means heard from recently); otherwise when it went quiet, if known. */
+function LastHeardChip({ device }: { device: Device }) {
+  const heard = lastHeard(device);
+  if (!device.is_online && !heard) return null;
+  return <span className="device-card__chip" title={heard?.exact}>{heard?.words ?? "now"}</span>;
+}
+
+/** The detail panel's line: the state, and when it was last heard from with the exact time. */
+function statusLine(device: Device): string {
+  const state = openStateLabel(device) ?? (device.is_online ? "online" : "offline");
+  if (device.is_online) return `${state} · last seen now`;
+  const heard = lastHeard(device);
+  return heard ? `${state} · ${heard.words} (${heard.exact})` : state;
 }
 
 /** Whether the dashboard or app is open, in a neutral chip; online or offline for anything else. */
@@ -152,7 +162,7 @@ function DeviceCard({ device: d, isPoweredOn, busy, onPower, onConfigure }: Devi
         {d.device_type && (
           <span className="device-card__chip">{d.device_type}</span>
         )}
-        <span className="device-card__chip">{lastSeen(d)}</span>
+        <LastHeardChip device={d} />
       </div>
 
       {/* Actions */}
@@ -338,8 +348,8 @@ export function Devices() {
     }
   }
 
-  /** Registry reachability, not power. `is_online` means `last_seen` < 5 min old, so
-   *  "offline" backdates it; there is no wake/restart primitive. */
+  /** Registry reachability, not power. `is_online` means heard from in the last 5 min and not marked
+   *  offline since; marking it offline keeps `last_seen`. There is no wake/restart primitive. */
   async function handleReachability(d: Device) {
     setBusyId(d.id);
     try {
@@ -783,7 +793,7 @@ export function Devices() {
               <div className="sched-modal__field">
                 <label className="sched-modal__label">Status</label>
                 <div className="muted-12">
-                  {openStateLabel(detail) ?? (detail.is_online ? "online" : "offline")} · last seen {lastSeen(detail)}
+                  {statusLine(detail)}
                 </div>
                 {/* Reachability, which is not the device's power. It lived on the
                     card labelled "Turn on"/"Turn off" and wrote nothing but
