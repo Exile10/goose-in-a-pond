@@ -1019,20 +1019,20 @@ mod tests {
         assert!(rank::<&str>("anything", &[]).is_empty());
     }
 
-    /// The search that answered "Ndenderu to Kisumu" with Ndiru's distance.
+    /// The search that answered "Naivasha to Kisumu" with Ndiru's distance.
     const NDIRU: &str = "How far is kisumu from Ndiru? 169 Km - Distance from Ndiru to kisumu";
 
     #[test]
     fn a_name_the_texts_never_hold_is_reported_as_asked() {
         let names = |question: &str, texts: &[&str]| unmentioned_names(question, texts);
         assert_eq!(
-            names("distance between Ndenderu and Kisumu", &[NDIRU]),
-            ["Ndenderu"]
+            names("distance between Naivasha and Kisumu", &[NDIRU]),
+            ["Naivasha"]
         );
         assert_eq!(
             names(
-                "how far is Ndenderu from Kisumu?",
-                &[NDIRU, "Ndenderu, Kiambu County"]
+                "how far is Naivasha from Kisumu?",
+                &[NDIRU, "Naivasha, Nakuru County"]
             ),
             [""; 0]
         );
@@ -1045,8 +1045,8 @@ mod tests {
             ["Thika"]
         );
         assert_eq!(
-            names("fare from Ndenderu to Kitui or Maralal", &["Kisii"]),
-            ["Ndenderu", "Kitui"],
+            names("fare from Naivasha to Kitui or Maralal", &["Kisii"]),
+            ["Naivasha", "Kitui"],
             "two are enough to say so"
         );
     }
@@ -1075,7 +1075,7 @@ mod tests {
     #[test]
     fn capitals_that_mark_no_name_report_nothing() {
         for question in [
-            "distance from ndenderu to kisumu",
+            "distance from naivasha to kisumu",
             "Fastest Route to the Airport",
             "Latest news on the economy",
             "what does NASA do",
@@ -1199,8 +1199,8 @@ mod tests {
             );
         }
         assert_eq!(
-            unmentioned_names("umbali wa Ndenderu kutoka Kisumu", &[NDIRU]),
-            strings(&["Ndenderu"]),
+            unmentioned_names("umbali wa Naivasha kutoka Kisumu", &[NDIRU]),
+            strings(&["Naivasha"]),
             "a name in a Swahili question is still looked for"
         );
     }
@@ -1286,14 +1286,14 @@ mod tests {
     #[test]
     fn names_joined_by_any_mark_are_each_looked_for() {
         for joiner in ["-", "\u{2013}", "\u{2014}", "/", "&", ","] {
-            let question = format!("what is the distance Ndenderu{joiner}Kisumu");
+            let question = format!("what is the distance Naivasha{joiner}Kisumu");
             assert_eq!(
                 unmentioned_names(&question, &[NDIRU]),
-                strings(&["Ndenderu"]),
+                strings(&["Naivasha"]),
                 "{question}"
             );
             assert!(
-                unmentioned_names(&question, &["from Ndenderu", "to Kisumu"]).is_empty(),
+                unmentioned_names(&question, &["from Naivasha", "to Kisumu"]).is_empty(),
                 "{question}"
             );
             let days = format!("is the museum open Mon{joiner}Fri");
