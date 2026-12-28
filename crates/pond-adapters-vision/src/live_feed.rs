@@ -4,6 +4,7 @@ use pond_core::user_data::domain::sensor::CameraEvent;
 use pond_core::user_data::domain::settings::Settings;
 use pond_core::user_data::domain::vision::{self as policy, EventSignals};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch, Notify};
@@ -15,6 +16,10 @@ const ANNOTATION_TTL: Duration = Duration::from_secs(15);
 
 /// A camera whose newest frame is older than this is not `live`.
 pub const LIVE_FRAME_WINDOW: Duration = Duration::from_secs(10);
+
+/// A form read before the pond added a camera is saved within this, and does not mean the camera
+/// was taken off the list.
+const JUST_ADDED: Duration = Duration::from_secs(60);
 
 /// The event side of the vision settings, clamped; derived from `Settings`, never stored apart.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,7 +89,11 @@ pub enum VisionState {
     NoCamera,
     Starting,
     Running,
+    /// The stream failed and is being tried again.
     Reconnecting,
+    /// Unplugged, or a network camera gone for longer than its grace. Still looked for, but not
+    /// offered for viewing.
+    Disconnected,
 }
 
 impl VisionState {
@@ -96,6 +105,7 @@ impl VisionState {
             VisionState::Starting => "starting",
             VisionState::Running => "running",
             VisionState::Reconnecting => "reconnecting",
+            VisionState::Disconnected => "disconnected",
         }
     }
 
@@ -145,7 +155,8 @@ impl CapturePath {
     }
 }
 
-/// The supervisor's last word on capture; written only by the supervisor and by frames arriving.
+/// The supervisor's last word on one camera; written only by the supervisor, and by its frames and
+/// events arriving.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SupervisorStatus {
     pub state: VisionState,
@@ -157,9 +168,12 @@ pub struct SupervisorStatus {
     /// Set while a capture process is running.
     pub capture: Option<CapturePath>,
     pub last_error: Option<String>,
-    /// Pipeline runs restarted after a stream ended or a capture setting changed.
+    /// How often capture began again: after a capture setting changed, or when a lost camera came
+    /// back. A try that fails is not one.
     pub restarts: u64,
-    pub classifier_available: bool,
+    /// Kept here as well as with the picture, which a lost camera no longer has.
+    pub last_frame_at: Option<DateTime<Utc>>,
+    pub last_event_at: Option<DateTime<Utc>>,
 }
 
 impl Default for SupervisorStatus {
@@ -173,7 +187,8 @@ impl Default for SupervisorStatus {
             capture: None,
             last_error: None,
             restarts: 0,
-            classifier_available: false,
+            last_frame_at: None,
+            last_event_at: None,
         }
     }
 }
@@ -183,8 +198,14 @@ pub struct LiveCameraRegistry {
     feeds: Arc<RwLock<HashMap<String, LiveFeedEntry>>>,
     config: Arc<RwLock<VisionBusConfig>>,
     events_tx: broadcast::Sender<CameraEvent>,
-    last_event_at: Arc<RwLock<Option<DateTime<Utc>>>>,
-    status: Arc<RwLock<SupervisorStatus>>,
+    /// The main camera's id, as the settings name it.
+    main: Arc<RwLock<String>>,
+    /// One status per camera, by id.
+    statuses: Arc<RwLock<HashMap<String, SupervisorStatus>>>,
+    classifier_available: Arc<AtomicBool>,
+    /// When the pond added each camera by itself, by address.
+    added: Arc<RwLock<HashMap<String, Instant>>>,
+    camera_list: Arc<tokio::sync::Mutex<()>>,
     cameras_allowed: Arc<watch::Sender<bool>>,
     settings_changed: Arc<Notify>,
     known_people: Arc<RwLock<Vec<KnownPerson>>>,
@@ -234,8 +255,11 @@ impl LiveCameraRegistry {
             feeds: Arc::new(RwLock::new(HashMap::new())),
             config: Arc::new(RwLock::new(VisionBusConfig::default())),
             events_tx,
-            last_event_at: Arc::new(RwLock::new(None)),
-            status: Arc::new(RwLock::new(SupervisorStatus::default())),
+            main: Arc::new(RwLock::new(policy::DEFAULT_CAMERA_ID.to_string())),
+            statuses: Arc::new(RwLock::new(HashMap::new())),
+            classifier_available: Arc::new(AtomicBool::new(false)),
+            added: Arc::new(RwLock::new(HashMap::new())),
+            camera_list: Arc::new(tokio::sync::Mutex::new(())),
             cameras_allowed: Arc::new(cameras_allowed),
             settings_changed: Arc::new(Notify::new()),
             known_people: Arc::new(RwLock::new(Vec::new())),
@@ -255,6 +279,7 @@ impl LiveCameraRegistry {
     /// Re-derive everything the registry caches from the stored settings.
     pub fn sync_settings(&self, settings: &Settings) {
         *write(&self.config) = VisionBusConfig::from_settings(settings);
+        *write(&self.main) = policy::camera_id(settings);
         self.set_cameras_allowed(settings.cameras_enabled);
     }
 
@@ -284,6 +309,8 @@ impl LiveCameraRegistry {
 
     /// Wake the supervisor now instead of at its next poll.
     pub fn notify_settings_changed(&self) {
+        // Every camera's loop is waiting, and one that is not at this moment must not miss it.
+        self.settings_changed.notify_waiters();
         self.settings_changed.notify_one();
     }
 
@@ -291,8 +318,12 @@ impl LiveCameraRegistry {
         self.settings_changed.notified().await;
     }
 
+    /// Any paired device may send an event with any `camera_id`, so only one from a camera the
+    /// pond keeps a status for is noted.
     pub fn publish_event(&self, event: CameraEvent) {
-        *write(&self.last_event_at) = Some(event.created_at);
+        if let Some(status) = write(&self.statuses).get_mut(&event.camera_id) {
+            status.last_event_at = Some(event.created_at);
+        }
         let _ = self.events_tx.send(event);
     }
 
@@ -304,11 +335,13 @@ impl LiveCameraRegistry {
         self.events_tx.receiver_count()
     }
 
-    pub fn last_event_at(&self) -> Option<DateTime<Utc>> {
-        *read(&self.last_event_at)
+    /// A new picture from `camera_id`, taken now.
+    pub fn update_frame(&self, camera_id: &str, jpeg: Arc<Vec<u8>>) {
+        self.update_frame_at(camera_id, jpeg, Utc::now());
     }
 
-    pub fn update_frame(&self, camera_id: &str, jpeg: Arc<Vec<u8>>) {
+    /// A new picture from `camera_id`, taken at `at`.
+    pub fn update_frame_at(&self, camera_id: &str, jpeg: Arc<Vec<u8>>, at: DateTime<Utc>) {
         if !self.cameras_allowed() {
             return;
         }
@@ -329,20 +362,25 @@ impl LiveCameraRegistry {
         }
         *write(&entry.latest) = Some(LatestFrame {
             jpeg: jpeg.clone(),
-            at: Utc::now(),
+            at,
         });
         let _ = entry.tx.send(jpeg);
 
-        let promote = {
-            let status = read(&self.status);
-            status.camera_id.as_deref() == Some(camera_id)
-                && (status.state != VisionState::Running || status.last_error.is_some())
-                && !status.state.is_idle()
-        };
-        if promote {
-            let mut status = write(&self.status);
-            status.state = VisionState::Running;
-            status.last_error = None;
+        let mut statuses = write(&self.statuses);
+        if let Some(status) = statuses.get_mut(camera_id) {
+            status.last_frame_at = Some(at);
+            if !status.state.is_idle() {
+                status.state = VisionState::Running;
+                status.last_error = None;
+            }
+        } else {
+            let status = SupervisorStatus {
+                state: VisionState::Running,
+                camera_id: Some(camera_id.to_string()),
+                last_frame_at: Some(at),
+                ..SupervisorStatus::default()
+            };
+            statuses.insert(camera_id.to_string(), status);
         }
     }
 
@@ -355,6 +393,9 @@ impl LiveCameraRegistry {
         }
         let first = *times.front()?;
         let last = *times.back()?;
+        if last.elapsed() > LIVE_FRAME_WINDOW {
+            return None;
+        }
         let span = last.saturating_duration_since(first).as_secs_f32();
         if span <= 0.001 {
             return None;
@@ -437,8 +478,9 @@ impl LiveCameraRegistry {
         }
     }
 
+    /// The live picture with what was seen drawn on it; `None` when the newest is not live.
     pub fn get_annotated_frame(&self, camera_id: &str) -> Option<Vec<u8>> {
-        let raw_jpeg = self.get_latest_frame(camera_id)?;
+        let raw_jpeg = self.get_live_frame(camera_id)?;
         let ann = self
             .get_annotation(camera_id)
             .unwrap_or_else(|| FrameAnnotation {
@@ -451,8 +493,9 @@ impl LiveCameraRegistry {
         Some(annotate_jpeg(&raw_jpeg, &ann, &people).unwrap_or(raw_jpeg))
     }
 
+    /// [`Self::get_annotated_frame`] at the size the model is given.
     pub fn get_model_annotated_frame(&self, camera_id: &str) -> Option<Vec<u8>> {
-        let raw_jpeg = self.get_latest_frame(camera_id)?;
+        let raw_jpeg = self.get_live_frame(camera_id)?;
         let ann = self
             .get_annotation(camera_id)
             .unwrap_or_else(|| FrameAnnotation {
@@ -465,9 +508,16 @@ impl LiveCameraRegistry {
         Some(annotate_jpeg_for_model(&raw_jpeg, &ann, &people).unwrap_or(raw_jpeg))
     }
 
-    pub fn get_latest_frame(&self, camera_id: &str) -> Option<Vec<u8>> {
+    /// The newest picture whatever its age.
+    #[cfg(test)]
+    pub(crate) fn get_latest_frame(&self, camera_id: &str) -> Option<Vec<u8>> {
         self.latest(camera_id)
             .map(|(jpeg, _)| jpeg.as_ref().clone())
+    }
+
+    /// The newest picture while the camera is live. An older one is never passed off as now.
+    pub fn get_live_frame(&self, camera_id: &str) -> Option<Vec<u8>> {
+        self.get_fresh_frame(camera_id, LIVE_FRAME_WINDOW)
     }
 
     /// The newest frame if it is younger than `max_age`.
@@ -476,13 +526,14 @@ impl LiveCameraRegistry {
         is_fresh(at, Utc::now(), max_age).then(|| jpeg.as_ref().clone())
     }
 
+    /// When `camera_id` last gave a picture, also after that picture is gone.
     pub fn last_frame_at(&self, camera_id: &str) -> Option<DateTime<Utc>> {
-        self.latest(camera_id).map(|(_, at)| at)
+        read(&self.statuses).get(camera_id)?.last_frame_at
     }
 
     pub fn is_live(&self, camera_id: &str) -> bool {
-        self.last_frame_at(camera_id)
-            .is_some_and(|at| is_fresh(at, Utc::now(), LIVE_FRAME_WINDOW))
+        self.latest(camera_id)
+            .is_some_and(|(_, at)| is_fresh(at, Utc::now(), LIVE_FRAME_WINDOW))
     }
 
     fn latest(&self, camera_id: &str) -> Option<(Arc<Vec<u8>>, DateTime<Utc>)> {
@@ -515,7 +566,7 @@ impl LiveCameraRegistry {
         write(&self.feeds).remove(camera_id);
     }
 
-    /// Cameras that have produced a frame; a stream opened for an unknown id is not a camera.
+    /// Cameras with a picture kept, which a lost one has not; a stream opened for an unknown id is not a camera.
     pub fn active_cameras(&self) -> Vec<String> {
         read(&self.feeds)
             .iter()
@@ -524,12 +575,56 @@ impl LiveCameraRegistry {
             .collect()
     }
 
+    /// The main camera's status.
     pub fn status(&self) -> SupervisorStatus {
-        read(&self.status).clone()
+        let main = read(&self.main).clone();
+        self.camera_status(&main).unwrap_or_default()
     }
 
-    pub fn update_status<F: FnOnce(&mut SupervisorStatus)>(&self, f: F) {
-        f(&mut write(&self.status));
+    /// `camera_id`'s status, once the supervisor has looked at it.
+    pub fn camera_status(&self, camera_id: &str) -> Option<SupervisorStatus> {
+        read(&self.statuses).get(camera_id).cloned()
+    }
+
+    /// Changes `camera_id`'s status, which begins as the default one.
+    pub fn update_camera<F: FnOnce(&mut SupervisorStatus)>(&self, camera_id: &str, f: F) {
+        let mut statuses = write(&self.statuses);
+        let status = statuses.entry(camera_id.to_string()).or_default();
+        status.camera_id = Some(camera_id.to_string());
+        f(status);
+    }
+
+    /// Forgets the status of every camera that is not among `camera_ids`.
+    pub fn keep_only(&self, camera_ids: &[String]) {
+        write(&self.statuses).retain(|id, _| camera_ids.contains(id));
+    }
+
+    /// Whether a detector is loaded to name what the cameras see.
+    pub fn classifier_available(&self) -> bool {
+        self.classifier_available.load(Ordering::Relaxed)
+    }
+
+    pub fn set_classifier_available(&self, available: bool) {
+        self.classifier_available
+            .store(available, Ordering::Relaxed);
+    }
+
+    /// Held from reading the stored cameras to storing them changed, by everyone who changes them,
+    /// so neither the pond's own additions nor a person's save undoes the other.
+    pub async fn lock_camera_list(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.camera_list.lock().await
+    }
+
+    /// The pond added the camera at `address` by itself, now.
+    pub fn note_added(&self, address: &str) {
+        write(&self.added).insert(address.to_string(), Instant::now());
+    }
+
+    /// Whether the pond added the camera at `address` too recently for every open form to show it.
+    pub fn was_just_added(&self, address: &str) -> bool {
+        read(&self.added)
+            .get(address)
+            .is_some_and(|at| at.elapsed() < JUST_ADDED)
     }
 }
 
@@ -626,9 +721,12 @@ mod tests {
     #[test]
     fn the_first_frame_marks_a_starting_pipeline_running_and_clears_its_error() {
         let registry = LiveCameraRegistry::new();
-        registry.update_status(|s| {
+        registry.sync_settings(&Settings {
+            vision_camera_id: "porch".into(),
+            ..Settings::default()
+        });
+        registry.update_camera("porch", |s| {
             s.state = VisionState::Reconnecting;
-            s.camera_id = Some("porch".into());
             s.last_error = Some("camera stream ended".into());
         });
         registry.update_frame("garage", Arc::new(vec![1]));
@@ -641,20 +739,53 @@ mod tests {
     }
 
     #[test]
-    fn publishing_an_event_stamps_the_last_event_time() {
+    fn an_event_stamps_its_own_camera_and_no_unknown_one() {
         let registry = LiveCameraRegistry::new();
-        assert!(registry.last_event_at().is_none());
+        for id in ["porch", "gate"] {
+            registry.update_camera(id, |s| s.state = VisionState::Running);
+        }
         let at = Utc::now();
-        registry.publish_event(CameraEvent {
-            id: Some(1),
-            camera_id: "porch".into(),
-            event_type: "motion".into(),
-            confidence: None,
-            snapshot_path: None,
-            metadata: None,
-            acknowledged: false,
-            created_at: at,
-        });
-        assert_eq!(registry.last_event_at(), Some(at));
+        for id in ["porch", "made-up"] {
+            registry.publish_event(CameraEvent {
+                id: Some(1),
+                camera_id: id.into(),
+                event_type: "motion".into(),
+                confidence: None,
+                snapshot_path: None,
+                metadata: None,
+                acknowledged: false,
+                created_at: at,
+            });
+        }
+        let event_at = |id: &str| registry.camera_status(id).map(|s| s.last_event_at);
+        assert_eq!(event_at("porch"), Some(Some(at)));
+        assert_eq!(event_at("gate"), Some(None));
+        assert_eq!(event_at("made-up"), None);
+    }
+
+    #[test]
+    fn an_old_picture_is_never_given_as_the_live_one() {
+        let registry = LiveCameraRegistry::new();
+        let old = Utc::now() - chrono::Duration::hours(16);
+        registry.update_frame_at("porch", Arc::new(vec![1]), old);
+        assert!(registry.get_latest_frame("porch").is_some());
+        assert!(registry.get_live_frame("porch").is_none());
+        assert!(registry.get_annotated_frame("porch").is_none());
+        assert!(registry.get_model_annotated_frame("porch").is_none());
+        assert!(!registry.is_live("porch"));
+
+        registry.clear_camera("porch");
+        assert_eq!(registry.last_frame_at("porch"), Some(old));
+    }
+
+    #[test]
+    fn a_camera_off_the_list_leaves_no_status() {
+        let registry = LiveCameraRegistry::new();
+        for id in ["porch", "gate"] {
+            registry.update_camera(id, |s| s.restarts = 1);
+        }
+        registry.keep_only(&["porch".to_string()]);
+        assert!(registry.camera_status("porch").is_some());
+        assert!(registry.camera_status("gate").is_none());
     }
 }

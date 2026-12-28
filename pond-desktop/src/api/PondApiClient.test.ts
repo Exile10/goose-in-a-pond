@@ -166,6 +166,16 @@ describe("listModels()", () => {
   });
 });
 
+describe("cameraStreamUrl()", () => {
+  it("carries the session in the address, for a picture that can send no header", async () => {
+    const signedIn = new PondApiClient("http://localhost:4000", "a+b/c");
+    expect(await signedIn.cameraStreamUrl("front door")).toBe(
+      "http://localhost:4000/api/v1/camera/front%20door/stream?token=a%2Bb%2Fc",
+    );
+    expect(await client().cameraStreamUrl("yard")).toBe("http://localhost:4000/api/v1/camera/yard/stream");
+  });
+});
+
 describe("getVisionStatus()", () => {
   it("GETs /api/v1/models/vision-status", async () => {
     fetchMock.mockResolvedValueOnce(

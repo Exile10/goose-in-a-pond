@@ -43,13 +43,6 @@ export interface DeviceData {
   capabilities?: string[];
 }
 
-export interface CameraData {
-  id: string;
-  name: string;
-  time: string;
-  hue: number;
-}
-
 export interface CategoryData {
   id: string;
   label: string;
@@ -104,7 +97,6 @@ export interface HomeData {
   weather: WeatherData;
   rooms: RoomData[];
   devices: DeviceData[];
-  cameras: CameraData[];
   categories: CategoryData[];
   scenes: SceneData[];
   nowPlaying: NowPlayingData;
@@ -151,7 +143,6 @@ export const EMPTY_HOME: HomeData = {
   weather: NO_WEATHER,
   rooms: [],
   devices: [],
-  cameras: [],
   categories: [],
   scenes: [],
   nowPlaying: SILENT_PLAYER,
@@ -198,17 +189,11 @@ export const HOME: HomeData = {
     { id: "bedfan",    name: "Bedroom Fan",      kind: "plug",  on: false, room: "Bedroom" },
     { id: "desklamp",  name: "Desk Lamp",        kind: "light", on: true, room: "Office" },
   ],
-  cameras: [
-    { id: "front", name: "Front Door", time: "8:48 AM", hue: 150 },
-    { id: "drive", name: "Driveway",   time: "8:49 AM", hue: 35 },
-    { id: "back",  name: "Backyard",   time: "8:47 AM", hue: 205 },
-  ],
   categories: [
     { id: "security", label: "Security", status: "Disarmed",    icon: "shieldCheck", color: "#16A34A", bg: "#DCFCE7" },
     { id: "locks",    label: "Locks",    status: "All locked",  icon: "lock",        color: "#2563EB", bg: "#DBEAFE" },
     { id: "climate",  label: "Climate",  status: "Heat to 70°", icon: "thermo",      color: "#EA580C", bg: "#FFEDD5" },
     { id: "lights",   label: "Lights",   status: "2 on",        icon: "bulb",        color: "#D97706", bg: "#FEF3C7" },
-    { id: "cameras",  label: "Cameras",  status: "3 live",      icon: "cctv",        color: "#7C3AED", bg: "#EDE9FE" },
     { id: "plugs",    label: "Plugs",    status: "9 on",        icon: "plug",        color: "#0D9488", bg: "#CCFBF1" },
   ],
   scenes: [

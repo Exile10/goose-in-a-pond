@@ -16,7 +16,6 @@ import type {
 import {
   EMPTY_HOME,
   NO_WEATHER,
-  type CameraData,
   type CategoryData,
   type DeviceData,
   type DeviceKind,
@@ -130,18 +129,6 @@ function deviceFromApi(d: Device, kind: DeviceKind, roomNameById: Map<string, st
   };
 }
 
-function hueForId(id: string): number {
-  let h = 0;
-  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) & 0xffff;
-  return h % 360;
-}
-
-function cameraFromApi(d: Device): CameraData {
-  const seen = d.last_seen ? new Date(d.last_seen) : new Date();
-  const time = seen.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  return { id: d.id, name: d.name, time, hue: hueForId(d.id) };
-}
-
 function deriveRooms(devs: DeviceData[]): RoomData[] {
   // Always include "Home" first; then unique device.room values in their natural order.
   const seen = new Map<string, RoomData>();
@@ -184,7 +171,7 @@ function powerStatus(devs: DeviceData[]): string {
   return `${on} on, ${devs.length - known.length} unknown`;
 }
 
-function deriveCategories(devs: DeviceData[], cams: CameraData[]): CategoryData[] {
+function deriveCategories(devs: DeviceData[]): CategoryData[] {
   const out: CategoryData[] = [];
   // No Security chip until something reports alarm state: never show that from a placeholder.
 
@@ -211,13 +198,6 @@ function deriveCategories(devs: DeviceData[], cams: CameraData[]): CategoryData[
   if (byKind.light.length) {
     out.push({ ...CATEGORY_TEMPLATE.light, status: powerStatus(byKind.light) });
   }
-  if (cams.length) {
-    // "paired", not "live": the device list knows registrations, not streams.
-    out.push({
-      id: "cameras", label: "Cameras", status: `${cams.length} paired`,
-      icon: "cctv", color: "#7C3AED", bg: "#EDE9FE",
-    });
-  }
   if (byKind.plug.length) {
     out.push({ ...CATEGORY_TEMPLATE.plug, status: powerStatus(byKind.plug) });
   }
@@ -228,19 +208,17 @@ function deriveCategories(devs: DeviceData[], cams: CameraData[]): CategoryData[
 function houseFrom(
   list: Device[],
   roomNameById: Map<string, string>,
-): Pick<HomeData, "devices" | "cameras" | "rooms" | "categories" | "devicesAreReal"> {
+): Pick<HomeData, "devices" | "rooms" | "categories" | "devicesAreReal"> {
   const devices: DeviceData[] = [];
-  const cameras: CameraData[] = [];
   for (const d of list) {
     const k = inferKind(d);
-    if (k === "camera") cameras.push(cameraFromApi(d));
-    else devices.push(deviceFromApi(d, k, roomNameById));
+    // The home's cameras are the vision ones, which `useCameras` reads.
+    if (k !== "camera") devices.push(deviceFromApi(d, k, roomNameById));
   }
   return {
     devices,
-    cameras,
     rooms: deriveRooms(devices),
-    categories: deriveCategories(devices, cameras),
+    categories: deriveCategories(devices),
     devicesAreReal: true,
   };
 }
@@ -496,7 +474,6 @@ async function readHome(): Promise<void> {
     state.data = {
       user: userName,
       devices: house.devices,
-      cameras: house.cameras,
       rooms: house.rooms,
       categories: house.categories,
       scenes: schedules.status === "fulfilled" ? scenesFromSchedules(schedules.value) : last.scenes,

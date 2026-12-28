@@ -3,14 +3,15 @@ use std::sync::{Arc, OnceLock};
 use base64::Engine as _;
 use chrono_tz::Tz;
 use pond_adapters_vision::{
-    annotate_jpeg_for_model, format_known_people, FrameAnnotation, LiveCameraRegistry,
-    VisionBusConfig,
+    annotate_jpeg_for_model, camera_views, format_known_people, CameraConnection, CameraView,
+    FrameAnnotation, LiveCameraRegistry, VisionBusConfig, VisionState,
 };
 use pond_core::user_data::domain::schedule::{
     CompareOp, SensorTriggerSpec, TaskKind, TriggerAction, TriggerCondition, TriggerSource,
     TriggerSourceKind,
 };
 use pond_core::user_data::domain::sensor::CameraEvent;
+use pond_core::user_data::domain::settings::Settings;
 use pond_core::user_data::domain::vision as vision_policy;
 use pond_core::user_data::ports::camera_storage::CameraStorage;
 use pond_core::user_data::ports::scheduler::CreateScheduleRequest;
@@ -312,6 +313,57 @@ fn pick_evenly_spaced(len: usize, count: usize) -> Vec<usize> {
     picked
 }
 
+/// What a camera that gives no live picture is doing, in words the model can repeat, with when it
+/// last gave one.
+fn why_not_live(camera: &CameraView, zone: Tz) -> String {
+    let state = match camera.state {
+        VisionState::ConsentOff => "switched off in Privacy settings",
+        VisionState::Off => "not watching, because vision is turned off",
+        VisionState::NoCamera => "not connected",
+        VisionState::Starting | VisionState::Running => "waiting for a picture",
+        VisionState::Reconnecting => "lost, and being tried again",
+        VisionState::Disconnected if camera.connection == Some(CameraConnection::Network) => {
+            "disconnected: it cannot be reached"
+        }
+        VisionState::Disconnected => "disconnected: it is not plugged in",
+    };
+    match camera.status.last_frame_at {
+        Some(at) => format!("{state} (last picture at {})", home_stamp(at, zone)),
+        None => state.to_string(),
+    }
+}
+
+/// What to say of `camera_id` when it gives no live picture, with the cameras that do; `None`
+/// while it is live.
+fn not_live_note(
+    settings: &Settings,
+    reg: &LiveCameraRegistry,
+    camera_id: &str,
+    zone: Tz,
+) -> Option<String> {
+    if reg.is_live(camera_id) {
+        return None;
+    }
+    let cameras = camera_views(settings, reg);
+    let about = match cameras.iter().find(|c| c.id == camera_id) {
+        Some(camera) => format!(
+            "Camera '{camera_id}' is not live. It is {}.",
+            why_not_live(camera, zone)
+        ),
+        None => format!("There is no camera called '{camera_id}'."),
+    };
+    let live: Vec<&str> = cameras
+        .iter()
+        .map(|c| c.id.as_str())
+        .filter(|id| reg.is_live(id))
+        .collect();
+    let others = match live.is_empty() {
+        true => "No camera is live now.".to_string(),
+        false => format!("Live now: {}.", live.join(", ")),
+    };
+    Some(format!("{about} {others}"))
+}
+
 #[derive(Clone)]
 pub struct VisionMcpServer {
     camera_storage: Arc<dyn CameraStorage + Send + Sync>,
@@ -350,6 +402,21 @@ impl VisionMcpServer {
                 .await
                 .map(|s| vision_policy::camera_id(&s))
                 .unwrap_or_else(|_| vision_policy::DEFAULT_CAMERA_ID.to_string()),
+        }
+    }
+
+    /// [`not_live_note`] for `camera_id`, from the stored settings.
+    async fn not_live(&self, camera_id: &str) -> Option<String> {
+        let reg = LiveCameraRegistry::global();
+        match self.settings_repo.get().await {
+            Ok(settings) => {
+                let zone = crate::todo_tools::household_zone().await;
+                not_live_note(&settings, reg, camera_id, zone)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "vision: could not read which cameras there are");
+                (!reg.is_live(camera_id)).then(|| format!("Camera '{camera_id}' is not live."))
+            }
         }
     }
 
@@ -460,14 +527,27 @@ camera saw.")]
         }
 
         let reg = LiveCameraRegistry::global();
-        let live_ann = reg.get_annotation(&camera_id);
-        let live_summary = live_ann
-            .as_ref()
-            .map(|a| a.summary_line())
-            .unwrap_or_else(|| "status=live".to_string());
-        let live_face_ctx = self
-            .recent_face_context(&camera_id, live_ann.as_ref())
-            .await;
+        let not_live = self.not_live(&camera_id).await;
+        let now = match &not_live {
+            Some(note) => {
+                format!("{note} So who or what is there now is not known; what follows is past.")
+            }
+            None => {
+                let ann = reg.get_annotation(&camera_id);
+                let summary = ann
+                    .as_ref()
+                    .map(|a| a.summary_line())
+                    .unwrap_or_else(|| "status=live".to_string());
+                let fps = reg
+                    .measured_fps(&camera_id)
+                    .map(|f| format!("{f:.1} fps"))
+                    .unwrap_or_else(|| "idle".to_string());
+                let face = self.recent_face_context(&camera_id, ann.as_ref()).await;
+                format!(
+                    "Camera '{camera_id}' status (stream: {fps}; live detection: {summary}):\n{face}"
+                )
+            }
+        };
 
         let zone = crate::todo_tools::household_zone().await;
         let answer = match self
@@ -476,12 +556,15 @@ camera saw.")]
             .await
         {
             Ok(events) if events.is_empty() => {
-                Ok(CallToolResult::success(vec![ContentBlock::text(
-                    crate::format::format_no_results(
-                        &format!("recent events from camera '{camera_id}'"),
-                        &["giap-vision__look_at_camera_snapshot"],
-                    ),
-                )]))
+                let nothing = crate::format::format_no_results(
+                    &format!("recent events from camera '{camera_id}'"),
+                    &["giap-vision__look_at_camera_snapshot"],
+                );
+                let text = match &not_live {
+                    Some(note) => format!("{note}\n{nothing}"),
+                    None => nothing,
+                };
+                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Ok(events) => {
                 let mut sightings: Vec<(String, i64, String, Option<f32>, usize)> = Vec::new();
@@ -543,14 +626,9 @@ camera saw.")]
                         )
                     })
                     .collect();
-                let fps_str = reg
-                    .measured_fps(&camera_id)
-                    .map(|f| format!("{f:.1} fps"))
-                    .unwrap_or_else(|| "idle".to_string());
                 let known = format_known_people(&reg.known_people());
                 Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                    "Camera '{camera_id}' status (stream: {fps_str}; live detection: {live_summary}):\n\
-                     {live_face_ctx}\n\
+                    "{now}\n\
                      {sightings_block}\n\
                      Enrolled face database (configuration only, NOT who is currently in room): {known}\n\n\
                      Latest {} event(s), times at home:\n{}",
@@ -599,7 +677,7 @@ just look at it - do NOT call this.")]
         if params.0.event_id.is_none() {
             if let Some(live_jpeg) = reg
                 .get_model_annotated_frame(&camera_id)
-                .or_else(|| reg.get_latest_frame(&camera_id))
+                .or_else(|| reg.get_live_frame(&camera_id))
             {
                 let ann = reg.get_annotation(&camera_id);
                 let ann_summary = ann
@@ -624,6 +702,19 @@ just look at it - do NOT call this.")]
                 ]));
             }
         }
+
+        // Asked for now and given an older picture instead, the model is told so.
+        let not_live = self.not_live(&camera_id).await;
+        let preface = match (&not_live, params.0.event_id) {
+            (Some(note), None) => {
+                format!("{note} This is an older picture, not what is there now.\n")
+            }
+            _ => String::new(),
+        };
+        let live_link = match &not_live {
+            Some(_) => String::new(),
+            None => format!("\n![Live Camera Feed](/api/v1/camera/{camera_id}/stream?annotated=1)"),
+        };
 
         let chosen_owned: Option<CameraEvent> = match params.0.event_id {
             Some(id) => match self.camera_storage.get_event(id).await {
@@ -654,8 +745,9 @@ just look at it - do NOT call this.")]
         };
 
         let Some(ref event) = chosen_owned else {
+            let why = not_live.unwrap_or_default();
             return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                "No frame available from camera '{camera_id}'."
+                "No frame available from camera '{camera_id}'. {why}"
             ))]));
         };
         let Some(path) = event.snapshot_path.as_deref() else {
@@ -678,9 +770,8 @@ just look at it - do NOT call this.")]
         let face_ctx = self.recent_face_context(&camera_id, Some(&ann)).await;
         Ok(CallToolResult::success(vec![
             ContentBlock::text(format!(
-                "{}\nDetection: {}\n{face_ctx}\n\n\
-                 ![Camera Snapshot](/api/v1/camera/events/{event_id_str}/snapshot?annotated=1)\n\
-                 ![Live Camera Feed](/api/v1/camera/{camera_id}/stream?annotated=1)",
+                "{preface}{}\nDetection: {}\n{face_ctx}\n\n\
+                 ![Camera Snapshot](/api/v1/camera/events/{event_id_str}/snapshot?annotated=1){live_link}",
                 frame_caption(event, crate::todo_tools::household_zone().await),
                 ann.summary_line()
             )),
@@ -771,7 +862,8 @@ stream from the camera. Never for an attached image.")]
         };
 
         let reg = LiveCameraRegistry::global();
-        if reg.get_latest_frame(&camera_id).is_some() {
+        let not_live = self.not_live(&camera_id).await;
+        let Some(why) = not_live else {
             let ann = reg.get_annotation(&camera_id);
             let ann_summary = ann
                 .as_ref()
@@ -784,7 +876,7 @@ stream from the camera. Never for an attached image.")]
                  ![Camera Snapshot](/api/v1/camera/{camera_id}/snapshot?annotated=1)\n\n\
                  ![Live Camera Feed](/api/v1/camera/{camera_id}/stream?annotated=1)"
             ))]));
-        }
+        };
 
         let events = match self
             .camera_storage
@@ -807,16 +899,16 @@ stream from the camera. Never for an attached image.")]
             });
             let face_ctx = self.recent_face_context(&camera_id, Some(&ann)).await;
             return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                "Here is the annotated picture from camera '{camera_id}' \
-                 ({}):\n{face_ctx}\n\n\
-                 ![Camera Snapshot](/api/v1/camera/events/{event_id_str}/snapshot?annotated=1)\n\n\
-                 ![Live Camera Feed](/api/v1/camera/{camera_id}/stream?annotated=1)",
+                "{why} There is no live feed to show. Here is an older annotated picture from \
+                 camera '{camera_id}', taken at {} ({}):\n{face_ctx}\n\n\
+                 ![Camera Snapshot](/api/v1/camera/events/{event_id_str}/snapshot?annotated=1)",
+                home_stamp(event.created_at, crate::todo_tools::household_zone().await),
                 ann.summary_line()
             ))]));
         }
 
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-            "No snapshot is currently available from camera '{camera_id}'."
+            "No snapshot is currently available from camera '{camera_id}'. {why}"
         ))]))
     }
 
@@ -921,8 +1013,19 @@ settings. Never for an image attached to the message.")]
 
         let bus = VisionBusConfig::from_settings(&s);
         let reg = LiveCameraRegistry::global();
-        let active_cams = reg.active_cameras();
+        let active_cams: Vec<String> = camera_views(&s, reg)
+            .into_iter()
+            .filter(|c| c.connected())
+            .map(|c| c.id)
+            .collect();
         let cam_id = vision_policy::camera_id(&s);
+        let links = match reg.is_live(&cam_id) {
+            true => format!(
+                "- Annotated live stream: /api/v1/camera/{cam_id}/stream?annotated=1\n\
+                 - Annotated snapshot: /api/v1/camera/{cam_id}/snapshot?annotated=1"
+            ),
+            false => format!("- Annotated live stream: none, camera '{cam_id}' is not live"),
+        };
         let measured_fps = reg
             .measured_fps(&cam_id)
             .map(|f| format!("{f:.1} fps"))
@@ -939,8 +1042,7 @@ settings. Never for an image attached to the message.")]
              - Face detection on motion: {}\n\
              - Enabled event types: {}\n\
              - Supported automation signals: {}\n\
-             - Annotated live stream: /api/v1/camera/{cam_id}/stream?annotated=1\n\
-             - Annotated snapshot: /api/v1/camera/{cam_id}/snapshot?annotated=1\n\
+             {links}\n\
              - Live stream listeners: {}{}",
             if active_cams.is_empty() {
                 "none".to_string()
@@ -1264,29 +1366,47 @@ pub fn init_vision_deps(
 pub async fn vision_runtime_context() -> Option<String> {
     let deps = VISION_DEPS.get()?;
     let settings = deps.settings_repo.get().await.ok()?;
+    let zone = crate::todo_tools::household_zone().await;
+    runtime_context(&settings, LiveCameraRegistry::global(), zone)
+}
+
+/// Each camera as it is now: its links only while it is live, and what became of it otherwise.
+fn runtime_context(settings: &Settings, reg: &LiveCameraRegistry, zone: Tz) -> Option<String> {
     if !settings.cameras_enabled || !settings.vision_enabled {
         return None;
     }
-    let camera_id = if settings.vision_camera_id.trim().is_empty() {
-        vision_policy::DEFAULT_CAMERA_ID.to_string()
-    } else {
-        settings.vision_camera_id.trim().to_string()
+    let lines: Vec<String> = camera_views(settings, reg)
+        .iter()
+        .filter(|camera| camera.exists())
+        .map(|camera| {
+            let id = &camera.id;
+            if !reg.is_live(id) {
+                return format!(
+                    "- Camera `{id}` is {}. Offer no picture or feed of it as current.",
+                    why_not_live(camera, zone)
+                );
+            }
+            let measured = reg
+                .measured_fps(id)
+                .map(|m| format!(", measured {m:.1} fps"))
+                .unwrap_or_default();
+            let latest = reg
+                .get_annotation(id)
+                .map(|a| format!("; latest: {}", a.summary_line()))
+                .unwrap_or_default();
+            format!(
+                "- Camera `{id}` live (target {} fps{measured}{latest})\n\
+                 - Live annotated video feed: `/api/v1/camera/{id}/stream?annotated=1`\n\
+                 - Annotated snapshot: `/api/v1/camera/{id}/snapshot?annotated=1`",
+                settings.vision_fps
+            )
+        })
+        .collect();
+    let cameras = match lines.is_empty() {
+        true => "- No camera is connected.".to_string(),
+        false => lines.join("\n"),
     };
-    let reg = LiveCameraRegistry::global();
-    let fps_note = match reg.measured_fps(&camera_id) {
-        Some(m) => format!("target {} fps, measured {:.1} fps", settings.vision_fps, m),
-        None => format!("target {} fps", settings.vision_fps),
-    };
-    let latest_note = reg
-        .get_annotation(&camera_id)
-        .map(|a| format!("; latest: {}", a.summary_line()))
-        .unwrap_or_default();
-    Some(format!(
-        "## Vision Bus Status\n\
-         - Camera `{camera_id}` active ({fps_note}{latest_note})\n\
-         - Live annotated video feed: `/api/v1/camera/{camera_id}/stream?annotated=1`\n\
-         - Annotated snapshot: `/api/v1/camera/{camera_id}/snapshot?annotated=1`"
-    ))
+    Some(format!("## Vision Bus Status\n{cameras}"))
 }
 
 pub fn spawn_vision_server(reader: DuplexStream, writer: DuplexStream) {
@@ -1464,6 +1584,117 @@ mod tests {
             .await
             .ok();
         assert_eq!(named.as_deref(), Some("garage"));
+    }
+
+    /// Cameras on, with a USB main camera `main` and a network one called `yard`.
+    fn two_cameras(main: &str) -> Settings {
+        Settings {
+            cameras_enabled: true,
+            vision_enabled: true,
+            vision_camera_id: main.into(),
+            vision_camera_url: "/dev/v4l/by-id/usb-C920-video-index0".into(),
+            vision_extra_cameras: vec![vision_policy::CameraSource {
+                id: "yard".into(),
+                url: "rtsp://yard.local/live".into(),
+                audio_url: String::new(),
+                listen_for_deliveries: false,
+            }],
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn the_prompt_says_which_cameras_are_live_and_links_only_those() {
+        let zone = chrono_tz::Africa::Nairobi;
+        let reg = LiveCameraRegistry::new();
+        let settings = two_cameras("desk");
+        let seen = "2026-12-27T14:52:00Z".parse().unwrap();
+        reg.update_frame_at("desk", Arc::new(vec![1]), seen);
+        reg.update_camera("desk", |s| s.state = VisionState::Disconnected);
+        reg.update_frame("yard", Arc::new(vec![1]));
+
+        let text = runtime_context(&settings, &reg, zone).unwrap();
+        assert!(text.contains("`desk` is disconnected"), "{text}");
+        assert!(text.contains("2026-12-27 17:52"), "{text}");
+        assert!(!text.contains("/camera/desk/"), "{text}");
+        assert!(text.contains("`yard` live"), "{text}");
+        assert!(text.contains("/camera/yard/stream"), "{text}");
+
+        let none = Settings {
+            vision_camera_url: String::new(),
+            vision_extra_cameras: Vec::new(),
+            ..settings
+        };
+        let empty = LiveCameraRegistry::new();
+        let text = runtime_context(&none, &empty, zone).unwrap();
+        assert!(text.contains("No camera is connected."), "{text}");
+        assert!(!text.contains("/stream"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_old_picture_is_never_given_to_the_model_as_now() {
+        use pond_core::user_data::mocks::mock_settings::MockSettingsRepository;
+        use rmcp::model::RequestId;
+        const ID: &str = "desk-that-was-unplugged";
+        let reg = LiveCameraRegistry::global();
+        let old = chrono::Utc::now() - chrono::Duration::hours(16);
+        reg.update_frame_at(ID, Arc::new(vec![1]), old);
+        reg.update_camera(ID, |s| s.state = VisionState::Disconnected);
+
+        let settings = MockSettingsRepository::new();
+        settings.update(&two_cameras(ID)).await.unwrap();
+        let seen = CameraEvent {
+            id: Some(1),
+            camera_id: ID.into(),
+            event_type: "person".into(),
+            confidence: Some(0.9),
+            snapshot_path: Some("/data/snapshots/desk.jpg".into()),
+            metadata: None,
+            acknowledged: false,
+            created_at: old,
+        };
+        let server = VisionMcpServer::new(Arc::new(StubStorage(vec![seen])), Arc::new(settings));
+        let (_client, stream) = tokio::io::duplex(64);
+        let running = rmcp::service::serve_directly(server.clone(), stream, None);
+        let ctx = RequestContext::new(RequestId::Number(0), running.peer().clone());
+
+        let looked = server
+            .look_at_camera_snapshot(ctx.clone(), Parameters(Default::default()))
+            .await
+            .unwrap();
+        assert!(!text_of(&looked).contains("captured NOW"));
+
+        let sent = server
+            .send_camera_snapshot(ctx.clone(), Parameters(Default::default()))
+            .await
+            .unwrap();
+        let sent = text_of(&sent);
+        assert!(sent.contains("is not live"), "{sent}");
+        assert!(sent.contains("older annotated picture"), "{sent}");
+        assert!(!sent.contains("/stream"), "{sent}");
+
+        let events = server
+            .get_recent_camera_events(ctx, Parameters(Default::default()))
+            .await
+            .unwrap();
+        let events = text_of(&events);
+        assert!(events.contains("is not live"), "{events}");
+        assert!(!events.contains("live detection"), "{events}");
+        assert!(events.contains("person"), "{events}");
+    }
+
+    #[test]
+    fn a_camera_nobody_has_is_said_to_be_none() {
+        let reg = LiveCameraRegistry::new();
+        reg.update_frame("yard", Arc::new(vec![1]));
+        let note = |id: &str| not_live_note(&two_cameras("desk"), &reg, id, chrono_tz::UTC);
+        let unknown = note("front door").unwrap();
+        assert!(
+            unknown.starts_with("There is no camera called 'front door'."),
+            "{unknown}"
+        );
+        assert!(unknown.contains("Live now: yard."), "{unknown}");
+        assert_eq!(note("yard"), None);
     }
 
     #[tokio::test]

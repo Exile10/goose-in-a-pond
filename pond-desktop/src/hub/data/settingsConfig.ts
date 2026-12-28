@@ -190,7 +190,7 @@ export const SETTINGS: SettingsGroup[] = [
         color: "#0EA5E9",
         bg: "#E0F2FE",
         label: "Cameras",
-        sub: "3 live feeds",
+        sub: i18n.t("cameras.listLine"),
       },
       {
         id: "notifications",

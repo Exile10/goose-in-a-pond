@@ -3025,6 +3025,8 @@ def section_vision():
         code, 200, body,
         ("state off", lambda b: b.get("state") == "off"),
         ("consent on", lambda b: b.get("cameras_enabled") is True),
+        ("lists the cameras, none of them connected", lambda b: isinstance(b.get("cameras"), list)
+            and all(c.get("connected") is False for c in b["cameras"])),
     )
     code, body = call("GET", "/api/v1/cameras")
     expect(
@@ -3071,6 +3073,15 @@ def section_vision():
             "the supervisor picks the camera up without a restart and shows why it is failing",
             status.get("state") == "reconnecting" and bool(status.get("last_error")),
             json.dumps(status),
+        )
+        main = next((c for c in status.get("cameras", []) if c.get("main")), {})
+        check(
+            # A lost network camera stays offered for its first 30 s away, and only then.
+            "the main camera's own entry says the same, and that it never gave a picture",
+            main.get("state") in ("reconnecting", "disconnected")
+            and main.get("connected") is (main.get("state") == "reconnecting")
+            and main.get("last_frame_at") is None,
+            json.dumps(main),
         )
         check(
             "the camera's credentials never reach the status",

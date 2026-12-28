@@ -26,6 +26,7 @@ import { describeActivation, type Names, type OwnerReading } from "./agentWords"
 import { Field, FormSection, Messages } from "./AgentField";
 import { gateOpen, type AgentEnvironment } from "./useAgentEnvironment";
 import type { EditDraft } from "./useAgentBuilder";
+import { camerasLine, useCameras } from "../hooks/useCameras";
 
 const COOLDOWNS = [
   { value: "", label: "The usual (30 minutes)" },
@@ -116,6 +117,7 @@ function SubjectSelect({
   value,
   anyLabel,
   options,
+  hint,
   errors,
   onChange,
 }: {
@@ -124,13 +126,14 @@ function SubjectSelect({
   anyLabel: string;
   /** `null` while the list has not loaded; the field is then plain text. */
   options: Option[] | null;
+  hint?: string;
   errors: readonly string[];
   onChange: (value: string) => void;
 }) {
   const trimmed = value.trim();
   const current = trimmed === "" || trimmed.toLowerCase() === "any" ? "any" : trimmed;
   return (
-    <Field label={label} errors={errors} className="ag-grow">
+    <Field label={label} hint={hint} errors={errors} className="ag-grow">
       {(control) =>
         options === null ? (
           <input {...control} className="ag-input" type="text" value={current} onChange={(e) => onChange(e.target.value)} />
@@ -149,6 +152,30 @@ function SubjectSelect({
         )
       }
     </Field>
+  );
+}
+
+/** Offers every camera set up, unplugged ones too, or an agent waiting on one would lose its choice. */
+function CameraSelect({
+  value,
+  errors,
+  onChange,
+}: {
+  value: string;
+  errors: readonly string[];
+  onChange: (value: string) => void;
+}) {
+  const read = useCameras();
+  return (
+    <SubjectSelect
+      label="Which camera"
+      value={value}
+      anyLabel="Any camera"
+      options={read.cameras?.map((c) => ({ value: c.id, label: c.id })) ?? null}
+      hint={camerasLine(read) ?? undefined}
+      errors={errors}
+      onChange={onChange}
+    />
   );
 }
 
@@ -386,7 +413,6 @@ function EventRow({
   errors,
   names,
   members,
-  cameras,
   devices,
   onChange,
   onRemove,
@@ -396,7 +422,6 @@ function EventRow({
   errors: ErrorIndex;
   names: Names;
   members: Option[] | null;
-  cameras: Option[] | null;
   devices: Option[] | null;
   onChange: (next: EventDraft) => void;
   onRemove: () => void;
@@ -472,11 +497,8 @@ function EventRow({
           />
         ) : null}
         {item.on === "camera.person" || item.on === "camera.motion" ? (
-          <SubjectSelect
-            label="Which camera"
+          <CameraSelect
             value={item.camera}
-            anyLabel="Any camera"
-            options={cameras}
             errors={errors.at(paths.event(index, "camera"))}
             onChange={(camera) => onChange({ ...item, camera })}
           />
@@ -706,9 +728,6 @@ interface Props {
 
 export function ActivationsEditor({ draft, edit, errors, env, others, owner, names }: Props) {
   const members = env.members ? env.members.map((m) => ({ value: m.id, label: m.name })) : null;
-  const cameras = env.devices
-    ? env.devices.filter((d) => /camera/i.test(d.device_type ?? "")).map((d) => ({ value: d.id, label: d.name }))
-    : null;
   const devices = env.devices ? env.devices.map((d) => ({ value: d.id, label: d.name })) : null;
 
   function update(index: number, next: ActivationDraft) {
@@ -792,7 +811,6 @@ export function ActivationsEditor({ draft, edit, errors, env, others, owner, nam
                   errors={errors}
                   names={names}
                   members={members}
-                  cameras={cameras}
                   devices={devices}
                   onChange={(next) => update(i, next)}
                   onRemove={() => remove(i)}

@@ -1,50 +1,26 @@
-/** Cameras sub-screen wired to api.listDevices() (camera devices only). */
+/** Cameras sub-screen wired to the Pond's own cameras, GET /vision/status. */
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
 import { navigateTo } from "./helpers/nav";
 
-const MOCK_CAMERA_DEVICES = [
-  {
-    id: "cam-front",
-    name: "Front Door",
-    device_type: "camera",
-    room: "Outdoor",
-    is_online: true,
-    last_seen: new Date(Date.now() - 2 * 60_000).toISOString(),
-    metadata: {},
-  },
-  {
-    id: "cam-drive",
-    name: "Driveway",
-    device_type: "camera",
-    room: "Outdoor",
-    is_online: true,
-    last_seen: new Date(Date.now() - 5 * 60_000).toISOString(),
-    metadata: {},
-  },
-  {
-    id: "cam-back",
-    name: "Backyard",
-    device_type: "camera",
-    room: "Outdoor",
-    is_online: false,
-    last_seen: new Date(Date.now() - 2 * 3600_000).toISOString(),
-    metadata: {},
-  },
-];
+function camera(id: string, more: object = {}) {
+  return {
+    id, main: false, connected: true, state: "running", source: null, source_kind: "usb",
+    fps: 10, measured_fps: 10, capture: "v4l2", last_frame_at: new Date().toISOString(),
+    last_event_at: null, last_error: null, restarts: 0, ...more,
+  };
+}
 
-// Non-camera devices that should be filtered out
-const MOCK_OTHER_DEVICES = [
-  { id: "light-1", name: "Living Room Light", device_type: "light", is_online: true },
-  { id: "lock-1",  name: "Front Door Lock",   device_type: "lock",  is_online: true },
-];
+const PORCH = camera("porch", { main: true });
+const UNPLUGGED = camera("driveway", {
+  connected: false,
+  state: "disconnected",
+  last_frame_at: new Date(Date.now() - 2 * 3600_000).toISOString(),
+});
 
 async function setupCamerasRoutes(
   page: Page,
-  opts: {
-    devicesResponse?: object | null;  // null = 500 error
-    extraDevices?: object[];
-  } = {},
+  read: () => object[] | null, // null = 500 error
 ) {
   // ── App bootstrap routes ──
   await page.route("**/api/v1/health", (r) =>
@@ -90,7 +66,7 @@ async function setupCamerasRoutes(
     r.fulfill({ status: 200, headers: { "Content-Type": "text/event-stream" }, body: 'data: {"done":true}\n\n' }),
   );
   await page.route("**/api/v1/tts",                   (r) => r.fulfill({ status: 503, json: { error: "off" } }));
-  await page.route("**/api/v1/profiles",              (r) => r.fulfill({ json: [] }));
+  await page.route("**/api/v1/profiles",              (r) => r.fulfill({ json: { profiles: [] } }));
   await page.route("**/api/v1/extensions",            (r) => r.fulfill({ json: { extensions: [] } }));
   await page.route("**/api/v1/extensions/**",         (r) => r.fulfill({ json: { status: "ok" } }));
   await page.route("**/api/v1/marketplace",           (r) => r.fulfill({ json: { extensions: [] } }));
@@ -116,17 +92,13 @@ async function setupCamerasRoutes(
     r.fulfill({ json: { gguf: [], llamafile: [], whisper: [], tts: [], ollama: [], embedding: [] } }),
   );
 
-  // ── Devices route — registered last (LIFO priority) ──────────
-  if (opts.devicesResponse === null) {
-    await page.route("**/api/v1/devices", (r) =>
-      r.fulfill({ status: 500, json: { error: "internal server error" } }),
-    );
-  } else {
-    const devices = opts.devicesResponse ?? {
-      devices: [...MOCK_CAMERA_DEVICES, ...MOCK_OTHER_DEVICES, ...(opts.extraDevices ?? [])],
-    };
-    await page.route("**/api/v1/devices", (r) => r.fulfill({ json: devices }));
-  }
+  // Registered last, so it wins over any broader route.
+  await page.route("**/api/v1/vision/status", (r) => {
+    const cameras = read();
+    return cameras === null
+      ? r.fulfill({ status: 500, json: { error: "internal server error" } })
+      : r.fulfill({ json: { cameras_enabled: true, vision_enabled: true, cameras } });
+  });
 }
 
 async function goToCamerasScreen(page: Page) {
@@ -146,46 +118,41 @@ async function goToCamerasScreen(page: Page) {
 }
 
 test.describe("Hub — Cameras sub-screen wiring", () => {
-  test("renders camera cards from api.listDevices() filtered to device_type=camera", async ({ page }) => {
-    await setupCamerasRoutes(page);
+  test("lists the Pond's cameras, and offers only a connected one for viewing", async ({ page }) => {
+    await setupCamerasRoutes(page, () => [PORCH, UNPLUGGED]);
     await goToCamerasScreen(page);
 
-    // .camset__name, not .cam__name: CameraFeed also renders the names (strict mode).
-    await expect(page.locator(".camset__name", { hasText: "Front Door" }).first()).toBeVisible({ timeout: 5_000 });
-    await expect(page.locator(".camset__name", { hasText: "Driveway" }).first()).toBeVisible({ timeout: 3_000 });
-    await expect(page.locator(".camset__name", { hasText: "Backyard" }).first()).toBeVisible({ timeout: 3_000 });
-
-    await expect(page.locator(".camset__name", { hasText: "Living Room Light" })).not.toBeVisible();
-    await expect(page.locator(".camset__name", { hasText: "Front Door Lock" })).not.toBeVisible();
-
-    const onlineLabels = page.locator(".camset__sub", { hasText: "Online" });
-    await expect(onlineLabels).toHaveCount(2, { timeout: 3_000 });
-
-    await expect(page.getByText("Offline")).toBeVisible({ timeout: 3_000 });
-
-    await expect(page.locator(".view-sub", { hasText: /2 live feed/ })).toBeVisible({ timeout: 3_000 });
+    const rows = page.locator(".devlist .srow");
+    await expect(rows).toHaveCount(2, { timeout: 5_000 });
+    await expect(rows.filter({ hasText: "porch" })).toContainText("Live");
+    await expect(rows.filter({ hasText: "driveway" })).toContainText("Disconnected");
+    await expect(page.getByRole("button", { name: "View porch" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "View driveway" })).toHaveCount(0);
+    await expect(page.getByText("1 camera connected")).toBeVisible();
   });
 
-  test("offline fallback: shows error banner and mock cameras when API fails", async ({ page }) => {
-    await setupCamerasRoutes(page, { devicesResponse: null });
+  test("a camera plugged in while the page is open appears by itself", async ({ page }) => {
+    let cameras: object[] = [PORCH];
+    await setupCamerasRoutes(page, () => cameras);
     await goToCamerasScreen(page);
+    await expect(page.locator(".devlist .srow")).toHaveCount(1, { timeout: 5_000 });
 
-    await expect(page.locator("div", { hasText: /could not reach the server/i }).first()).toBeVisible({ timeout: 5_000 });
-
-    await expect(page.locator(".camset__name", { hasText: "Front Door" }).first()).toBeVisible({ timeout: 3_000 });
-    await expect(page.locator(".camset__name", { hasText: "Driveway" }).first()).toBeVisible({ timeout: 3_000 });
-    await expect(page.locator(".camset__name", { hasText: "Backyard" }).first()).toBeVisible({ timeout: 3_000 });
+    cameras = [PORCH, camera("desk")];
+    await expect(page.getByRole("button", { name: "View desk" })).toBeVisible({ timeout: 8_000 });
   });
 
-  test("empty state renders when no camera devices are registered", async ({ page }) => {
-    await setupCamerasRoutes(page, {
-      devicesResponse: { devices: MOCK_OTHER_DEVICES },
-    });
+  test("says the cameras could not be read, and invents none, when the API fails", async ({ page }) => {
+    await setupCamerasRoutes(page, () => null);
     await goToCamerasScreen(page);
 
-    // No cameras falls back to MOCK_CAMERA_STATES rather than a blank screen.
-    await expect(page.locator(".camset__name", { hasText: "Front Door" }).first()).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByText(/could not reach your pond's cameras/i)).toBeVisible({ timeout: 5_000 });
+    await expect(page.locator(".devlist .srow")).toHaveCount(0);
+  });
 
-    await expect(page.locator(".view-sub")).toBeVisible({ timeout: 3_000 });
+  test("says so when no camera is set up", async ({ page }) => {
+    await setupCamerasRoutes(page, () => []);
+    await goToCamerasScreen(page);
+
+    await expect(page.getByText(/no camera is set up/i)).toBeVisible({ timeout: 5_000 });
   });
 });

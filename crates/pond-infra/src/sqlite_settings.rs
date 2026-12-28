@@ -239,6 +239,11 @@ impl SettingsRepository for SqliteSettingsRepository {
                 .unwrap_or_else(|_| "[]".to_string())
         );
         upsert!(
+            "vision_removed_cameras",
+            serde_json::to_string(&settings.vision_removed_cameras)
+                .unwrap_or_else(|_| "[]".to_string())
+        );
+        upsert!(
             "vision_event_types",
             serde_json::to_string(&settings.vision_event_types)
                 .unwrap_or_else(|_| "[]".to_string())
@@ -1098,6 +1103,11 @@ fn apply_key(s: &mut Settings, key: &str, value: &str) {
         "vision_extra_cameras" => {
             if let Ok(v) = serde_json::from_str(value) {
                 s.vision_extra_cameras = v;
+            }
+        }
+        "vision_removed_cameras" => {
+            if let Ok(v) = serde_json::from_str(value) {
+                s.vision_removed_cameras = v;
             }
         }
         "vision_event_types" => {

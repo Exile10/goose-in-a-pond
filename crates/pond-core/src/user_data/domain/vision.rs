@@ -138,6 +138,77 @@ pub fn normalize_extra_cameras(cameras: &[CameraSource], main_id: &str) -> Vec<C
     out
 }
 
+/// The ids of every camera the household has: the main one, then each extra one. A camera that is
+/// unplugged or switched off keeps its place, so its rules and past events stay reachable.
+pub fn camera_ids(s: &Settings) -> Vec<String> {
+    let main = camera_id(s);
+    let extras = normalize_extra_cameras(&s.vision_extra_cameras, &main);
+    std::iter::once(main)
+        .chain(extras.into_iter().map(|c| c.id))
+        .collect()
+}
+
+/// Whether a camera is read from this computer (`/dev/...`) rather than over the network.
+pub fn is_device(source: &str) -> bool {
+    source.starts_with("/dev/")
+}
+
+/// Whether `source` is a bare `/dev/videoN`: a number the system gives out afresh each time a
+/// camera is plugged in, so it names no camera in particular.
+pub fn is_numbered_node(source: &str) -> bool {
+    source
+        .strip_prefix("/dev/video")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Brings `after.vision_removed_cameras` up to date with a save that turned `before` into `after`,
+/// and says whether it changed. A plugged-in camera the household took off its list is remembered,
+/// so it is not added straight back; one it put back is forgotten. `just_added` names a camera the
+/// pond added a moment ago, which a form read before then leaves out without anybody meaning to.
+/// It counts as removed all the same when the save names it in `vision_removed_cameras`, the only
+/// use made of what was sent there.
+pub fn note_removed_cameras(
+    before: &Settings,
+    after: &mut Settings,
+    just_added: impl Fn(&str) -> bool,
+) -> bool {
+    let mut removed = before.vision_removed_cameras.clone();
+    {
+        let main = after.vision_camera_url.trim();
+        let kept: Vec<&str> = std::iter::once(main)
+            .chain(after.vision_extra_cameras.iter().map(|c| c.url.trim()))
+            .filter(|url| !url.is_empty())
+            .collect();
+        // An empty main address asks the pond to find a camera, so it takes none away.
+        let was_main = (!main.is_empty()).then(|| (before.vision_camera_url.trim(), Some(main)));
+        let was_extra = before.vision_extra_cameras.iter().map(|old| {
+            let now = after
+                .vision_extra_cameras
+                .iter()
+                .find(|c| c.id.trim().eq_ignore_ascii_case(old.id.trim()));
+            (old.url.trim(), now.map(|c| c.url.trim()))
+        });
+        for (old, now) in was_main.into_iter().chain(was_extra) {
+            // A form read before the pond replaced a bare number still holds the number.
+            let same_camera = now.is_some_and(is_numbered_node);
+            let named = after.vision_removed_cameras.iter().any(|r| r == old);
+            let never_seen = now.is_none() && !named && just_added(old);
+            if is_device(old)
+                && !same_camera
+                && !kept.contains(&old)
+                && !never_seen
+                && !removed.iter().any(|r| r == old)
+            {
+                removed.push(old.to_string());
+            }
+        }
+        removed.retain(|r| !kept.contains(&r.as_str()));
+    }
+    let changed = removed != before.vision_removed_cameras;
+    after.vision_removed_cameras = removed;
+    changed
+}
+
 /// What one camera event carries; a type filter keeps it when any carried signal is enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventSignals<'a> {
@@ -441,6 +512,98 @@ mod tests {
         assert!(removed.passes(&chosen_before));
         assert!(!removed.passes(&["person".to_string()]));
         assert!(removed.passes(&["package_removed".to_string()]));
+    }
+
+    fn with_cameras(main: &str, extras: &[(&str, &str)], removed: &[&str]) -> Settings {
+        Settings {
+            vision_camera_id: "c920".into(),
+            vision_camera_url: main.into(),
+            vision_extra_cameras: extras
+                .iter()
+                .map(|(id, url)| CameraSource {
+                    id: id.to_string(),
+                    url: url.to_string(),
+                    audio_url: String::new(),
+                    listen_for_deliveries: false,
+                })
+                .collect(),
+            vision_removed_cameras: removed.iter().map(|r| r.to_string()).collect(),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn a_camera_the_household_removes_is_remembered_until_it_is_added_by_hand() {
+        const DESK: &str = "/dev/v4l/by-id/usb-Desk-video-index0";
+        let before = with_cameras(
+            "rtsp://main",
+            &[("desk", DESK), ("gate", "rtsp://gate")],
+            &[],
+        );
+        let not_new = |_: &str| false;
+
+        let mut after = with_cameras("rtsp://main", &[], &["/dev/v4l/by-id/sent-by-a-form"]);
+        assert!(note_removed_cameras(&before, &mut after, not_new));
+        assert_eq!(
+            after.vision_removed_cameras,
+            [DESK],
+            "only a plugged-in camera, and nothing a form made up"
+        );
+
+        let mut back = with_cameras("rtsp://main", &[("table", DESK)], &[]);
+        assert!(note_removed_cameras(&after, &mut back, not_new));
+        assert!(back.vision_removed_cameras.is_empty());
+
+        let mut renamed = with_cameras("rtsp://main", &[("table", DESK)], &[]);
+        assert!(!note_removed_cameras(&before, &mut renamed, not_new));
+    }
+
+    #[test]
+    fn a_form_read_before_the_pond_changed_the_list_removes_no_camera() {
+        const DESK: &str = "/dev/v4l/by-id/usb-Desk-video-index0";
+        let before = with_cameras("", &[("desk", DESK)], &[]);
+        let mut stale = with_cameras("", &[], &[]);
+        assert!(!note_removed_cameras(&before, &mut stale, |url| url == DESK));
+
+        let mut numbered = with_cameras("", &[("desk", "/dev/video2")], &[]);
+        assert!(!note_removed_cameras(&before, &mut numbered, |_| false));
+    }
+
+    #[test]
+    fn a_camera_just_added_is_removed_by_a_form_that_showed_it() {
+        const DESK: &str = "/dev/v4l/by-id/usb-Desk-video-index0";
+        let before = with_cameras("", &[("desk", DESK), ("gate", "rtsp://gate")], &[]);
+        for mut after in [
+            with_cameras("", &[("gate", "rtsp://gate")], &[DESK]),
+            // Given another address in place.
+            with_cameras("", &[("desk", "rtsp://desk"), ("gate", "rtsp://gate")], &[]),
+        ] {
+            assert!(note_removed_cameras(&before, &mut after, |url| url == DESK));
+            assert_eq!(after.vision_removed_cameras, [DESK]);
+        }
+
+        let mut kept = with_cameras("", &[("desk", DESK), ("gate", "rtsp://gate")], &[DESK]);
+        assert!(!note_removed_cameras(&before, &mut kept, |url| url == DESK));
+        assert!(kept.vision_removed_cameras.is_empty(), "still listed");
+    }
+
+    #[test]
+    fn a_main_camera_that_is_replaced_is_removed_and_a_cleared_one_is_not() {
+        let before = with_cameras("/dev/v4l/by-id/usb-A-video-index0", &[], &[]);
+        let mut cleared = with_cameras("", &[], &[]);
+        assert!(!note_removed_cameras(&before, &mut cleared, |_| false));
+        let mut replaced = with_cameras("rtsp://porch", &[], &[]);
+        assert!(note_removed_cameras(&before, &mut replaced, |_| false));
+    }
+
+    #[test]
+    fn every_configured_camera_is_listed_main_first() {
+        let s = with_cameras("", &[("yard", "/dev/video4"), ("C920", "rtsp://dup")], &[]);
+        assert_eq!(camera_ids(&s), ["c920", "yard"]);
+        assert!(is_numbered_node("/dev/video12"));
+        for named in ["/dev/video", "/dev/v4l/by-id/x", "rtsp://cam/dev/video0"] {
+            assert!(!is_numbered_node(named), "{named}");
+        }
     }
 
     #[test]

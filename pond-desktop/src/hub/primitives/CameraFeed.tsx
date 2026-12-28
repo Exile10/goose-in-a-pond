@@ -1,73 +1,67 @@
-import { HubIco } from "./HubIco";
-import { cameraEl } from "./icons";
-import type { CameraData } from "../data/mockHome";
+import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { api } from "../../api/PondApiClient";
+import type { CameraStatus } from "../../api/types";
+import { cameraState } from "../../hooks/useCameras";
 
-interface CameraFeedProps {
-  cam: CameraData;
-  h?: number;
-  big?: boolean;
-  interactive?: boolean;
-}
+const RETRY_MS = 3_000;
 
-export function CameraFeed({ cam, h = 120, big = false, interactive = true }: CameraFeedProps) {
-  function open() {
-    if (interactive) {
-      window.dispatchEvent(new CustomEvent("hub:camera", { detail: cam.id }));
-    }
-  }
+/**
+ * One camera's moving picture, or its state when it gives none. Each holds a connection open and a
+ * browser allows few to one address, so show one at a time.
+ */
+export function CameraFeed({ cam }: { cam: CameraStatus }) {
+  const { t } = useTranslation();
+  const picture = useRef<HTMLImageElement>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [failed, setFailed] = useState(false);
+  const running = cam.state === "running";
 
-  // `big` has its own Expand button, so the tile must not be a nested role="button" (axe flags it).
-  const tileIsButton = interactive && !big;
+  // The address is set here and not in the markup: a removed <img> can keep its stream open until
+  // its address is taken away.
+  useEffect(() => {
+    const img = picture.current;
+    if (!running || !img) return;
+    let stopped = false;
+    void api.cameraStreamUrl(cam.id).then((url) => {
+      if (!stopped) img.src = url;
+    });
+    return () => {
+      stopped = true;
+      img.removeAttribute("src");
+    };
+  }, [running, cam.id, cam.restarts, attempt]);
+
+  useEffect(() => {
+    if (!failed) return;
+    const timer = setTimeout(() => {
+      setFailed(false);
+      setAttempt((n) => n + 1);
+    }, RETRY_MS);
+    return () => clearTimeout(timer);
+  }, [failed]);
 
   return (
-    <div
-      className="cam"
-      style={{ height: h, cursor: interactive ? "pointer" : "default" }}
-      onClick={open}
-      role={tileIsButton ? "button" : undefined}
-      tabIndex={tileIsButton ? 0 : undefined}
-      onKeyDown={(e) => { if (tileIsButton && (e.key === "Enter" || e.key === " ")) open(); }}
-    >
-      <div
-        className="cam__img"
-        style={{
-          background: `linear-gradient(${cam.hue + 20}deg, hsl(${cam.hue},35%,42%), hsl(${cam.hue + 30},40%,28%))`,
-        }}
-      >
-        {/* faux scene shapes */}
-        <svg
-          width="100%"
-          height="100%"
-          viewBox="0 0 200 120"
-          preserveAspectRatio="xMidYMid slice"
-          style={{ position: "absolute", inset: 0, opacity: 0.5 }}
-        >
-          <rect x="0" y="78" width="200" height="42" fill="rgba(0,0,0,.25)" />
-          <path d="M0 80 L60 60 L130 70 L200 52 L200 120 L0 120Z" fill="rgba(255,255,255,.06)" />
-          <rect x="20" y="40" width="34" height="42" rx="2" fill="rgba(255,255,255,.10)" />
-          <circle cx="150" cy="34" r="14" fill="hsla(50,90%,75%,.30)" />
-        </svg>
+    <div className="cam">
+      {running && (
+        <img
+          ref={picture}
+          className="cam__img"
+          alt={t("cameras.picture", { name: cam.id })}
+          hidden={failed}
+          onError={() => setFailed(true)}
+        />
+      )}
+      {running && !failed ? (
         <span className="cam__live">
           <span className="cam__live-dot" />
-          LIVE
+          {cameraState(cam)}
         </span>
-        <div className="cam__label">
-          <span className="cam__name">{cam.name}</span>
-          <span className="cam__time">{cam.time}</span>
-        </div>
-        {big && (
-          <button
-            className="cam__expand"
-            aria-label="Expand camera"
-            onClick={(e) => {
-              e.stopPropagation();
-              window.dispatchEvent(new CustomEvent("hub:camera", { detail: cam.id }));
-            }}
-          >
-            <HubIco d={cameraEl} size={16} color="#fff" />
-          </button>
-        )}
-      </div>
+      ) : (
+        <p className="cam__note" role="status">
+          {running ? t("cameras.pictureFailed") : cameraState(cam)}
+        </p>
+      )}
     </div>
   );
 }

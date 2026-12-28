@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Switch } from "../../components/Switch";
 import { HubIco } from "../primitives/HubIco";
-import { HP_PATHS, SUBTYPE_ICON, lockEl, unlockEl, micEl } from "../primitives/icons";
+import { HP_PATHS, SUBTYPE_ICON, lockEl, unlockEl } from "../primitives/icons";
 import { HubModal as Modal } from "../primitives/HubModal";
 import { CameraFeed } from "../primitives/CameraFeed";
 import { type DeviceData, type DeviceKind } from "../data/mockHome";
+import { cameraState, camerasLine, useCameras } from "../../hooks/useCameras";
 import { useHomeData } from "../state/hubDataStore";
 import { useDeviceState, hubControlDevice } from "../state/hubStore";
 
@@ -312,69 +314,46 @@ interface CameraModalProps {
   onClose: () => void;
 }
 
+/** Only connected cameras are offered. One that goes leaves the choice, and has it back on return. */
 function CameraModal({ camId, onClose }: CameraModalProps) {
-  const home = useHomeData();
-  const [cur, setCur] = useState(camId);
-  const [muted, setMuted] = useState(false);
-  const cam = home.cameras.find((c) => c.id === cur) ?? home.cameras[0];
-  if (!cam) return null;
-  const events = [
-    { t: "8:48 AM", label: "Motion", icon: HP_PATHS.person },
-    { t: "8:12 AM", label: "Person", icon: HP_PATHS.person },
-    { t: "7:30 AM", label: "Motion", icon: HP_PATHS.bolt },
-  ];
+  const { t } = useTranslation();
+  const read = useCameras();
+  const [chosen, setChosen] = useState(camId);
+  const line = camerasLine(read);
+  const connected = (read.cameras ?? []).filter((c) => c.connected);
+  const cam = connected.find((c) => c.id === chosen) ?? connected[0];
+
+  if (line !== null || !cam) {
+    return (
+      <Modal label={t("cameras.choose")} onClose={onClose}>
+        <p className="camm__none" role="status">{line ?? t("cameras.noneConnected")}</p>
+      </Modal>
+    );
+  }
   return (
-    <Modal label={`${cam.name} camera`} onClose={onClose} wide>
+    <Modal label={t("cameras.dialog", { name: cam.id })} onClose={onClose} wide>
       <div className="camm">
         <div className="camm__feed">
-          <CameraFeed cam={cam} interactive={false} />
+          <CameraFeed key={cam.id} cam={cam} />
         </div>
         <div className="camm__side">
-          <div className="camm__title">{cam.name}</div>
-          <div className="camm__sub">Live · on-device recording</div>
-          <div className="camm__ctrls">
-            <button className="camm__btn" type="button">
-              <HubIco d={HP_PATHS.cam} size={18} color="#7C3AED" /><span>Snapshot</span>
-            </button>
-            <button className="camm__btn" type="button">
-              <HubIco d={micEl} size={18} color="#7C3AED" /><span>Talk</span>
-            </button>
-            <button className="camm__btn" type="button" onClick={() => setMuted((m) => !m)}>
-              <HubIco d={muted ? HP_PATHS.micOff : HP_PATHS.speaker} size={18} color="#7C3AED" />
-              <span>{muted ? "Muted" : "Sound"}</span>
-            </button>
-            <button className="camm__btn" type="button">
-              <HubIco d={HP_PATHS.max} size={18} color="#7C3AED" /><span>Full</span>
-            </button>
-          </div>
-          <div className="camm__events-label">Recent events</div>
-          <div className="camm__events">
-            {events.map((e, i) => (
-              <div key={i} className="camm__event">
-                <span className="camm__event-ic">
-                  <HubIco d={e.icon} size={13} color="#7C3AED" />
-                </span>
-                <span className="camm__event-label">{e.label}</span>
-                <span className="camm__event-t">{e.t}</span>
-              </div>
-            ))}
-          </div>
-          <div className="camm__switch">
-            {home.cameras.map((c) => (
-              <button
-                key={c.id}
-                className="camm__thumb"
-                data-active={c.id === cur}
-                onClick={() => setCur(c.id)}
-                type="button"
-                style={{
-                  background: `linear-gradient(${c.hue + 20}deg, hsl(${c.hue},35%,42%), hsl(${c.hue + 30},40%,28%))`,
-                }}
-              >
-                <span>{c.name}</span>
-              </button>
-            ))}
-          </div>
+          <div className="camm__title">{cam.id}</div>
+          <div className="camm__sub">{cameraState(cam)}</div>
+          {connected.length > 1 && (
+            <div className="camm__switch" role="group" aria-label={t("cameras.choose")}>
+              {connected.map((c) => (
+                <button
+                  key={c.id}
+                  className="camm__pick"
+                  aria-pressed={c.id === cam.id}
+                  onClick={() => setChosen(c.id)}
+                  type="button"
+                >
+                  {c.id}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </Modal>
@@ -537,22 +516,6 @@ function CategorySheet({ catId, onClose }: CategorySheetProps) {
               </div>
             </div>
           </>
-        )}
-
-        {catId === "cameras" && (
-          <div className="cat-camgrid">
-            {home.cameras.map((c) => (
-              <div
-                key={c.id}
-                onClick={() =>
-                  window.dispatchEvent(new CustomEvent("hub:camera", { detail: c.id }))
-                }
-                style={{ cursor: "pointer" }}
-              >
-                <CameraFeed cam={c} interactive={false} />
-              </div>
-            ))}
-          </div>
         )}
 
         {kindFor && (

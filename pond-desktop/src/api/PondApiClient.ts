@@ -1639,6 +1639,18 @@ export class PondApiClient {
     return this.get("/api/v1/models/vision-status");
   }
 
+  /** Every camera with its own state. The short limit is so a lost pond is soon called one. */
+  getCamerasStatus(): Promise<import("./types").CamerasStatus> {
+    return this.request("GET", "/api/v1/vision/status", undefined, 10_000);
+  }
+
+  /** A camera's moving picture, for an `<img>`: it can send no header, so the address has the token. */
+  async cameraStreamUrl(cameraId: string): Promise<string> {
+    await this.ensureTokenFresh();
+    const query = this.token ? `?token=${encodeURIComponent(this.token)}` : "";
+    return `${this.base}/api/v1/camera/${encodeURIComponent(cameraId)}/stream${query}`;
+  }
+
   getActiveRoles(): Promise<ModelActiveRoles> {
     // ASR/TTS roles may come as { model_id: "provider/name" } instead of { provider, model }.
     return this.get<Record<string, unknown>>(

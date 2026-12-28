@@ -1,12 +1,18 @@
 //! Keeps a capture pipeline per camera matched to the stored settings: starts it, restarts it
 //! when a capture setting changes or the stream dies, and stops it when vision or camera consent
-//! is off. The main camera (`vision_camera_url`, else one discovered) owns the vision status;
-//! each of `vision_extra_cameras` runs beside it and stops when it leaves the list.
+//! is off. The main camera is `vision_camera_url`, else one discovered; each of
+//! `vision_extra_cameras` runs beside it and stops when it leaves the list. Every camera has a
+//! status of its own.
+//!
+//! A plugged-in camera is looked for at every poll. One nobody listed is added to the settings, and
+//! one that is unplugged keeps its entry, says so, and starts again when it is back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use pond_core::shared::ports::event_bus::EventBus;
@@ -20,22 +26,37 @@ use pond_core::user_data::services::face_recognition_slot::FaceRecognitionSlot;
 
 use crate::annotate::KnownPerson;
 use crate::capture::{OpenFuture, OpenedSource};
+use crate::discovery::{CameraConnection, DiscoveredCamera};
 use crate::ffmpeg_source::CaptureConfig;
-use crate::live_feed::{CapturePath, LiveCameraRegistry, SourceKind, VisionState};
+use crate::live_feed::{
+    CapturePath, LiveCameraRegistry, SourceKind, SupervisorStatus, VisionState,
+};
 use crate::motion::MotionConfig;
 use crate::outage::Outage;
-use crate::pipeline::{run_vision_pipeline, VisionPipelineConfig};
+use crate::pipeline::{run_vision_pipeline, VisionPipelineConfig, FRAME_TIMEOUT};
+use crate::plugged::{self, Change, Look};
 use crate::snapshot::SnapshotConfig;
 
 /// How often settings are re-read; also the longest a revoked consent keeps a camera open.
 pub const SETTINGS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub const RECONNECT_BACKOFF_MIN: Duration = Duration::from_secs(2);
 pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// How long a lost network camera is still offered for viewing: long enough for a dropped
+/// connection to come back unnoticed.
+pub const NETWORK_GRACE: Duration = Duration::from_secs(30);
+
+/// What the status says of a camera whose device is not there.
+const NOT_PLUGGED_IN: &str = "the camera is not plugged in";
+
+/// How many polls a camera waits for another entry to let go of its device, as when it is renamed.
+const POLLS_FOR_A_HELD_DEVICE: u32 = 3;
 
 /// Opens a frame source for a capture config; injected so tests need no ffmpeg or camera.
 pub type SourceOpener = Arc<dyn Fn(CaptureConfig) -> OpenFuture + Send + Sync>;
-/// Finds a local camera when none is configured.
-pub type CameraDiscovery = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+/// Lists the local cameras that are there now.
+pub type CameraDiscovery = Arc<dyn Fn() -> Vec<DiscoveredCamera> + Send + Sync>;
+/// The node a device address leads to now, or `None` when nothing is plugged in there.
+pub type NodeLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SupervisorTiming {
@@ -65,9 +86,10 @@ pub struct CaptureSpec {
 }
 
 impl CaptureSpec {
-    fn capture_config(&self) -> CaptureConfig {
+    /// `node` is where a device answers now, which the capture tools read the kind of camera from.
+    fn capture_config(&self, node: Option<&str>) -> CaptureConfig {
         CaptureConfig {
-            input: self.source.clone(),
+            input: node.unwrap_or(&self.source).to_string(),
             fps: self.fps,
             ..Default::default()
         }
@@ -77,6 +99,7 @@ impl CaptureSpec {
         &self,
         snapshots: Option<SnapshotConfig>,
         parcel_judge: Option<Arc<dyn ParcelJudge>>,
+        frame_timeout: Duration,
     ) -> VisionPipelineConfig {
         VisionPipelineConfig {
             camera_id: self.camera_id.clone(),
@@ -88,7 +111,12 @@ impl CaptureSpec {
             min_event_interval: None,
             snapshots,
             parcel_judge,
+            frame_timeout,
         }
+    }
+
+    fn is_network(&self) -> bool {
+        CameraConnection::of(&self.source) == CameraConnection::Network
     }
 }
 
@@ -143,7 +171,7 @@ pub fn desired_capture(
 /// Which camera a supervisor loop keeps running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CameraSlot {
-    /// `vision_camera_url`, else a discovered camera; it alone reports the vision status.
+    /// `vision_camera_url`, else a discovered camera.
     Main,
     /// One of `vision_extra_cameras`, by its id.
     Extra(String),
@@ -401,12 +429,38 @@ pub struct VisionSupervisor {
     parcel_judge: Option<Arc<dyn ParcelJudge>>,
     open_source: SourceOpener,
     discover: CameraDiscovery,
+    node_of: NodeLookup,
     timing: SupervisorTiming,
+    network_grace: Duration,
+    frame_timeout: Duration,
+    /// The node each camera is being read at, by its id.
+    open: Arc<Mutex<HashMap<String, String>>>,
+    /// When each device now plugged in was first seen.
+    first_seen: Mutex<HashMap<PathBuf, Instant>>,
+    /// Whether the last change to the list could not be stored, so that is said once.
+    unsaved: AtomicBool,
 }
 
 enum RunOutcome {
     Ended(anyhow::Result<()>),
     Changed(CaptureChange),
+    Unplugged,
+}
+
+/// One camera's hold on a device; no other entry opens the device until it is dropped.
+struct Held {
+    open: Arc<Mutex<HashMap<String, String>>>,
+    camera_id: String,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        lock(&self.open).remove(&self.camera_id);
+    }
+}
+
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl VisionSupervisor {
@@ -428,10 +482,14 @@ impl VisionSupervisor {
             snapshots: None,
             parcel_judge: None,
             open_source: Arc::new(|cfg| Box::pin(crate::capture::open_capture(cfg))),
-            discover: Arc::new(|| {
-                crate::discovery::default_camera_source().map(|p| p.to_string_lossy().into_owned())
-            }),
+            discover: Arc::new(crate::discovery::detect_v4l2_cameras),
+            node_of: Arc::new(crate::discovery::node_of),
             timing: SupervisorTiming::default(),
+            network_grace: NETWORK_GRACE,
+            frame_timeout: FRAME_TIMEOUT,
+            open: Arc::new(Mutex::new(HashMap::new())),
+            first_seen: Mutex::new(HashMap::new()),
+            unsaved: AtomicBool::new(false),
         }
     }
 
@@ -473,6 +531,24 @@ impl VisionSupervisor {
         self
     }
 
+    /// Where a device address leads, for a test with no devices.
+    pub fn with_node_lookup(mut self, node_of: NodeLookup) -> Self {
+        self.node_of = node_of;
+        self
+    }
+
+    /// How long a lost network camera is still offered for viewing.
+    pub fn with_network_grace(mut self, grace: Duration) -> Self {
+        self.network_grace = grace;
+        self
+    }
+
+    /// How long an open stream may give no picture before its camera counts as lost.
+    pub fn with_frame_timeout(mut self, timeout: Duration) -> Self {
+        self.frame_timeout = timeout;
+        self
+    }
+
     pub fn with_timing(mut self, timing: SupervisorTiming) -> Self {
         self.timing = timing;
         self
@@ -480,21 +556,24 @@ impl VisionSupervisor {
 
     /// Runs for the life of the process: the main camera here, each extra camera in its own task.
     pub async fn run(self) {
-        let classifier_available = self.classifier.is_some();
         self.registry
-            .update_status(|s| s.classifier_available = classifier_available);
+            .set_classifier_available(self.classifier.is_some());
+        self.settle_cameras().await;
         let me = Arc::new(self);
         tokio::spawn(me.clone().keep_extras_running());
         me.run_slot(CameraSlot::Main).await;
     }
 
-    /// Starts a loop for each extra camera the settings list that has none; a loop ends itself
-    /// when its camera leaves the list or vision or consent goes off.
+    /// Brings the list up to date with what is plugged in, and starts a loop for each extra camera
+    /// on it that has none; a loop ends itself when its camera leaves the list or vision or consent
+    /// goes off.
     async fn keep_extras_running(self: Arc<Self>) {
         let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
         loop {
             running.retain(|_, task| !task.is_finished());
+            self.settle_cameras().await;
             if let Ok(settings) = self.settings.get().await {
+                self.registry.keep_only(&policy::camera_ids(&settings));
                 if settings.cameras_enabled && settings.vision_enabled {
                     let main = policy::camera_id(&settings);
                     for camera in
@@ -516,19 +595,156 @@ impl VisionSupervisor {
         }
     }
 
+    /// Adds newly plugged cameras to the settings and gives stored numbers their lasting address,
+    /// as [`plugged::settle`] says. True when the settings changed. Looks at no device while
+    /// cameras or vision are off.
+    async fn settle_cameras(&self) -> bool {
+        let _one_at_a_time = self.registry.lock_camera_list().await;
+        // `read_settings` says when this fails.
+        let Ok(mut settings) = self.settings.get().await else {
+            return false;
+        };
+        if !settings.cameras_enabled || !settings.vision_enabled {
+            return false;
+        }
+        let (changes, keys) = self.look(|look| plugged::settle(&mut settings, look));
+        if keys.is_empty() {
+            return false;
+        }
+        for change in &changes {
+            if let Change::Added { address, .. } = change {
+                self.registry.note_added(address);
+            }
+        }
+        if let Err(e) = self.settings.update_fields(&settings, Some(&keys)).await {
+            if !self.unsaved.swap(true, Ordering::Relaxed) {
+                tracing::warn!(error = %e, changes = changes.len(), "could not store the cameras that are plugged in; trying again at each look");
+            }
+            return false;
+        }
+        self.unsaved.store(false, Ordering::Relaxed);
+        for change in &changes {
+            match change {
+                Change::Added { camera, .. } => {
+                    tracing::info!(%camera, "added a newly plugged-in camera");
+                }
+                Change::FoundMain { camera } => {
+                    tracing::info!(%camera, "stored the plugged-in camera as the main one");
+                }
+                Change::Pinned { camera } => {
+                    tracing::info!(%camera, "camera address now follows the camera, not its number");
+                }
+            }
+        }
+        if keys.contains(plugged::REMOVED_KEY) {
+            tracing::info!(
+                remembered = settings.vision_removed_cameras.len(),
+                "the plugged-in cameras that are not added by themselves changed"
+            );
+        }
+        self.registry.notify_settings_changed();
+        true
+    }
+
+    /// What `then` makes of the cameras plugged in now.
+    fn look<T>(&self, then: impl FnOnce(&Look<'_>) -> T) -> T {
+        let cameras = (self.discover)();
+        let open = lock(&self.open).clone();
+        let unsettled = self.unsettled(&cameras);
+        then(&Look {
+            cameras: &cameras,
+            node_of: &*self.node_of,
+            open: &open,
+            unsettled: &unsettled,
+        })
+    }
+
+    /// The USB devices among `cameras` with no lasting link that were first seen less than a poll
+    /// ago: the system makes the links a moment after the device.
+    fn unsettled(&self, cameras: &[DiscoveredCamera]) -> HashSet<PathBuf> {
+        let mut first_seen = lock(&self.first_seen);
+        first_seen.retain(|path, _| cameras.iter().any(|c| c.path == *path));
+        cameras
+            .iter()
+            .filter(|c| {
+                let seen = first_seen
+                    .entry(c.path.clone())
+                    .or_insert_with(Instant::now);
+                c.usb && c.lasting_link().is_none() && seen.elapsed() < self.timing.poll
+            })
+            .map(|c| c.path.clone())
+            .collect()
+    }
+
     fn desired_for(&self, settings: &Settings, slot: &CameraSlot) -> DesiredCapture {
         match slot {
-            CameraSlot::Main => desired_capture(settings, || (self.discover)()),
+            CameraSlot::Main => desired_capture(settings, || self.found_main(settings)),
             CameraSlot::Extra(id) => desired_extra_capture(settings, id),
         }
+    }
+
+    /// The camera that stands in for a main one nobody set: the one already open, while it is
+    /// there, else the first that no entry has.
+    fn found_main(&self, settings: &Settings) -> Option<String> {
+        let open = lock(&self.open).get(&policy::camera_id(settings)).cloned();
+        open.filter(|node| (self.node_of)(node).is_some())
+            .or_else(|| {
+                self.look(|look| plugged::first_free(settings, look).map(DiscoveredCamera::node))
+            })
+    }
+
+    /// [`capture_change`], except that a new address for the device already in use is no change.
+    fn change_from(
+        &self,
+        running: &CaptureSpec,
+        desired: &DesiredCapture,
+    ) -> Option<CaptureChange> {
+        if let DesiredCapture::Capture(next) = desired {
+            if next.source != running.source && self.is_same_device(running, &next.source) {
+                let renamed = CaptureSpec {
+                    source: next.source.clone(),
+                    ..running.clone()
+                };
+                return capture_change(&renamed, desired);
+            }
+        }
+        capture_change(running, desired)
+    }
+
+    fn is_same_device(&self, running: &CaptureSpec, source: &str) -> bool {
+        if !policy::is_device(&running.source) || !policy::is_device(source) {
+            return false;
+        }
+        let open = lock(&self.open).get(&running.camera_id).cloned();
+        let node = open.or_else(|| (self.node_of)(&running.source));
+        node.is_some() && node == (self.node_of)(source)
+    }
+
+    /// Takes `node` for `camera_id`, waiting a moment for an entry that is letting go of it.
+    async fn hold(&self, camera_id: &str, node: &str) -> Option<Held> {
+        for _ in 0..POLLS_FOR_A_HELD_DEVICE {
+            {
+                let mut open = lock(&self.open);
+                let taken = open.iter().any(|(id, at)| at == node && id != camera_id);
+                if !taken {
+                    open.insert(camera_id.to_string(), node.to_string());
+                    return Some(Held {
+                        open: self.open.clone(),
+                        camera_id: camera_id.to_string(),
+                    });
+                }
+            }
+            tokio::time::sleep(self.timing.poll).await;
+        }
+        None
     }
 
     /// Keeps one camera's pipeline running; returns only for an extra camera that is no longer
     /// wanted.
     async fn run_slot(&self, slot: CameraSlot) {
-        let main = slot == CameraSlot::Main;
         let mut outage = Outage::default();
         let mut last: Option<CaptureSpec> = None;
+        let mut unplugged = false;
 
         loop {
             let Some(settings) = self.read_settings().await else {
@@ -537,9 +753,20 @@ impl VisionSupervisor {
             };
             let desired = self.desired_for(&settings, &slot);
             // A change that lands as one try ends and the next begins is seen by neither's watch.
-            let missed = last.as_ref().and_then(|was| capture_change(was, &desired));
+            let missed = last
+                .as_ref()
+                .and_then(|was| self.change_from(was, &desired));
             if let Some(change) = missed {
                 self.log_change(&mut last, change);
+            }
+            // A number just typed or found gets its lasting address before it is opened.
+            if let DesiredCapture::Capture(spec) = &desired {
+                if last.is_none()
+                    && policy::is_numbered_node(&spec.source)
+                    && self.settle_cameras().await
+                {
+                    continue;
+                }
             }
             let spec = match desired {
                 DesiredCapture::Capture(spec) => spec,
@@ -547,9 +774,12 @@ impl VisionSupervisor {
                     if let CameraSlot::Extra(id) = &slot {
                         tracing::info!(camera = %id, "vision supervisor stopped an extra camera");
                         self.registry.clear_camera(id);
+                        if idle != DesiredCapture::NoCamera {
+                            self.mark_idle(&idle, id);
+                        }
                         return;
                     }
-                    self.mark_idle(&idle, &settings);
+                    self.mark_idle(&idle, &policy::camera_id(&settings));
                     outage = Outage::default();
                     self.wait_for_settings().await;
                     continue;
@@ -557,19 +787,58 @@ impl VisionSupervisor {
             };
 
             // What was lost is no longer what is asked for, so a new wrong address is said too.
-            if last.as_ref() != Some(&spec) {
+            if last.is_none() {
                 outage = Outage::default();
-                last = Some(spec.clone());
+                unplugged = false;
             }
-            if main {
-                self.mark_starting(&spec);
+            last = Some(spec.clone());
+
+            let node = if policy::is_device(&spec.source) {
+                let Some(node) = (self.node_of)(&spec.source) else {
+                    if !unplugged {
+                        unplugged = true;
+                        self.mark_unplugged(&spec, &mut outage);
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(self.timing.poll) => {}
+                        change = self.watch_for_change(&spec, &slot) => self.log_change(&mut last, change),
+                    }
+                    continue;
+                };
+                Some(node)
+            } else {
+                None
+            };
+            let plugged_back = std::mem::take(&mut unplugged);
+            if plugged_back {
+                outage.begin_waits_again();
             }
+            let held = match &node {
+                None => None,
+                Some(node) => match self.hold(&spec.camera_id, node).await {
+                    Some(held) => Some(held),
+                    None => {
+                        let error = "another camera in the list uses this device";
+                        self.lose(&spec, error, &mut outage);
+                        self.wait_out(&mut last, &spec, &slot, &mut outage).await;
+                        continue;
+                    }
+                },
+            };
+            // The device may have been let go of because cameras were just turned off.
+            if held.is_some() && !self.is_still_wanted(&spec, &slot).await {
+                continue;
+            }
+            self.mark_starting(&spec, plugged_back);
+            let gone_for = outage.is_on().then(|| outage.lasted());
             let opened = tokio::select! {
-                opened = (self.open_source)(spec.capture_config()) => opened,
+                opened = (self.open_source)(spec.capture_config(node.as_deref())) => opened,
                 change = self.watch_for_change(&spec, &slot) => {
                     self.log_change(&mut last, change);
                     continue;
                 }
+                _ = self.watch_for_unplug(node.as_deref()) => continue,
+                never = self.watch_for_grace(&spec, gone_for, Utc::now()) => match never {},
             };
             let OpenedSource {
                 mut source,
@@ -577,19 +846,15 @@ impl VisionSupervisor {
             } = match opened {
                 Ok(opened) => opened,
                 Err(e) => {
-                    let error = format!("{e:#}");
-                    self.log_failure(&spec, &error, &mut outage);
-                    if main {
-                        self.mark_reconnecting(error);
-                    }
-                    self.wait_out(&mut last, &spec, &slot, &outage).await;
+                    drop(held);
+                    self.lose(&spec, &format!("{e:#}"), &mut outage);
+                    self.wait_out(&mut last, &spec, &slot, &mut outage).await;
                     continue;
                 }
             };
 
-            if main {
-                self.registry.update_status(|s| s.capture = Some(capture));
-            }
+            self.registry
+                .update_camera(&spec.camera_id, |s| s.capture = Some(capture));
             if !outage.is_on() {
                 tracing::info!(camera = %spec.camera_id, source = %redact_source(&spec.source), fps = spec.fps, capture = capture.as_str(), "vision supervisor started the camera pipeline");
             }
@@ -602,41 +867,55 @@ impl VisionSupervisor {
                     self.storage.clone(),
                     self.bus.clone(),
                     &self.registry,
-                    spec.pipeline_config(self.snapshots.clone(), self.parcel_judge.clone()),
+                    spec.pipeline_config(
+                        self.snapshots.clone(),
+                        self.parcel_judge.clone(),
+                        self.frame_timeout,
+                    ),
                 ) => RunOutcome::Ended(ended),
                 change = self.watch_for_change(&spec, &slot) => RunOutcome::Changed(change),
+                _ = self.watch_for_unplug(node.as_deref()) => RunOutcome::Unplugged,
+                never = self.watch_for_grace(&spec, gone_for, started) => match never {},
                 never = self.watch_for_return(&spec, started, capture, &mut outage) => match never {},
             };
             // The next open of the same camera would find it still held.
             source.close().await;
-            if main {
-                self.registry.update_status(|s| s.capture = None);
+            drop(held);
+            if !matches!(outcome, RunOutcome::Changed(_)) && self.delivered_since(&spec, started) {
+                self.note_return(&spec, capture, &mut outage);
             }
+            self.registry
+                .update_camera(&spec.camera_id, |s| s.capture = None);
 
             match outcome {
                 RunOutcome::Changed(change) => {
                     self.log_change(&mut last, change);
-                    if main && change.restarts() {
-                        self.registry.update_status(|s| s.restarts += 1);
+                    if change.restarts() {
+                        self.registry
+                            .update_camera(&spec.camera_id, |s| s.restarts += 1);
                     }
                 }
+                // The next look finds the device gone, or back under another number.
+                RunOutcome::Unplugged => {}
                 RunOutcome::Ended(ended) => {
-                    if self.delivered_since(&spec, started) {
-                        log_return(&spec, capture, &mut outage);
-                    }
                     let error = match ended {
                         Ok(()) => "camera stream ended".to_string(),
                         Err(e) => format!("{e:#}"),
                     };
-                    self.log_failure(&spec, &error, &mut outage);
-                    if main {
-                        self.mark_reconnecting(error);
-                        self.registry.update_status(|s| s.restarts += 1);
-                    }
-                    self.wait_out(&mut last, &spec, &slot, &outage).await;
+                    self.lose(&spec, &error, &mut outage);
+                    self.wait_out(&mut last, &spec, &slot, &mut outage).await;
                 }
             }
         }
+    }
+
+    /// Whether the settings stored now ask for `spec`; not when they cannot be read.
+    async fn is_still_wanted(&self, spec: &CaptureSpec, slot: &CameraSlot) -> bool {
+        let Some(settings) = self.read_settings().await else {
+            return false;
+        };
+        self.change_from(spec, &self.desired_for(&settings, slot))
+            .is_none()
     }
 
     async fn read_settings(&self) -> Option<Settings> {
@@ -693,10 +972,37 @@ impl VisionSupervisor {
                 continue;
             };
             let desired = self.desired_for(&settings, slot);
-            if let Some(change) = capture_change(running, &desired) {
+            if let Some(change) = self.change_from(running, &desired) {
                 return change;
             }
         }
+    }
+
+    /// Returns once nothing is plugged in at `node`; never for a camera that has none.
+    async fn watch_for_unplug(&self, node: Option<&str>) {
+        let Some(node) = node else {
+            return std::future::pending().await;
+        };
+        while (self.node_of)(node).is_some() {
+            tokio::time::sleep(self.timing.poll).await;
+        }
+    }
+
+    /// Marks a network camera disconnected once it has been gone for the grace, `gone_for` of which
+    /// had passed at `since`, unless a picture arrives first. Its tries go on beside this.
+    async fn watch_for_grace(
+        &self,
+        spec: &CaptureSpec,
+        gone_for: Option<Duration>,
+        since: DateTime<Utc>,
+    ) -> Infallible {
+        if let Some(gone_for) = gone_for.filter(|_| spec.is_network()) {
+            tokio::time::sleep(self.network_grace.saturating_sub(gone_for)).await;
+            if !self.delivered_since(spec, since) {
+                self.mark_disconnected(spec, None);
+            }
+        }
+        std::future::pending().await
     }
 
     /// Whether a picture from `spec`'s camera has arrived since `started`.
@@ -717,8 +1023,33 @@ impl VisionSupervisor {
         while !self.delivered_since(spec, started) {
             tokio::time::sleep(self.timing.poll).await;
         }
-        log_return(spec, capture, outage);
+        self.note_return(spec, capture, outage);
         std::future::pending().await
+    }
+
+    /// Ends `outage`, with one line and one restart counted when there was one.
+    fn note_return(&self, spec: &CaptureSpec, capture: CapturePath, outage: &mut Outage) {
+        if let Some(back) = outage.over() {
+            self.registry.update_camera(&spec.camera_id, |s| {
+                s.restarts += 1;
+                s.capture = Some(capture);
+            });
+            tracing::info!(camera = %spec.camera_id, capture = capture.as_str(), gone_secs = back.gone_secs, failed_tries = back.failures, "camera is back");
+        }
+    }
+
+    /// A try that failed or a stream that ended: counted, said when it is news, and shown.
+    fn lose(&self, spec: &CaptureSpec, error: &str, outage: &mut Outage) {
+        self.log_failure(spec, error, outage);
+        if spec.is_network() && outage.lasted() >= self.network_grace {
+            self.mark_disconnected(spec, Some(error));
+        } else {
+            self.registry.update_camera(&spec.camera_id, |s| {
+                s.state = VisionState::Reconnecting;
+                s.capture = None;
+                s.last_error = Some(error.to_string());
+            });
+        }
     }
 
     /// Counts a failed try and warns when its reason is new to the outage; a try that fails as
@@ -738,17 +1069,26 @@ impl VisionSupervisor {
         outage.wait(self.timing.backoff_min, self.timing.backoff_max)
     }
 
-    /// Waits before the next try, cut short by a settings change that affects `spec`.
+    /// Waits before the next try, cut short by a settings change that affects `spec` and by its
+    /// device being unplugged.
     async fn wait_out(
         &self,
         last: &mut Option<CaptureSpec>,
         spec: &CaptureSpec,
         slot: &CameraSlot,
-        outage: &Outage,
+        outage: &mut Outage,
     ) {
+        let node = match policy::is_device(&spec.source) {
+            // An address that leads nowhere is itself what there is to watch.
+            true => (self.node_of)(&spec.source).or_else(|| Some(spec.source.clone())),
+            false => None,
+        };
+        let gone_for = outage.is_on().then(|| outage.lasted());
         tokio::select! {
             _ = tokio::time::sleep(self.retry_in(outage)) => {}
             change = self.watch_for_change(spec, slot) => self.log_change(last, change),
+            _ = self.watch_for_unplug(node.as_deref()) => outage.begin_waits_again(),
+            never = self.watch_for_grace(spec, gone_for, Utc::now()) => match never {},
         }
     }
 
@@ -767,14 +1107,12 @@ impl VisionSupervisor {
         }
     }
 
-    fn mark_idle(&self, desired: &DesiredCapture, settings: &Settings) {
+    fn mark_idle(&self, desired: &DesiredCapture, camera_id: &str) {
         let Some(state) = desired.idle_state() else {
             return;
         };
-        let camera_id = policy::camera_id(settings);
-        self.registry.update_status(|s| {
+        self.registry.update_camera(camera_id, |s| {
             s.state = state;
-            s.camera_id = Some(camera_id);
             s.source = None;
             s.source_kind = None;
             s.fps = None;
@@ -783,34 +1121,56 @@ impl VisionSupervisor {
         });
     }
 
-    fn mark_starting(&self, spec: &CaptureSpec) {
-        let source = redact_source(&spec.source);
-        self.registry.update_status(|s| {
-            if s.state != VisionState::Reconnecting {
+    /// A lost camera that is being tried again stays lost until it gives a picture, unless it was
+    /// just `plugged_back` in.
+    fn mark_starting(&self, spec: &CaptureSpec, plugged_back: bool) {
+        self.registry.update_camera(&spec.camera_id, |s| {
+            let lost = matches!(
+                s.state,
+                VisionState::Reconnecting | VisionState::Disconnected
+            );
+            if plugged_back || !lost {
                 s.state = VisionState::Starting;
             }
-            s.camera_id = Some(spec.camera_id.clone());
-            s.source = Some(source);
-            s.source_kind = Some(spec.source_kind);
-            s.fps = Some(spec.fps);
-            s.capture = None;
+            show_spec(s, spec);
         });
     }
 
-    fn mark_reconnecting(&self, error: String) {
-        self.registry.update_status(|s| {
-            s.state = VisionState::Reconnecting;
-            s.capture = None;
-            s.last_error = Some(error);
+    /// The device is not there. Said once: here, or by the stream it ended a moment before.
+    fn mark_unplugged(&self, spec: &CaptureSpec, outage: &mut Outage) {
+        if outage.is_on() {
+            tracing::info!(camera = %spec.camera_id, "the lost camera is not plugged in; waiting for it");
+        } else {
+            outage.failed(NOT_PLUGGED_IN);
+            tracing::warn!(camera = %spec.camera_id, "camera lost; it is not plugged in, and starts again when it is");
+        }
+        self.mark_disconnected(spec, Some(NOT_PLUGGED_IN));
+    }
+
+    /// Takes a camera out of viewing. Its last picture goes with it, so nothing shows it as now.
+    fn mark_disconnected(&self, spec: &CaptureSpec, error: Option<&str>) {
+        let mut newly = false;
+        self.registry.update_camera(&spec.camera_id, |s| {
+            newly = s.state != VisionState::Disconnected;
+            s.state = VisionState::Disconnected;
+            show_spec(s, spec);
+            if let Some(error) = error {
+                s.last_error = Some(error.to_string());
+            }
         });
+        if newly {
+            self.registry.clear_camera(&spec.camera_id);
+            tracing::info!(camera = %spec.camera_id, "camera is disconnected and not offered for viewing until it is back");
+        }
     }
 }
 
-/// Ends `outage`, with one line when there was one.
-fn log_return(spec: &CaptureSpec, capture: CapturePath, outage: &mut Outage) {
-    if let Some(back) = outage.over() {
-        tracing::info!(camera = %spec.camera_id, capture = capture.as_str(), gone_secs = back.gone_secs, failed_tries = back.failures, "camera is back");
-    }
+/// Puts what `spec` asks for in `status`, with nothing capturing yet.
+fn show_spec(status: &mut SupervisorStatus, spec: &CaptureSpec) {
+    status.source = Some(redact_source(&spec.source));
+    status.source_kind = Some(spec.source_kind);
+    status.fps = Some(spec.fps);
+    status.capture = None;
 }
 
 #[cfg(test)]
@@ -822,7 +1182,9 @@ mod tests {
     use pond_core::user_data::mocks::mock_sensor::MockCameraStorage;
     use pond_core::user_data::mocks::mock_settings::MockSettingsRepository;
     use pond_core::user_data::ports::vision::FrameSource;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::plugged::fakes::{node_among, usb};
 
     fn enabled() -> Settings {
         Settings {
@@ -1144,7 +1506,8 @@ mod tests {
             registry.clone(),
         )
         .with_timing(fast())
-        .with_discovery(Arc::new(|| None))
+        .with_discovery(Arc::new(Vec::new))
+        .with_node_lookup(Arc::new(|node: &str| Some(node.to_string())))
         .with_source_opener(Arc::new(move |cfg| {
             seen.lock().unwrap().push(cfg.input.clone());
             open_as(EndlessSource, CapturePath::Software)
@@ -1189,7 +1552,7 @@ mod tests {
             registry.clone(),
         )
         .with_timing(fast())
-        .with_discovery(Arc::new(|| None))
+        .with_discovery(Arc::new(Vec::new))
         .with_source_opener(Arc::new(move |_| {
             opens.fetch_add(1, Ordering::SeqCst);
             open_as(EndlessSource, CapturePath::Hardware)
@@ -1325,6 +1688,327 @@ mod tests {
         registry.notify_settings_changed();
         wait_until("stopped on notify", || {
             registry.status().state == VisionState::Off
+        })
+        .await;
+        task.abort();
+    }
+
+    /// The USB cameras plugged into a made-up computer.
+    #[derive(Clone, Default)]
+    struct Ports(Arc<std::sync::Mutex<Vec<DiscoveredCamera>>>);
+
+    impl Ports {
+        fn plug(&self, node: u32, serial: &str) {
+            self.0.lock().unwrap().push(usb(node, serial, serial));
+        }
+
+        fn unplug_all(&self) {
+            self.0.lock().unwrap().clear();
+        }
+    }
+
+    /// A supervisor over `ports` that notes each address it opens in the list it is given back with.
+    fn plugged_into(
+        ports: &Ports,
+        settings: Arc<MockSettingsRepository>,
+        registry: &LiveCameraRegistry,
+    ) -> (VisionSupervisor, Arc<std::sync::Mutex<Vec<String>>>) {
+        let opened = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (listed, looked_up, opens) = (ports.clone(), ports.clone(), opened.clone());
+        let supervisor = VisionSupervisor::new(
+            settings,
+            Arc::new(MockCameraStorage::new()),
+            Arc::new(InProcessEventBus::new()),
+            registry.clone(),
+        )
+        .with_timing(fast())
+        .with_discovery(Arc::new(move || listed.0.lock().unwrap().clone()))
+        .with_node_lookup(Arc::new(move |source: &str| {
+            node_among(&looked_up.0.lock().unwrap(), source)
+        }))
+        .with_source_opener(Arc::new(move |cfg| {
+            opens.lock().unwrap().push(cfg.input.clone());
+            open_as(EndlessSource, CapturePath::Software)
+        }));
+        (supervisor, opened)
+    }
+
+    fn state_of(registry: &LiveCameraRegistry, id: &str) -> Option<VisionState> {
+        registry.camera_status(id).map(|s| s.state)
+    }
+
+    const PORCH: &str = "/dev/v4l/by-id/usb-porch-video-index0";
+
+    #[tokio::test]
+    async fn an_unplugged_camera_is_disconnected_and_starts_again_when_it_is_back() {
+        let ports = Ports::default();
+        ports.plug(0, "porch");
+        let settings = Arc::new(MockSettingsRepository::new());
+        settings
+            .update(&Settings {
+                vision_camera_url: PORCH.into(),
+                ..enabled()
+            })
+            .await
+            .unwrap();
+        let registry = LiveCameraRegistry::new();
+        let (supervisor, opened) = plugged_into(&ports, settings.clone(), &registry);
+        let task = tokio::spawn(supervisor.run());
+        wait_until("live", || registry.is_live("porch")).await;
+
+        ports.unplug_all();
+        wait_until("disconnected", || {
+            state_of(&registry, "porch") == Some(VisionState::Disconnected)
+        })
+        .await;
+        assert!(registry.get_latest_frame("porch").is_none());
+        assert!(registry.last_frame_at("porch").is_some());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(opened.lock().unwrap().len(), 1, "nothing there to open");
+        assert_eq!(registry.status().restarts, 0, "waiting is not restarting");
+        assert_eq!(
+            settings.get().await.unwrap().vision_camera_url,
+            PORCH,
+            "it keeps its place"
+        );
+
+        // Back in another port, under another number.
+        ports.plug(3, "porch");
+        wait_until("live again", || registry.is_live("porch")).await;
+        wait_until("counted", || registry.status().restarts == 1).await;
+        assert_eq!(*opened.lock().unwrap(), ["/dev/video0", "/dev/video3"]);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_newly_plugged_camera_is_stored_once_and_starts_by_itself() {
+        let ports = Ports::default();
+        let settings = Arc::new(MockSettingsRepository::new());
+        settings.update(&enabled()).await.unwrap();
+        let registry = LiveCameraRegistry::new();
+        let (supervisor, _) = plugged_into(&ports, settings.clone(), &registry);
+        let task = tokio::spawn(supervisor.run());
+        wait_until("main live", || registry.is_live("porch")).await;
+
+        ports.plug(2, "yard");
+        wait_until("the new camera is live", || registry.is_live("yard")).await;
+        ports.unplug_all();
+        wait_until("it is unplugged", || {
+            state_of(&registry, "yard") == Some(VisionState::Disconnected)
+        })
+        .await;
+        assert_eq!(state_of(&registry, "porch"), Some(VisionState::Running));
+        ports.plug(5, "yard");
+        wait_until("it is back", || registry.is_live("yard")).await;
+        assert_eq!(
+            settings.get().await.unwrap().vision_extra_cameras.len(),
+            1,
+            "one camera, one entry"
+        );
+        assert_eq!(registry.status().restarts, 0, "the main camera never did");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_camera_added_by_itself_never_undoes_a_save_made_at_the_same_moment() {
+        let ports = Ports::default();
+        ports.plug(2, "yard");
+        let settings = Arc::new(MockSettingsRepository::new());
+        settings
+            .update(&with_gate(enabled(), "rtsp://old"))
+            .await
+            .unwrap();
+        let registry = LiveCameraRegistry::new();
+        let (supervisor, _) = plugged_into(&ports, settings.clone(), &registry);
+
+        let saving = registry.lock_camera_list().await;
+        let settling = supervisor.settle_cameras();
+        tokio::pin!(settling);
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut settling).await;
+        assert!(early.is_err(), "it waits for the save");
+        settings
+            .update(&with_gate(enabled(), "rtsp://new"))
+            .await
+            .unwrap();
+        drop(saving);
+        assert!(settling.await);
+
+        let stored = settings.get().await.unwrap().vision_extra_cameras;
+        let urls: Vec<&str> = stored.iter().map(|c| c.url.as_str()).collect();
+        assert_eq!(urls, ["rtsp://new", "/dev/v4l/by-id/usb-yard-video-index0"]);
+    }
+
+    #[tokio::test]
+    async fn a_camera_that_waited_for_its_device_is_not_opened_once_consent_is_gone() {
+        let ports = Ports::default();
+        ports.plug(0, "yard");
+        let settings = Arc::new(MockSettingsRepository::new());
+        let listed = with_gate(enabled(), "/dev/v4l/by-id/usb-yard-video-index0");
+        settings.update(&listed).await.unwrap();
+        let registry = LiveCameraRegistry::new();
+        let (supervisor, opened) = plugged_into(&ports, settings.clone(), &registry);
+        let supervisor = supervisor.with_timing(SupervisorTiming {
+            poll: Duration::from_millis(200),
+            ..fast()
+        });
+        // Another entry has the device.
+        lock(&supervisor.open).insert("porch".into(), "/dev/video0".into());
+
+        let revoke = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            settings
+                .update(&Settings {
+                    cameras_enabled: false,
+                    ..listed
+                })
+                .await
+                .unwrap();
+            lock(&supervisor.open).remove("porch");
+        };
+        let slot = supervisor.run_slot(CameraSlot::Extra("gate".into()));
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(slot, revoke) })
+            .await
+            .expect("the camera's loop ends");
+        assert!(opened.lock().unwrap().is_empty());
+        assert_eq!(state_of(&registry, "gate"), Some(VisionState::ConsentOff));
+    }
+
+    #[tokio::test]
+    async fn a_stored_number_is_replaced_without_opening_the_camera_twice() {
+        let ports = Ports::default();
+        ports.plug(0, "porch");
+        let settings = Arc::new(MockSettingsRepository::new());
+        settings.update(&enabled()).await.unwrap();
+        let registry = LiveCameraRegistry::new();
+        let (supervisor, opened) = plugged_into(&ports, settings.clone(), &registry);
+        settings
+            .update(&Settings {
+                vision_camera_url: "/dev/video0".into(),
+                ..enabled()
+            })
+            .await
+            .unwrap();
+        let task = tokio::spawn(supervisor.run());
+        wait_until("live", || registry.is_live("porch")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(settings.get().await.unwrap().vision_camera_url, PORCH);
+        assert_eq!(*opened.lock().unwrap(), ["/dev/video0"]);
+        assert_eq!(registry.status().restarts, 0);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn no_device_is_looked_at_while_cameras_are_off() {
+        for off in [
+            Settings {
+                cameras_enabled: false,
+                ..enabled()
+            },
+            Settings {
+                vision_enabled: false,
+                ..enabled()
+            },
+        ] {
+            let settings = Arc::new(MockSettingsRepository::new());
+            settings.update(&off).await.unwrap();
+            let supervisor = VisionSupervisor::new(
+                settings,
+                Arc::new(MockCameraStorage::new()),
+                Arc::new(InProcessEventBus::new()),
+                LiveCameraRegistry::new(),
+            )
+            .with_discovery(Arc::new(|| -> Vec<DiscoveredCamera> {
+                panic!("no look without consent")
+            }));
+            assert!(!supervisor.settle_cameras().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_network_camera_leaves_viewing_after_its_grace_and_failed_tries_are_no_restarts() {
+        let settings = Arc::new(MockSettingsRepository::new());
+        settings.update(&enabled()).await.unwrap();
+        let registry = LiveCameraRegistry::new();
+        let tries = Arc::new(AtomicUsize::new(0));
+        let back = Arc::new(AtomicBool::new(false));
+        let (counted, is_back) = (tries.clone(), back.clone());
+        let supervisor = VisionSupervisor::new(
+            settings,
+            Arc::new(MockCameraStorage::new()),
+            Arc::new(InProcessEventBus::new()),
+            registry.clone(),
+        )
+        .with_timing(SupervisorTiming {
+            poll: Duration::from_millis(5),
+            backoff_min: Duration::from_millis(1),
+            backoff_max: Duration::from_millis(2),
+        })
+        .with_network_grace(Duration::from_millis(300))
+        .with_discovery(Arc::new(Vec::new))
+        .with_source_opener(Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            match is_back.load(Ordering::SeqCst) {
+                true => open_as(EndlessSource, CapturePath::Software),
+                false => Box::pin(async { Err(anyhow::anyhow!("no route to host")) }),
+            }
+        }));
+        let task = tokio::spawn(supervisor.run());
+        wait_until("lost", || {
+            state_of(&registry, "porch") == Some(VisionState::Reconnecting)
+        })
+        .await;
+        wait_until("past its grace", || {
+            state_of(&registry, "porch") == Some(VisionState::Disconnected)
+        })
+        .await;
+        wait_until("still tried", || tries.load(Ordering::SeqCst) >= 50).await;
+        assert_eq!(registry.status().restarts, 0);
+        assert_eq!(
+            state_of(&registry, "porch"),
+            Some(VisionState::Disconnected),
+            "a try does not offer it again"
+        );
+
+        back.store(true, Ordering::SeqCst);
+        wait_until("back", || {
+            state_of(&registry, "porch") == Some(VisionState::Running)
+        })
+        .await;
+        wait_until("one restart", || registry.status().restarts == 1).await;
+        task.abort();
+    }
+
+    /// A connection that stays open and says nothing.
+    struct SilentSource;
+
+    #[async_trait]
+    impl FrameSource for SilentSource {
+        async fn next_frame(&mut self) -> anyhow::Result<Option<CapturedFrame>> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_goes_silent_is_lost() {
+        let settings = Arc::new(MockSettingsRepository::new());
+        settings.update(&enabled()).await.unwrap();
+        let registry = LiveCameraRegistry::new();
+        let supervisor = VisionSupervisor::new(
+            settings,
+            Arc::new(MockCameraStorage::new()),
+            Arc::new(InProcessEventBus::new()),
+            registry.clone(),
+        )
+        .with_timing(fast())
+        .with_discovery(Arc::new(Vec::new))
+        .with_frame_timeout(Duration::from_millis(50))
+        .with_source_opener(Arc::new(|_| open_as(SilentSource, CapturePath::Software)));
+        let task = tokio::spawn(supervisor.run());
+        wait_until("lost", || {
+            registry
+                .status()
+                .last_error
+                .is_some_and(|e| e.contains("no picture for"))
         })
         .await;
         task.abort();

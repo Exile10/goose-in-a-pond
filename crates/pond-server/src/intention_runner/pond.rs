@@ -1,14 +1,12 @@
 //! The runner's ports on a real pond: the sources a job may wait on, the household's
 //! schedules, and the helper that looks one thing up.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 
-use pond_adapters_vision::LiveCameraRegistry;
 use pond_core::models::domain::inference_bus::{
     inference_bus, running_under, InferenceClaim, InferenceHeldFloor, InferenceHold,
 };
@@ -53,11 +51,7 @@ impl ThingSources for PondThings {
         // Cameras only while the household allows them: a job on one would never fire.
         if let Ok(settings) = self.settings.get().await {
             if settings.cameras_enabled {
-                let mut cameras: BTreeSet<String> = LiveCameraRegistry::global()
-                    .active_cameras()
-                    .into_iter()
-                    .collect();
-                cameras.insert(vision_policy::camera_id(&settings));
+                let cameras = vision_policy::camera_ids(&settings);
                 sources.extend(cameras.iter().map(|id| HookSource::camera(id)));
             }
         }
@@ -191,5 +185,44 @@ impl Errands for HelperErrands {
             Some(answer) => Looked::Found(answer),
             None => Looked::Nothing,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pond_core::user_data::domain::settings::Settings as Stored;
+    use pond_core::user_data::domain::vision::CameraSource;
+    use pond_core::user_data::mocks::mock_device_registry::MockDeviceRegistry;
+    use pond_core::user_data::mocks::mock_settings::MockSettingsRepository;
+
+    #[tokio::test]
+    async fn a_job_may_wait_on_a_listed_camera_that_has_given_no_picture() {
+        let settings = MockSettingsRepository::new();
+        settings
+            .update(&Stored {
+                cameras_enabled: true,
+                vision_camera_id: "porch".into(),
+                vision_extra_cameras: vec![CameraSource {
+                    id: "yard".into(),
+                    url: "/dev/v4l/by-id/usb-yard".into(),
+                    audio_url: String::new(),
+                    listen_for_deliveries: false,
+                }],
+                ..Stored::default()
+            })
+            .await
+            .unwrap();
+        let things = PondThings {
+            settings: Arc::new(settings),
+            devices: Arc::new(MockDeviceRegistry),
+        };
+        let ids: Vec<String> = things
+            .things()
+            .await
+            .into_iter()
+            .map(|t| t.source_id)
+            .collect();
+        assert_eq!(ids, ["camera:porch", "camera:yard"]);
     }
 }

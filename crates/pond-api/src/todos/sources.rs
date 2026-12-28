@@ -2,14 +2,12 @@
 //! the phone's picker is data and a new connector needs no app release. A guest is offered no
 //! camera and no sensor: what those see is the home's.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::extract::State;
 use axum::{Extension, Json};
 use serde_json::{json, Value};
 
-use pond_adapters_vision::LiveCameraRegistry;
 use pond_core::security::ports::policy::Principal;
 use pond_core::shared::domain::todo::{HookCatalog, HookSource};
 use pond_core::shared::ports::todo::TodoRepository;
@@ -43,11 +41,8 @@ pub(crate) async fn hook_sources(
     // Cameras only while the household allows them: a hook on one would otherwise never fire.
     if let Ok(settings) = state.settings_repo.get().await {
         if settings.cameras_enabled {
-            let mut cameras: BTreeSet<String> = LiveCameraRegistry::global()
-                .active_cameras()
-                .into_iter()
-                .collect();
-            cameras.insert(vision_policy::camera_id(&settings));
+            // Every one it lists, so a hook can name one that is unplugged now.
+            let cameras = vision_policy::camera_ids(&settings);
             sources.extend(cameras.iter().map(|id| HookSource::camera(id)));
         }
     }

@@ -25,6 +25,8 @@ const PERSONAL_KEYS: &[&str] = &[
     "vision_camera_url",
     "vision_audio_url",
     "vision_extra_cameras",
+    // A plugged-in camera's address can hold its serial number.
+    "vision_removed_cameras",
 ];
 
 /// Settings that are credentials however their name reads.
@@ -343,6 +345,7 @@ mod tests {
             "vision_camera_url",
             "vision_audio_url",
             "vision_extra_cameras",
+            "vision_removed_cameras",
         ] {
             assert!(!change(key).attributes.contains_key("to"), "{key}");
         }

@@ -12,6 +12,8 @@ const MAX_REASONS: usize = 5;
 pub(crate) struct Outage {
     since: Option<Instant>,
     failures: u32,
+    /// Failures since the last try worth making at once; the wait grows with these.
+    in_a_row: u32,
     reasons: Vec<String>,
 }
 
@@ -28,6 +30,7 @@ impl Outage {
     pub fn failed(&mut self, reason: &str) -> bool {
         self.since.get_or_insert_with(Instant::now);
         self.failures = self.failures.saturating_add(1);
+        self.in_a_row = self.in_a_row.saturating_add(1);
         let reason = without_addresses(reason);
         let new = self.reasons.len() < MAX_REASONS && !self.reasons.contains(&reason);
         if new {
@@ -40,9 +43,20 @@ impl Outage {
         self.failures > 0
     }
 
+    /// How long the stream has been gone; zero when it is not.
+    pub fn lasted(&self) -> Duration {
+        self.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// Something changed for the better, such as the camera being plugged in: the waits begin
+    /// again from the shortest, and the outage itself goes on.
+    pub fn begin_waits_again(&mut self) {
+        self.in_a_row = 0;
+    }
+
     /// The wait before the next try: `min`, doubled for each failure after the first, up to `max`.
     pub fn wait(&self, min: Duration, max: Duration) -> Duration {
-        let doublings = self.failures.saturating_sub(1);
+        let doublings = self.in_a_row.saturating_sub(1);
         min.saturating_mul(2u32.saturating_pow(doublings)).min(max)
     }
 
@@ -123,7 +137,10 @@ mod tests {
             max,
             "a long outage does not overflow"
         );
-        outage.over();
+        outage.begin_waits_again();
+        assert!(!outage.failed("off"), "the same outage, so no news");
+        assert_eq!(outage.wait(min, max), min);
+        assert_eq!(outage.over().map(|r| r.failures), Some(106));
         outage.failed("off");
         assert_eq!(outage.wait(min, max), min);
     }

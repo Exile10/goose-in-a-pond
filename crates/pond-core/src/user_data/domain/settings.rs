@@ -417,6 +417,12 @@ pub struct Settings {
     #[serde(default)]
     pub vision_extra_cameras: Vec<super::vision::CameraSource>,
 
+    /// Plugged-in cameras the household took off its list, by address, so the pond does not add
+    /// them back by itself. Kept by the pond; an address a form sends here only says that the
+    /// camera its list leaves out was removed on purpose.
+    #[serde(default)]
+    pub vision_removed_cameras: Vec<String>,
+
     /// Kinds of camera event to record and announce; empty records every kind.
     #[serde(default = "Settings::default_vision_event_types")]
     pub vision_event_types: Vec<String>,
@@ -947,6 +953,7 @@ impl Default for Settings {
             vision_listen_for_deliveries: Self::default_vision_listen_for_deliveries(),
             vision_audio_url: String::new(),
             vision_extra_cameras: Vec::new(),
+            vision_removed_cameras: Vec::new(),
             vision_event_types: Self::default_vision_event_types(),
             picture_support_download_enabled: Self::default_picture_support_download_enabled(),
             matter_ws_url: Self::default_matter_ws_url(),
@@ -2225,6 +2232,8 @@ mod tests {
             "vision_listen_for_deliveries",
             "vision_audio_url",
             "vision_extra_cameras",
+            // The pond's own record of the cameras a household took off the list above.
+            "vision_removed_cameras",
             // Its control comes with the phone's Voice agent page, beside the detector it reports.
             "voice_wake_detector",
             // Needs a `vision-onnx` build; its UI comes with the Models-tab vision section.

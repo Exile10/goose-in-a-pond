@@ -219,6 +219,13 @@ export async function mockAllApiRoutes(page: Page): Promise<void> {
       },
     }),
   );
+  // Every screen asks who this browser is; the Pond's own screen is the owner's.
+  await page.route("**/api/v1/devices/self", (route) =>
+    route.fulfill({ json: { role: "owner", profile: null } }),
+  );
+  await page.route("**/api/v1/vision/status", (route) =>
+    route.fulfill({ json: { cameras_enabled: true, vision_enabled: false, cameras: [] } }),
+  );
   // A device names its room by id; the hub reads the names here, and unmocked it reaches a port
   // nothing listens on, which fails the clean-console assertions.
   await page.route("**/api/v1/rooms", (route) =>
@@ -471,7 +478,7 @@ export async function mockAllApiRoutes(page: Page): Promise<void> {
   );
 
   await page.route("**/api/v1/profiles", (route) =>
-    route.fulfill({ json: [] }),
+    route.fulfill({ json: { profiles: [] } }),
   );
 
   await page.route("**/api/v1/extensions", (route) => {

@@ -140,6 +140,7 @@ void i18n.use(initReactI18next).init({
     high: 'High {{value}}°', low: 'Low {{value}}°', rain: '{{value}}% chance of rain',
     rainChance: '{{value}}%',
     moreDays_one: '{{count}} more day', moreDays_other: '{{count}} more days',
+    atHome: 'Home', atPhone: 'Where your phone is',
   }, schedules: {
     date: 'Date', dateLabel: 'Run date',
     onceAt: 'Runs once on {{date}} at {{time}}',
@@ -252,6 +253,23 @@ void i18n.use(initReactI18next).init({
     coolingMinutes_other: 'Too many wrong PINs. Try again in {{count}} minutes.',
     needsHome: "The pairing PIN works only on the Pond's own Wi-Fi or network.",
     pinFailed: 'The PIN could not be checked. Try again.',
+  }, cameras: {
+    listLine: 'What each camera sees, and which are connected',
+    loading: 'Looking for cameras…',
+    none: 'No camera is set up. One plugged in to the Pond shows up here in a few seconds.',
+    noneOff: 'No camera is set up, and the Pond looks for new ones only while cameras are turned on.',
+    noneConnected: 'No camera is connected.',
+    unreachable: "Could not reach your Pond's cameras. Trying again…",
+    guest: "The home's cameras are shown only to its members.",
+    connected_one: '{{count}} camera connected', connected_other: '{{count}} cameras connected',
+    main: 'Main camera', view: 'View', viewNamed: 'View {{name}}', choose: 'Choose a camera',
+    dialog: 'Camera: {{name}}', picture: 'Live picture from {{name}}',
+    pictureFailed: 'The picture did not come through. Trying again…',
+    lastPicture: 'last picture {{when}}', noPicture: 'no picture yet',
+    state: {
+      running: 'Live', starting: 'Starting', reconnecting: 'Reconnecting', disconnected: 'Disconnected',
+      consent_off: 'Turned off in Privacy', off: 'Not watching', unknown: 'Not working',
+    },
   }, viewer: {
     notShown: 'Not shown on this device',
     nameNotShown: 'Name not shown on this device',
@@ -265,6 +283,18 @@ void i18n.use(initReactI18next).init({
     listLine: 'Your profile and home',
   }, devices: {
     open: 'Open', notOpen: 'Not open',
+    lastSeen: 'Last seen {{when}}', lastOpen: 'Last open {{when}}', justNow: 'just now',
+    neverSeen: 'Never seen since {{date}}',
+  }, unread: {
+    chats: 'Your conversations could not be read.', retry: 'Try again',
+    devices: 'Your devices could not be read.',
+    devicesAgain: 'Your devices could not be read again, so this list may be out of date.',
+    devicesLine: 'Your devices, by room.',
+    memories: 'What Goose remembers could not be read.',
+    memoriesAgain: 'What Goose remembers could not be read again, so this list may be out of date.',
+    memoriesLine: 'What Goose remembers about you. Stored on-device.',
+    membersLine: "Who's here, and what they can do.",
+    accounts: 'Could not read your accounts.',
   } } } },
 });
 export default i18n;

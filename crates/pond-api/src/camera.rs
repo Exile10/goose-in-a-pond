@@ -10,8 +10,9 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use chrono::{DateTime, SecondsFormat, Utc};
 use pond_adapters_vision::{
-    annotate_jpeg, ear_status, hides_a_login, redact_source, FrameAnnotation, KnownPerson,
-    LiveCameraRegistry, SupervisorStatus, VisionBusConfig, VisionState, LIVE_FRAME_WINDOW,
+    annotate_jpeg, camera_views, ear_status, hides_a_login, redact_source, remember_removed_names,
+    CameraView, FrameAnnotation, KnownPerson, LiveCameraRegistry, SupervisorStatus,
+    VisionBusConfig, VisionState, LIVE_FRAME_WINDOW,
 };
 use pond_core::models::domain::acceleration::{self, onnx_device, OnnxDevice};
 use pond_core::shared::ports::event_bus::BusEvent;
@@ -217,17 +218,17 @@ pub(crate) async fn list_cameras(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, Refusal> {
     let settings = load_settings(&state).await?;
-    let mut cams: std::collections::BTreeSet<String> =
-        registry().active_cameras().into_iter().collect();
-    cams.insert(vision_policy::camera_id(&settings));
-    let list: Vec<Value> = cams
-        .into_iter()
-        .map(|id| {
+    let list: Vec<Value> = camera_views(&settings, registry())
+        .iter()
+        .map(|camera| {
+            let id = &camera.id;
             json!({
                 "id": id,
-                "live": registry().is_live(&id),
-                "measured_fps": registry().measured_fps(&id),
-                "last_frame_at": registry().last_frame_at(&id).map(rfc3339),
+                "connected": camera.connected(),
+                "state": camera.state.as_str(),
+                "live": registry().is_live(id),
+                "measured_fps": registry().measured_fps(id),
+                "last_frame_at": registry().last_frame_at(id).map(rfc3339),
                 "snapshot_url": format!("/api/v1/camera/{id}/snapshot"),
                 "annotated_snapshot_url": format!("/api/v1/camera/{id}/snapshot?annotated=1"),
                 "stream_url": format!("/api/v1/camera/{id}/stream"),
@@ -270,7 +271,7 @@ async fn camera_snapshot(
         if let Some(bytes) = registry().get_annotated_frame(camera_id) {
             return Ok(jpeg(bytes, NO_STORE));
         }
-    } else if let Some(bytes) = registry().get_latest_frame(camera_id) {
+    } else if let Some(bytes) = registry().get_live_frame(camera_id) {
         return Ok(jpeg(bytes, NO_STORE));
     }
     if let Ok(events) = state.camera_storage.list_events(camera_id, 20).await {
@@ -348,7 +349,8 @@ pub(crate) async fn get_camera_stream(
     Ok(camera_stream(&camera_id, params.is_annotated()))
 }
 
-/// MJPEG; ends when consent is revoked or the camera's feed is dropped.
+/// MJPEG; ends when consent is revoked or the camera's feed is dropped. It begins with the newest
+/// picture only while that one is live, so an old one is never shown as now.
 fn camera_stream(camera_id: &str, annotated: bool) -> Response {
     use tokio::sync::broadcast::error::RecvError;
 
@@ -357,7 +359,7 @@ fn camera_stream(camera_id: &str, annotated: bool) -> Response {
     let initial = if annotated {
         registry().get_annotated_frame(camera_id)
     } else {
-        registry().get_latest_frame(camera_id)
+        registry().get_live_frame(camera_id)
     };
     let revoked = registry().cameras_revoked();
 
@@ -468,6 +470,8 @@ pub(crate) struct VisionConfigUpdateRequest {
     vision_listen_for_deliveries: Option<bool>,
     vision_audio_url: Option<String>,
     vision_extra_cameras: Option<Vec<ExtraCameraUpdate>>,
+    /// Cameras `vision_extra_cameras` leaves out on purpose, by address.
+    vision_removed_cameras: Option<Vec<String>>,
 }
 
 /// An extra camera as `GET /vision/config` shows it, which leaves its audio address out.
@@ -565,6 +569,10 @@ impl VisionConfigUpdateRequest {
                 .collect();
             mark("vision_extra_cameras");
         }
+        // Not marked: `note_removed_cameras` decides what is stored.
+        if let Some(v) = self.vision_removed_cameras {
+            s.vision_removed_cameras = v;
+        }
         vision_policy::normalize_settings(s);
         touched
     }
@@ -642,6 +650,40 @@ pub(crate) fn keep_camera_logins(sent: &mut Settings, stored: &Settings) -> Resu
     Ok(())
 }
 
+/// Waits its turn to change the stored cameras when `patch` holds a setting that names them. Taken
+/// before the settings are read, and kept until they are stored.
+pub(crate) async fn lock_cameras_in(patch: &Value) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    let names_cameras = [
+        "vision_camera_id",
+        "vision_camera_url",
+        "vision_extra_cameras",
+        "vision_removed_cameras",
+    ]
+    .iter()
+    .any(|key| patch.get(key).is_some());
+    if names_cameras {
+        Some(registry().lock_camera_list().await)
+    } else {
+        None
+    }
+}
+
+/// [`vision_policy::note_removed_cameras`] with the cameras this pond just added, and every name of
+/// each one removed; says so in the log when the list changed.
+pub(crate) fn note_removed_cameras(before: &Settings, after: &mut Settings) -> bool {
+    let changed = vision_policy::note_removed_cameras(before, after, |address| {
+        registry().was_just_added(address)
+    });
+    if changed {
+        remember_removed_names(&before.vision_removed_cameras, after);
+        tracing::info!(
+            remembered = after.vision_removed_cameras.len(),
+            "the plugged-in cameras that are not added by themselves changed"
+        );
+    }
+    changed
+}
+
 fn vision_config_json(settings: &Settings) -> Value {
     let bus = VisionBusConfig::from_settings(settings);
     json!({
@@ -692,14 +734,19 @@ pub(crate) async fn update_vision_config(
         )
     })?;
 
+    let _camera_list = registry().lock_camera_list().await;
     let stored = load_settings(&state).await?;
     let mut settings = stored.clone();
     let touched = req.apply(&mut settings);
     keep_camera_logins(&mut settings, &stored)?;
+    let mut written = touched.clone();
+    if note_removed_cameras(&stored, &mut settings) {
+        written.insert("vision_removed_cameras".to_string());
+    }
     if !touched.is_empty() {
         state
             .settings_repo
-            .update_fields(&settings, Some(&touched))
+            .update_fields(&settings, Some(&written))
             .await
             .map_err(|e| internal(format!("Failed to save settings: {e}")))?;
         if let Err(e) = state.settings_repo.mark_user_set(&touched).await {
@@ -711,19 +758,6 @@ pub(crate) async fn update_vision_config(
     Ok(Json(vision_config_json(&settings)))
 }
 
-/// The state to report: the stored switches win over a supervisor that has not caught up yet.
-fn reported_state(settings: &Settings, supervisor: &SupervisorStatus) -> VisionState {
-    if !settings.cameras_enabled {
-        VisionState::ConsentOff
-    } else if !settings.vision_enabled {
-        VisionState::Off
-    } else if matches!(supervisor.state, VisionState::Off | VisionState::ConsentOff) {
-        VisionState::Starting
-    } else {
-        supervisor.state
-    }
-}
-
 /// How frames reach the pipeline, only while it is capturing them.
 fn reported_capture(reported: VisionState, supervisor: &SupervisorStatus) -> Option<&'static str> {
     supervisor
@@ -732,19 +766,52 @@ fn reported_capture(reported: VisionState, supervisor: &SupervisorStatus) -> Opt
         .map(|c| c.as_str())
 }
 
-/// `GET /api/v1/vision/status`: what the camera pipeline is doing, and why when it is not.
+/// One camera's entry in `GET /api/v1/vision/status`.
+fn camera_status_json(camera: &CameraView, settings: &Settings) -> Value {
+    let running = Some(&camera.status).filter(|_| !camera.state.is_idle());
+    json!({
+        "id": camera.id,
+        "main": camera.main,
+        "connected": camera.connected(),
+        "state": camera.state.as_str(),
+        "source": camera.source,
+        "source_kind": camera.connection.map(|c| c.as_str()),
+        "fps": running
+            .and_then(|s| s.fps)
+            .unwrap_or_else(|| vision_policy::clamp_fps(settings.vision_fps)),
+        "measured_fps": registry().measured_fps(&camera.id),
+        "capture": reported_capture(camera.state, &camera.status),
+        "last_frame_at": camera.status.last_frame_at.map(rfc3339),
+        "last_event_at": camera.status.last_event_at.map(rfc3339),
+        "last_error": running.and_then(|s| s.last_error.as_ref()),
+        "restarts": camera.status.restarts,
+    })
+}
+
+/// `GET /api/v1/vision/status`: what each camera's pipeline is doing, and why when it is not. The
+/// top level is the main camera's, in the words an older phone knows.
 pub(crate) async fn get_vision_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, Refusal> {
     let settings = load_settings(&state).await?;
-    let supervisor = registry().status();
-    let reported = reported_state(&settings, &supervisor);
+    let views = camera_views(&settings, registry());
+    let main = views
+        .iter()
+        .find(|camera| camera.main)
+        .ok_or_else(|| internal("the main camera is missing from the list"))?;
+    let supervisor = &main.status;
+    let reported = match main.state {
+        VisionState::Disconnected => VisionState::Reconnecting,
+        state => state,
+    };
     let capturing = !reported.is_idle();
-    let camera_id = supervisor
-        .camera_id
-        .clone()
-        .filter(|_| capturing)
-        .unwrap_or_else(|| vision_policy::camera_id(&settings));
+    let camera_id = &main.id;
+    // A home with no camera has none to list, only the name its first one will have.
+    let cameras: Vec<Value> = views
+        .iter()
+        .filter(|camera| camera.exists())
+        .map(|camera| camera_status_json(camera, &settings))
+        .collect();
     let face_readiness = crate::routes::face_readiness(&state);
     let enrolled_people = match household_faces(&state).await {
         Ok(people) => people.iter().filter(|p| p.enrollments > 0).count(),
@@ -765,14 +832,15 @@ pub(crate) async fn get_vision_status(
             .fps
             .filter(|_| capturing)
             .unwrap_or_else(|| vision_policy::clamp_fps(settings.vision_fps)),
-        "measured_fps": registry().measured_fps(&camera_id),
-        "capture": reported_capture(reported, &supervisor),
-        "last_frame_at": registry().last_frame_at(&camera_id).map(rfc3339),
-        "last_event_at": registry().last_event_at().map(rfc3339),
+        "measured_fps": registry().measured_fps(camera_id),
+        "capture": reported_capture(reported, supervisor),
+        "last_frame_at": supervisor.last_frame_at.map(rfc3339),
+        "last_event_at": supervisor.last_event_at.map(rfc3339),
         "last_error": supervisor.last_error.as_ref().filter(|_| capturing),
         "restarts": supervisor.restarts,
+        "cameras": cameras,
         "classifier": {
-            "available": supervisor.classifier_available,
+            "available": registry().classifier_available(),
             "accelerator": onnx_device(acceleration::VISION_CLASSIFIER).map(OnnxDevice::as_str),
         },
         "faces": {
@@ -940,7 +1008,7 @@ pub(crate) async fn register_face_from_camera(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pond_adapters_vision::CapturePath;
+    use pond_adapters_vision::{reported_state, CapturePath};
 
     fn enabled() -> Settings {
         Settings {
@@ -995,6 +1063,7 @@ mod tests {
             VisionState::Starting,
             VisionState::Running,
             VisionState::Reconnecting,
+            VisionState::Disconnected,
         ] {
             assert_eq!(reported_state(&enabled(), &supervisor(s)), s);
         }

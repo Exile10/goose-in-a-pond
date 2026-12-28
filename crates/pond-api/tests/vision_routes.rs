@@ -1,10 +1,13 @@
 //! Camera consent and the camera image token, through the real router and auth middleware.
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{header, Method, Request, StatusCode};
+use futures::StreamExt;
+use pond_adapters_vision::{LiveCameraRegistry, VisionState};
 use pond_api::test_support::{pair_phone, TestState, TEST_SPKI_PIN};
 use pond_core::security::ports::handshake::Handshake;
 use pond_core::user_data::domain::face_recognition::{
@@ -82,10 +85,16 @@ async fn pond_with_faces(
         .find(pond_api::network::is_lan_interface)
         .map(|i| i.ip())
         .unwrap_or_else(|| std::net::IpAddr::from([127, 0, 0, 1]));
-    let router = pond_api::build_companion_router(Arc::new(state))
-        .layer(MockConnectInfo(SocketAddr::new(lan_ip, 40_000)));
+    let companion = pond_api::build_companion_router(Arc::new(state));
+    // Pairings are limited per address across the whole process, so each pond pairs from its own.
+    static PONDS: AtomicU8 = AtomicU8::new(1);
+    let own = Ipv4Addr::new(127, 0, 1, PONDS.fetch_add(1, Ordering::Relaxed));
+    let pairing = companion
+        .clone()
+        .layer(MockConnectInfo(SocketAddr::from((own, 40_000))));
+    let router = companion.layer(MockConnectInfo(SocketAddr::new(lan_ip, 40_000)));
     let code = handshake.issue_pairing_code().await.unwrap().code;
-    let (status, paired) = pair_phone(&router, &code, "vision-phone", TEST_SPKI_PIN).await;
+    let (status, paired) = pair_phone(&pairing, &code, "vision-phone", TEST_SPKI_PIN).await;
     assert_eq!(status, StatusCode::OK, "{paired}");
     let token = paired["session_token"].as_str().unwrap().to_string();
     (router, token, dir)
@@ -418,4 +427,186 @@ async fn a_face_download_that_failed_answers_with_its_reason() {
         body["reason"],
         "No face embedding model could be downloaded."
     );
+}
+
+/// A pond whose main camera `main` is on USB and whose camera `gate` is on the network.
+async fn pond_with_cameras(main: &str, gate: &str) -> (axum::Router, String, tempfile::TempDir) {
+    let (router, token, dir) = pond(true).await;
+    let (status, saved) = call(
+        &router,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(&token),
+        Some(json!({
+            "vision_enabled": true,
+            "vision_camera_id": main,
+            "vision_camera_url": format!("/dev/v4l/by-id/usb-{main}-video-index0"),
+            "vision_extra_cameras": [{"id": gate, "url": "rtsp://ann:duck@gate.local/live"}],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    (router, token, dir)
+}
+
+async fn get(router: &axum::Router, token: &str, uri: &str) -> Value {
+    let (status, body) = call(router, Method::GET, uri, Some(token), None).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    body
+}
+
+#[tokio::test]
+async fn each_camera_has_its_own_status_and_an_older_phone_reads_words_it_knows() {
+    let (router, token, _dir) = pond_with_cameras("status-main", "status-gate").await;
+    let registry = LiveCameraRegistry::global();
+    registry.update_camera("status-main", |s| {
+        s.state = VisionState::Disconnected;
+        s.last_error = Some("the camera is not plugged in".into());
+    });
+    registry.update_frame("status-gate", Arc::new(vec![1]));
+
+    let body = get(&router, &token, "/api/v1/vision/status").await;
+    assert_eq!(body["state"], "reconnecting", "{body}");
+    assert_eq!(body["camera_id"], "status-main");
+    assert!(!body.to_string().contains("duck"), "no login: {body}");
+    let cameras = body["cameras"].as_array().unwrap();
+    assert_eq!(cameras.len(), 2, "{body}");
+    let (main, gate) = (&cameras[0], &cameras[1]);
+    assert_eq!(main["id"], "status-main");
+    assert_eq!(main["main"], true);
+    assert_eq!(main["connected"], false);
+    assert_eq!(main["state"], "disconnected");
+    assert_eq!(main["source_kind"], "usb");
+    assert_eq!(main["last_error"], "the camera is not plugged in");
+    assert_eq!(gate["main"], false);
+    assert_eq!(gate["connected"], true);
+    assert_eq!(gate["state"], "running");
+    assert_eq!(gate["source_kind"], "network");
+    assert!(gate["last_frame_at"].is_string());
+
+    // The list has both too, the lost one marked rather than missing.
+    let body = get(&router, &token, "/api/v1/cameras").await;
+    let listed: Vec<_> = body["cameras"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["id"].clone(), c["connected"].clone(), c["state"].clone()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (json!("status-main"), json!(false), json!("disconnected")),
+            (json!("status-gate"), json!(true), json!("running")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_home_with_no_camera_lists_none_in_its_status() {
+    let (router, token, _dir) = pond(true).await;
+    let (status, _) = call(
+        &router,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(&token),
+        Some(json!({"vision_enabled": true, "vision_camera_id": "nobody-home"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    LiveCameraRegistry::global().update_camera("nobody-home", |s| s.state = VisionState::NoCamera);
+    let body = get(&router, &token, "/api/v1/vision/status").await;
+    assert_eq!(body["state"], "no_camera");
+    assert_eq!(body["cameras"], json!([]));
+}
+
+/// The first bytes a stream of `camera` sends, if it sends any soon.
+async fn first_of_stream(router: &axum::Router, token: &str, camera: &str) -> Option<usize> {
+    let request = Request::builder()
+        .uri(format!("/api/v1/camera/{camera}/stream"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut chunks = response.into_body().into_data_stream();
+    tokio::time::timeout(std::time::Duration::from_millis(300), chunks.next())
+        .await
+        .ok()
+        .flatten()
+        .map(|chunk| chunk.unwrap().len())
+}
+
+#[tokio::test]
+async fn an_old_picture_is_never_sent_as_the_live_one() {
+    let (router, token, _dir) = pond(true).await;
+    let registry = LiveCameraRegistry::global();
+    let old = chrono::Utc::now() - chrono::Duration::hours(16);
+    registry.update_frame_at("stale-desk", Arc::new(vec![1]), old);
+    assert_eq!(first_of_stream(&router, &token, "stale-desk").await, None);
+    let uri = "/api/v1/camera/stale-desk/snapshot";
+    let (status, body) = call(&router, Method::GET, uri, Some(&token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    registry.update_frame("stale-desk", Arc::new(vec![1]));
+    assert!(first_of_stream(&router, &token, "stale-desk")
+        .await
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_plugged_in_camera_taken_off_the_list_is_remembered_whichever_door_it_leaves_by() {
+    for (door, name) in [
+        ("/api/v1/settings", "one"),
+        ("/api/v1/vision/config", "two"),
+    ] {
+        let (router, token, _dir) = pond(true).await;
+        let address = format!("/dev/v4l/by-id/usb-removed-{name}-video-index0");
+        let listed = json!([{"id": format!("removed-{name}"), "url": address}]);
+        let save = |cameras: Value| {
+            let (router, token) = (&router, &token);
+            async move {
+                let body = Some(json!({"vision_extra_cameras": cameras}));
+                let (status, body) = call(router, Method::PUT, door, Some(token), body).await;
+                assert_eq!(status, StatusCode::OK, "{door}: {body}");
+                get(router, token, "/api/v1/settings").await["vision_removed_cameras"].clone()
+            }
+        };
+        assert_eq!(save(listed.clone()).await, json!([]), "{door}");
+        assert_eq!(save(json!([])).await, json!([address]), "{door}");
+        assert_eq!(save(listed.clone()).await, json!([]), "{door}: added back");
+
+        // The pond added it a moment ago, so a page opened before then only lacks it.
+        LiveCameraRegistry::global().note_added(&address);
+        assert_eq!(save(json!([])).await, json!([]), "{door}: a stale page");
+
+        // A page that showed it names what it removes.
+        assert_eq!(save(listed).await, json!([]), "{door}: listed");
+        let body = json!({"vision_extra_cameras": [], "vision_removed_cameras": [address]});
+        let (status, body) = call(&router, Method::PUT, door, Some(&token), Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{door}: {body}");
+        let stored = get(&router, &token, "/api/v1/settings").await;
+        assert_eq!(stored["vision_removed_cameras"], json!([address]), "{door}");
+    }
+}
+
+#[tokio::test]
+async fn a_save_of_the_cameras_waits_for_the_pond_to_finish_changing_them() {
+    let (router, token, _dir) = pond(true).await;
+    for door in ["/api/v1/settings", "/api/v1/vision/config"] {
+        let changing = LiveCameraRegistry::global().lock_camera_list().await;
+        let body = Some(json!({"vision_extra_cameras": []}));
+        let saving = call(&router, Method::PUT, door, Some(&token), body);
+        tokio::pin!(saving);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut saving).await;
+        assert!(early.is_err(), "{door}");
+        drop(changing);
+        let (status, body) = saving.await;
+        assert_eq!(status, StatusCode::OK, "{door}: {body}");
+    }
+
+    let _changing = LiveCameraRegistry::global().lock_camera_list().await;
+    let body = Some(json!({"show_thinking": true}));
+    let uri = "/api/v1/settings";
+    let (status, body) = call(&router, Method::PUT, uri, Some(&token), body).await;
+    assert_eq!(status, StatusCode::OK, "no camera in it: {body}");
 }

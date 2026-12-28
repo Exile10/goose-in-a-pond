@@ -39,6 +39,8 @@ pub struct VisionPipelineConfig {
     pub snapshots: Option<crate::snapshot::SnapshotConfig>,
     /// Looks at each parcel candidate before it is announced; `None` announces them unchecked.
     pub parcel_judge: Option<Arc<dyn ParcelJudge>>,
+    /// How long to wait for the next frame before the camera counts as lost.
+    pub frame_timeout: Duration,
 }
 
 impl std::fmt::Debug for VisionPipelineConfig {
@@ -49,6 +51,7 @@ impl std::fmt::Debug for VisionPipelineConfig {
             .field("min_event_interval", &self.min_event_interval)
             .field("snapshots", &self.snapshots)
             .field("parcel_judge", &self.parcel_judge.is_some())
+            .field("frame_timeout", &self.frame_timeout)
             .finish()
     }
 }
@@ -61,9 +64,14 @@ impl Default for VisionPipelineConfig {
             min_event_interval: None,
             snapshots: None,
             parcel_judge: None,
+            frame_timeout: FRAME_TIMEOUT,
         }
     }
 }
+
+/// A network camera can go silent without closing its connection, so a read has a limit. The last
+/// capture path is not tried first, which leaves its slow first frame to this too.
+pub const FRAME_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How often the detector looks while it is looking: the hardware analysis branch's rate.
 const CHECK_EVERY: Duration = Duration::from_millis(1000 / crate::gst::ANALYSIS_FPS as u64);
@@ -649,7 +657,15 @@ pub async fn run_vision_pipeline(
     let mut face_waiting_logged = false;
 
     let ended = loop {
-        let captured = match source.next_frame().await {
+        let read = tokio::time::timeout(cfg.frame_timeout, source.next_frame())
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "no picture for {}s",
+                    cfg.frame_timeout.as_secs()
+                ))
+            });
+        let captured = match read {
             Ok(Some(f)) => f,
             Ok(None) => break Ok(()),
             Err(e) => {

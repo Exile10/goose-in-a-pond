@@ -111,6 +111,8 @@ until onboarding reaches `Completed`, whatever credential the caller holds.
 
 A missing, malformed or invalid token answers `401` with
 `{"error": "Missing Authorization header" | "Invalid Authorization header format. Use: Authorization: Bearer <token>" | "Invalid or expired token", "status": 401}`.
+When the pond could not check the token, because its database failed, the answer is
+`503 {"error": "Could not check this token; try again", "status": 503}`: keep the token and retry.
 
 ### The onboarding gate
 
@@ -164,7 +166,7 @@ and ends for a caller who stops being a member.
 ## Limits, CORS and errors
 
 - **Rate limits** (`build_transport_router`): non-loopback clients get 600 requests per 60 s per
-  IP; `/handshake`, `/handshake/*` and `/devices/self/link/recover` share their own 30 per 60 s;
+  IP, not counting `GET /health`, which is never limited; `/handshake`, `/handshake/*` and `/devices/self/link/recover` share their own 30 per 60 s;
   `/handshake/pake/verify` and `/handshake/verify` add 10 per 60 s per IP (`verify_limiter`). The remote-access companion
   routes have 20 per 60 s. Loopback is never limited. A limit answers
   `429 {"error":"Rate limit exceeded","status":429}` with `Retry-After`.
@@ -213,7 +215,9 @@ and ends for a caller who stops being a member.
 | POST | /lane/jobs/{job}/run | token +onb | not a guest | Wake one background job |
 
 #**Where the Pond is.** A Pond has no GPS. Typed place names are geocoded to the town's centre and
-`weather_location_source` records `geocoded`; coordinates sent as coordinates record `manual`.
+`weather_location_source` records `geocoded`; a name with its region ("Westlands, Nairobi") must be
+found there, and one that is not leaves the saved coordinates as they were
+(`Geocoder::geocode_exact`); coordinates sent as coordinates record `manual`.
 `PUT /location/device` lets a paired phone send its own fix, refused (`403 not_on_home_network`)
 unless the request came from the household LAN: a request over the tailnet carries
 `TailnetMachine` and a peer outside every LAN interface, and is refused either way, so a phone
@@ -404,12 +408,12 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | POST | /notifications/{id}/opened | token | paired device | Record that the person opened one of the caller's notifications |
 | GET | /notifications/history | token | paired device, a guest gets their own only | The household notices the caller may read, with its read state |
 | POST | /notifications/history/read | token | paired device | Mark history notices read for the caller |
-| GET | /devices | token +onb | | All registered devices |
+| GET | /devices | token +onb | a guest gets no phones or dashboards but their own | Registered devices |
 | POST | /devices | token +onb | not a guest | Register a device |
 | PUT | /devices/{id} | token +onb | own row or cred; not a guest, for a shared row | Rename, set hostname or room |
 | DELETE | /devices/{id} | token +onb | | Unregister; revokes remote access first |
-| POST | /devices/{id}/heartbeat | token +onb | | Refresh `last_seen` |
-| POST | /devices/{id}/offline | token +onb | | Mark a device off |
+| POST | /devices/{id}/heartbeat | token +onb | not a guest, for another's phone or dashboard | Refresh `last_seen` |
+| POST | /devices/{id}/offline | token +onb | not a guest, for another's phone or dashboard | Mark a device off; keeps `last_seen` |
 | GET | /devices/events | token | | Device state changes (SSE) |
 | POST | /devices/commission | token +onb | not a guest | Commission a Matter device |
 | GET | /matter/status | token +onb | | The Matter controller's state |
@@ -1104,13 +1108,24 @@ Naming `primary_profile_id` names no owner: the owner is the main member (see be
 
 ### `POST /chat`
 
-`ChatRequest {session_id?, message, images?, voice_mode?, canvas_mode?, tool_group_allowlist?, resumable?, device_place?, device_locked?}`.
-`device_place` is where the asking phone is now, as its app named it ("Westlands, Nairobi"),
-sent only while the person has turned on telling Goose where the phone is. It is a name, never
-coordinates, and rides that one turn's `<system-context>` (cleaned, at most 80 characters,
-without `<` or `>`). The conversation is saved from the message alone, and the engine's history
-drops a past turn's `<system-context>` when the next turn starts. Home, where the Pond is, stays the tools' answer
-(`get_user_profile`).
+`ChatRequest {session_id?, message, images?, voice_mode?, canvas_mode?, tool_group_allowlist?, resumable?, device_place?, device_place_at?, device_locked?}`.
+`device_place` is where the asking phone is now, as its app named it ("Westlands, Nairobi"), and
+`device_place_at: {lat, lon}` the same place as a point, rounded to two decimals (about 1 km) by the
+app and again by the Pond. Either may come alone, and both only while the person has turned on telling
+Goose where the phone is. A point that is not one on Earth is dropped and the message still answered
+(`kind=turn_phone_place_point_refused`); `kind=turn_phone_place` logs which of the two came, never the
+place. The name rides that one turn's `<system-context>` (cleaned, at most 80 characters, without `<`
+or `>`); the point is not shown to the model. The weather tools take the place from the turn itself, so
+"what's the weather?" is answered for where the phone is and "at home" for home
+([Which place](developer/example_workflow_weather.md#which-place-the-tool-chooses-the-model-does-not)),
+and the point goes to the weather service, Open-Meteo, with that request. `POST /chat` (not streamed)
+and `POST /agent/chat/stream` ignore both fields; only `/chat/stream` uses them. The place is not saved
+with the message. The engine's own copy of the message holds the line naming it while the turn runs;
+the line is taken out when the turn ends, and again when the conversation's next turn starts, for a
+turn that a crash cut off (`kind=phone_place_cleared`; what that costs is in
+[Which place](developer/example_workflow_weather.md#which-place-the-tool-chooses-the-model-does-not)).
+A tool result or an answer that names the place is part of the conversation, and is saved with it.
+Home, where the Pond is, stays the tools' answer (`get_user_profile`).
 `device_locked: true` says the asking phone is locked: the app's voice orb opened over its lock
 screen. The turn then runs as an unidentified speaker's (`ProfileScope::Guest`, `locked_turn_scope`
 in `routes.rs`), whoever the phone belongs to, since a voice over a lock screen does not prove who
@@ -1421,15 +1436,27 @@ over a session a stronger one bound.
 ## Devices, Matter and notifications
 
 A device is `Device {id, name, device_type, hostname, ip_address, capabilities, registered_at, last_seen, is_online, room}`.
-`is_online` is derived when read, from `last_seen` within 300 s, so a client that registered
-itself must keep calling the heartbeat.
+`is_online` is derived when read: `last_seen` within 300 s, and not marked offline since. So a client
+that registered itself must keep calling the heartbeat.
+
+`last_seen` is when the Pond last heard from the device, RFC 3339, or null for one it never has, such
+as a Matter device first met while unreachable; `registered_at` is when it was added. For a phone it is
+the later of its heartbeat and the last use of its session token, so contact in the background counts.
+A dashboard's is its heartbeat's alone. `POST /devices/{id}/offline` leaves `last_seen` as it was.
+
+A guest, or a device linked to nobody in a home of several, is shown the home's devices and its own row
+in `GET /devices` and `GET /rooms/{id}/devices`; other phones and dashboards are left out, since their
+times tell when their owners are about. It may not report on them either: `/heartbeat` and `/offline`
+answer `403 device_not_yours` for such a row. A caller the pond cannot place gets a `503`, except for
+its own heartbeat, which looks nothing up.
 
 | Route | Request | Response |
 |---|---|---|
 | `GET /devices/self` | | `{device_id, profile: {id, display_name, picture} \| null, role}`; `role` is null for a device linked to nobody in a home of several; `404` when the request did not come from a paired device, `503` when its member or role could not be read |
 | `POST /devices/{id}/push-token` | `{token, platform: "fcm" \| "apns" \| "expo"}` | `{ok}` |
 | `DELETE /devices/{id}/push-token` | | `{ok}` |
-| `GET /devices` | | `{devices: [...]}` |
+| `GET /devices` | | `{devices: [...]}`, those the caller may be told of |
+| `GET /rooms/{id}/devices` | | `{devices: [...]}`, the same for one room; `404 room_not_found` |
 | `POST /devices` | `RegisterDeviceRequest {id?, name, device_type, hostname?, capabilities, room?}` | `201` with the device |
 | `PUT /devices/{id}` | `{name?, hostname?, room?}`; left out keeps, `null` clears | the device; `400 name_required`, `403 device_not_yours` for another phone's row, `403` naming the owner for a shared row and a guest, `404 device_not_found` |
 | `DELETE /devices/{id}` | | `204`; `409` with `hub_id` for an endpoint bridged by a Matter hub; `502` if the device could not leave the Matter fabric; `503 revocation_unavailable` |
@@ -1544,9 +1571,9 @@ exist. At most 500 ids per request (`400` beyond); `403`, `500` and `503` as abo
 | `GET /camera/events` | `?camera_id=&limit=` (camera defaults to `vision_camera_id`, limit to 20, at most 100) | `{events: [CameraEvent]}`, newest first |
 | `PATCH /camera/events/{id}/acknowledge` | | `{status}` |
 | `GET /camera/events/{id}/snapshot` | | `image/jpeg`; `404` when the event has no snapshot or its file is outside `<data_dir>/snapshots` |
-| `GET /cameras` | | `{cameras: [{id, live, last_frame_at, snapshot_url, stream_url}]}`; `live` only with a frame in the last 10 s |
+| `GET /cameras` | | `{cameras: [{id, connected, state, live, measured_fps, last_frame_at, snapshot_url, annotated_snapshot_url, stream_url, annotated_stream_url}]}`: every configured camera, main first, one that is unplugged included; offer for viewing only those `connected`. `live` only with a frame in the last 10 s; `state` as in `VisionStatus` `cameras` |
 | `GET /camera/snapshot`, `/camera/{camera_id}/snapshot` | | `image/jpeg`: the live frame, else the camera's newest event snapshot, else `404` |
-| `GET /camera/stream`, `/camera/{camera_id}/stream` | | `multipart/x-mixed-replace; boundary=frame` (MJPEG); ends when camera consent is revoked |
+| `GET /camera/stream`, `/camera/{camera_id}/stream` | | `multipart/x-mixed-replace; boundary=frame` (MJPEG); ends when camera consent is revoked or the camera is disconnected, and begins with a picture only when that one is live |
 | `GET /vision/events/stream` | | SSE, `event: vision_event`, `data` one `CameraEvent` (`acknowledged: false`); ends when camera consent is revoked |
 | `GET /vision/status` | | `VisionStatus` below |
 | `GET /vision/config` | | `{vision_enabled, vision_camera_id, vision_fps, vision_motion_threshold, vision_event_cooldown_secs, vision_classifier_confidence, vision_face_recognition_enabled, vision_face_on_motion, vision_event_types, min_event_interval_secs, classifier_confidence_threshold, face_detection_enabled, face_on_motion, enabled_event_types, supported_signals, active_cameras, event_listener_count}`, values clamped (`vision_fps` to 1..30) |
@@ -1607,13 +1634,35 @@ pond-adapters-vision-onnx --example vision_eval -- --manifest <clips.json> --mod
 `camera_id`, and shares the main camera's frame rate, motion sensitivity and event types. An
 entry with no `id` or `url`, a repeated `id` or the main camera's `id` is dropped. Consent and
 `vision_enabled` govern every camera; one removed from the list stops within a settings poll. The
-vision status (`GET /api/v1/vision/status`) still describes the main camera only; each extra
-camera's `live` is in `GET /api/v1/vision/config`, whose `url` has any password removed. Set the
+vision status (`GET /api/v1/vision/status`) describes each camera under `cameras`, and the main one
+at its top level; `GET /api/v1/vision/config` gives each extra camera's `live` and its `url` with any
+password removed. Set the
 list with `PUT /api/v1/vision/config` `{"vision_extra_cameras": [...]}`, which replaces it whole. A
 camera sent without its `audio_url` keeps the one stored; an empty one clears it. An address sent
 back with its login still hidden (`***`) keeps the stored one, by the camera's `id` or as the only
 login shown so; when that cannot be told, and when the address was edited, the answer is `422`
 naming the setting. `PUT /settings` treats a hidden login the same way.
+
+**Cameras that are plugged in and out.** While `cameras_enabled` and `vision_enabled` are on, the pond
+looks for local cameras every 2 s. A USB camera that no entry names is added to
+`vision_extra_cameras` under a name made from its own (`hd-pro-webcam-c920`, then `-2`), or becomes
+the main camera when `vision_camera_url` is empty, and starts by itself. Only a camera's capture node
+(index 0) counts; a board's own sensor is used as the main camera when none is set and is never
+added, and it keeps that place when a USB camera is plugged in later, which is added beside it. A stored `/dev/videoN` is replaced by the camera's lasting address, its
+`/dev/v4l/by-id` link, or its `/dev/v4l/by-path` link when it has no identity or shares it with
+another camera of the same make. That happens only while a camera is at that number, and to that
+camera's address; with nothing there the setting is left alone. An unplugged camera keeps its entry,
+its rules and its past events, reads `disconnected`, and starts again within a few seconds of being
+plugged back in, in any port when it has an identity of its own.
+
+A plugged-in camera taken off the list, through either route, is remembered in the
+`vision_removed_cameras` setting and not added again until somebody lists it by hand. The pond keeps
+that list, with both links of each camera, so it stays removed when another of its make is plugged in
+or unplugged. A list saved within a minute of the pond adding a camera, and without that camera, does
+not count as removing it: the page was read before it was there. A client that showed the camera and
+removes it says so by sending its address, as `GET /settings` gave it, in `vision_removed_cameras` with
+the new list, through either route; it then counts whatever its age. That is the only use made of a
+value sent there: an address that was not on the list, or still is, is ignored.
 
 **A delivery heard at the door** (`doorstep_ear.rs`). Each camera has its own ear: the main
 camera's while `vision_listen_for_deliveries` is on, an extra camera's while its
@@ -1641,8 +1690,12 @@ down, so Swahili words are matched only as far as the transcript carries them.
 after 2 s, then twice as long each time up to 30 s, and its sound after 10 s, up to 60 s. The log
 warns when it is lost (`camera lost`, `the doorstep audio is lost`) and again only for a reason it
 has not given yet, up to five, and says once that it is back, with how long it was gone; the other
-tries are at debug. For the main camera `state` stays
-`reconnecting` and `last_error` holds the latest reason.
+tries are at debug. Its `state` stays `reconnecting` and `last_error` holds the latest reason. A
+network camera is still `connected` for the first 30 s, then `disconnected`; one read from a USB
+port is not `connected` while it is being tried again, and is `disconnected` as soon as its device is
+gone, when nothing is tried until it is back. An open stream that gives no picture for 20 s counts as
+lost. A disconnected camera's last picture is dropped, and no picture older than 10 s is given to a
+stream, or to the model as what is there now.
 
 Every route here that shows the home (the camera, vision and `GET /sensors` reads, and
 `PATCH /camera/events/{id}/acknowledge`) is for those who live here: a guest, and a caller linked to
@@ -1671,6 +1724,23 @@ image and stream `GET` families only (see [Credentials](#credentials)).
   "last_event_at": "2026-10-26T11:58:40Z",
   "last_error": null,
   "restarts": 0,
+  "cameras": [
+    {
+      "id": "camera-1",
+      "main": true,
+      "connected": true,
+      "state": "running",
+      "source": "rtsp://***@192.168.1.20/live",
+      "source_kind": "network",
+      "fps": 2,
+      "measured_fps": 2.0,
+      "capture": "hardware",
+      "last_frame_at": "2026-10-26T12:00:01Z",
+      "last_event_at": "2026-10-26T11:58:40Z",
+      "last_error": null,
+      "restarts": 0
+    }
+  ],
   "classifier": { "available": true },
   "faces": { "available": true, "status": "ready", "enrolled_people": 2 },
   "event_listeners": 0
@@ -1681,7 +1751,17 @@ image and stream `GET` families only (see [Credentials](#credentials)).
 `no_camera` (nothing configured, nothing discovered), `starting`, `running` (frames arriving) or
 `reconnecting` (the stream failed; `last_error` says why). `source` has URL credentials replaced by
 `***`; `source`, `source_kind` and `last_error` are null unless the pipeline is starting, running or
-reconnecting. `capture` is how frames reach the pipeline, null unless it is starting or running:
+reconnecting.
+
+`cameras` has an entry for every configured camera, the main one first, and is empty in a home with
+none. Each `state` is one of the same words, or `disconnected`: unplugged, or a network camera gone for
+more than 30 s. The top level is the main camera's, and says `reconnecting` for `disconnected`, which
+older phones do not know. `connected` is whether to offer the camera for viewing: true while it is starting or
+running, and through a network camera's first 30 s away. Its `source_kind` is `usb`, `network`, `csi`
+or `other`, unlike the top level's (`configured` or `discovered`). `last_frame_at` and
+`last_event_at` are that camera's own and outlast its picture.
+
+`capture` is how frames reach the pipeline, null unless it is starting or running:
 `hardware` (a Jetson's engines through GStreamer, for whichever format the camera offers: NVJPG
 decodes a USB or network camera's own MJPEG; NVDEC decodes H.264 or H.265 from a USB camera or
 over RTSP; VIC converts a USB camera's raw YUY2, UYVY, NV12, I420 or GRAY8 frames; a CSI sensor
@@ -1690,9 +1770,9 @@ none), `camera_jpeg` (the camera's own MJPEG through ffmpeg, never re-encoded; m
 luma on the CPU) or `software` (ffmpeg decodes every frame and the pond encodes the JPEG). They
 are tried in that order. A camera offering several formats gets a `hardware` attempt for each,
 cheapest first (MJPEG, then H.264/H.265, then raw, then a CSI sensor), and a path is kept once it
-delivers a frame within 10 s. `restarts` counts pipeline restarts
-since the server started: a stream that ended, or a capture setting (camera address, camera name,
-fps, motion threshold) that changed; a restart waits up to 3 s for the old capture process to exit,
+delivers a frame within 10 s. `restarts` counts how often a camera began again
+since the server started: a lost one that came back, or a capture setting (camera address, camera name,
+fps, motion threshold) that changed; a try that fails is not one. A restart waits up to 3 s for the old capture process to exit,
 so the camera is free when it reopens. The vision supervisor
 (`crates/pond-adapters-vision/src/supervisor.rs`) re-reads settings every 2 s, and at once after
 `PUT /settings` or `PUT /vision/config`, so a change applies within seconds; it logs each restart
@@ -1870,8 +1950,8 @@ Both run the tool as the caller its paired device proves, as a chat turn would: 
 as that member, an invited guest's phone as that guest, and a device that belongs to nobody, in a
 household of more than one, as an unidentified guest. `set_device_state` then holds a guest to the
 rooms open to guests or the devices they were given, and `list_registered_devices` and every reply
-name no others. A command for a device that does not exist answers `success: false`, as a refused
-one does.
+name no others; the list also leaves out phones and dashboards for a guest. A command for a device
+that does not exist answers `success: false`, as a refused one does.
 | `GET /mcp/resources` | `?uri=` | `{contents: [{uri, text, ...}]}` |
 | `GET /agent/extras` | | `[PromptExtra {key, instruction, active, sort_order}]`; `instruction` is `""`, which no stored extra is, for a guest or an unlinked phone |
 | `POST /agent/extras` | `UpsertExtraRequest {key, instruction, active? (true), sort_order? (0)}` | `{key, status: "ok"}` |

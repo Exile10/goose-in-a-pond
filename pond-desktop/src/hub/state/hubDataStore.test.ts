@@ -63,7 +63,6 @@ describe("hubDataStore", () => {
     await refreshHomeData();
     const home = getHomeData();
     expect(home.devices).toEqual([]);
-    expect(home.cameras).toEqual([]);
     // The flag says the emptiness was answered for, not merely not-yet-loaded.
     expect(home.devicesAreReal).toBe(true);
     // Blank is also what a visitor is sent, so no stand-in may pass for the name.
@@ -74,7 +73,6 @@ describe("hubDataStore", () => {
     const home = getHomeData();
     expect(home.devices).toEqual([]);
     expect(home.rooms).toEqual([]);
-    expect(home.cameras).toEqual([]);
     expect(home.categories).toEqual([]);
     expect(home.scenes).toEqual([]);
     expect(home.devicesAreReal).toBe(false);
@@ -178,7 +176,8 @@ describe("hubDataStore", () => {
     await refreshHomeData();
     const home = getHomeData();
     expect(home.devices.map((d) => d.id).sort()).toEqual(["fd", "lr1", "th"]);
-    expect(home.cameras.map((c) => c.id)).toEqual(["cm"]);
+    // A registered camera is not one the pond can show, so Home lists none for it.
+    expect(home.categories.map((c) => c.id)).toEqual(["locks", "climate", "lights"]);
     expect(home.rooms.map((r) => r.name)).toContain("Home");
     expect(home.rooms.map((r) => r.name)).toContain("Living Room");
     expect(home.rooms.map((r) => r.name)).toContain("Outdoor");

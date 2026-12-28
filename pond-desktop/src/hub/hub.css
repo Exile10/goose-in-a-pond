@@ -280,8 +280,10 @@
 .dtile__status { font-size: 12.5px; font-weight: 600; }
 
 /* ─── Camera ─── */
-.cam { border-radius: 16px; overflow: hidden; position: relative; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08); }
-.cam__img { width: 100%; height: 100%; position: relative; overflow: hidden; }
+.cam { width: 100%; height: 100%; position: relative; overflow: hidden; background: #111; }
+.cam__img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.cam__img[hidden] { display: none; }
+.cam__note { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 20px; text-align: center; font-size: 13px; font-weight: 600; color: #fff; }
 
 .cam__live {
   position: absolute;
@@ -311,26 +313,6 @@
 @keyframes campulse {
   0%, 100% { opacity: 1; }
   50%       { opacity: 0.35; }
-}
-
-.cam__label { position: absolute; left: 11px; bottom: 9px; display: flex; flex-direction: column; }
-.cam__name { font-size: 13px; font-weight: 800; color: #fff; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.5); }
-.cam__time { font-size: 11px; font-weight: 600; color: rgba(255, 255, 255, 0.85); text-shadow: 0 1px 3px rgba(0, 0, 0, 0.5); }
-
-.cam__expand {
-  position: absolute;
-  right: 9px;
-  bottom: 9px;
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
-  border: none;
-  background: rgba(0, 0, 0, 0.32);
-  backdrop-filter: blur(4px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
 }
 
 /* ─── Category dock ─── */
@@ -868,15 +850,6 @@ button.hm-tile:hover { background: var(--hub-bg); }
 .devlist { display: flex; flex-direction: column; padding: 4px; }
 .devlist .srow + .srow { border-top: 1px solid var(--line); border-radius: 0; }
 
-/* ─── Cameras ─── */
-.camset { display: flex; gap: 14px; padding: 8px; }
-.camset__thumb { width: 150px; flex-shrink: 0; }
-.camset__body { flex: 1; min-width: 0; }
-.camset__name { font-size: 15px; font-weight: 800; color: var(--ink); }
-.camset__sub { font-size: 12.5px; font-weight: 600; color: var(--mut); margin: 2px 0 12px; }
-.camset__rows { display: flex; flex-direction: column; gap: 10px; }
-.camset__opt { display: flex; align-items: center; justify-content: space-between; font-size: 13.5px; font-weight: 700; color: var(--ink-2); }
-
 /* ─── Notifications / debriefs ─── */
 .dbrief-list { display: flex; flex-direction: column; padding: 4px; }
 .dbrief { width: 100%; display: flex; align-items: center; gap: 12px; padding: 12px 10px; border: none; background: none; border-radius: 12px; cursor: pointer; font-family: inherit; text-align: left; }
@@ -1346,7 +1319,6 @@ body,
 /* ─── Camera modal ─── */
 .camm { display: flex; align-items: stretch; min-height: 380px; }
 .camm__feed { flex: 1; min-width: 0; display: flex; }
-.camm__feed .cam { height: 100%; width: 100%; border-radius: 0; box-shadow: none; }
 .camm__side {
   width: 290px; flex-shrink: 0; padding: 22px 20px;
   display: flex; flex-direction: column; gap: 14px;
@@ -1355,42 +1327,15 @@ body,
 }
 .camm__title { font-size: 18px; font-weight: 800; color: var(--ink); }
 .camm__sub   { font-size: 12.5px; font-weight: 600; color: var(--mut); margin-top: -10px; }
-.camm__ctrls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.camm__btn {
-  display: flex; flex-direction: column; align-items: center; gap: 6px;
-  padding: 13px; border-radius: 13px;
+.camm__switch { display: flex; flex-direction: column; gap: 8px; margin-top: auto; }
+.camm__pick {
+  padding: 10px 12px; border-radius: 10px; text-align: left;
   border: 1px solid var(--line); background: var(--panel);
-  cursor: pointer; font-family: inherit;
-  font-size: 11.5px; font-weight: 700; color: var(--ink-2);
-  transition: all .15s;
+  font-family: inherit; font-size: 13px; font-weight: 700; color: var(--ink-2);
+  cursor: pointer; overflow-wrap: anywhere;
 }
-.camm__btn:hover { border-color: var(--pp-100, #EDE9FE); background: var(--pp-50, #F5F3FF); }
-.camm__events-label {
-  font-size: 12px; font-weight: 800; color: var(--mut);
-  text-transform: uppercase; letter-spacing: .6px;
-}
-.camm__events { display: flex; flex-direction: column; gap: 8px; }
-.camm__event  { display: flex; align-items: center; gap: 9px; }
-.camm__event-ic {
-  width: 26px; height: 26px; border-radius: 7px;
-  background: var(--pp-50, #F5F3FF);
-  display: flex; align-items: center; justify-content: center;
-  flex-shrink: 0;
-}
-.camm__event-label { flex: 1; font-size: 13px; font-weight: 700; color: var(--ink); }
-.camm__event-t     { font-size: 12px; font-weight: 600; color: var(--mut); }
-.camm__switch { display: flex; gap: 8px; margin-top: auto; }
-.camm__thumb {
-  flex: 1; height: 52px; border-radius: 10px;
-  border: none; cursor: pointer;
-  position: relative; overflow: hidden;
-  display: flex; align-items: flex-end; padding: 6px;
-}
-.camm__thumb span {
-  font-size: 10px; font-weight: 800; color: #fff;
-  text-shadow: 0 1px 3px rgba(0,0,0,.6);
-}
-.camm__thumb[data-active="true"] { outline: 2px solid var(--pp); outline-offset: 1px; }
+.camm__pick[aria-pressed="true"] { border-color: var(--pp); color: var(--pp); }
+.camm__none { margin: 0; padding: 48px 32px; text-align: center; font-size: 14px; color: var(--ink-2); }
 
 /* ─── Category sheet ─── */
 .catlist { display: flex; flex-direction: column; }
@@ -1423,7 +1368,6 @@ body,
   cursor: pointer; transition: background .15s;
 }
 .cat-master button:hover { background: var(--pp-50, #F5F3FF); }
-.cat-camgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 
 /* ─── Schedule / Routine Debrief Cards ─── */
 .debrief-card {

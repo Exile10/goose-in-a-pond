@@ -417,10 +417,7 @@ pub(crate) async fn helper_models(state: &AppState, holders: &RoleHolders) -> Ve
         }
     }
 
-    if pond_adapters_vision::LiveCameraRegistry::global()
-        .status()
-        .classifier_available
-    {
+    if pond_adapters_vision::LiveCameraRegistry::global().classifier_available() {
         facts.camera = Some(camera_detector_name(&settings.vision_classifier_model));
     }
     facts.faces = state

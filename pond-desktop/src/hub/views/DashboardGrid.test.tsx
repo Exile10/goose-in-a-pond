@@ -272,7 +272,7 @@ describe("what the screen will not claim", () => {
       temp: 0, cond: "", icon: "", hi: 0, lo: 0,
       hum: 0, wind: 0, sunrise: "", sunset: "", forecast: [],
     },
-    rooms: [], devices: [], cameras: [], categories: [], scenes: [],
+    rooms: [], devices: [], categories: [], scenes: [],
     weatherEnabled: false,
     devicesAreReal: true,
   };

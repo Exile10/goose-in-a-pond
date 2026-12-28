@@ -471,6 +471,35 @@ async fn a_bad_body_is_refused_by_field() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// Its rules must be there to make and keep while a camera is unplugged or has yet to start.
+#[tokio::test]
+async fn every_camera_on_the_list_is_a_hook_source_before_it_gives_a_picture() {
+    let p = pond().await;
+    let (status, saved) = call(
+        &p,
+        "jerry-token",
+        Method::PUT,
+        "/settings",
+        Some(json!({
+            "cameras_enabled": true,
+            "vision_camera_id": "hook-main",
+            "vision_extra_cameras": [{"id": "hook-yard", "url": "/dev/v4l/by-id/usb-yard"}],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, body) = call(&p, "jerry-token", Method::GET, "/me/hooks/sources", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cameras: Vec<&str> = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["kind"] == "camera")
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert_eq!(cameras, ["camera:hook-main", "camera:hook-yard"]);
+}
+
 #[tokio::test]
 async fn places_are_hook_sources_and_the_phones_geofence_is_queued() {
     let p = pond().await;

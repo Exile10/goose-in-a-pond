@@ -379,7 +379,9 @@ export interface Device {
   /** The room this device is placed in; `null`/absent shows under "Unassigned". */
   room_id?: string | null;
   is_online: boolean;
-  last_seen?: string;
+  /** When it was last heard from; `null` when it never was since it was added. */
+  last_seen?: string | null;
+  registered_at?: string;
   /** `set_device_state` verbs it accepts (`power`, `brightness`, …); a contact sensor has none. */
   capabilities?: string[];
   /** The address the server knows, when it knows one. */
@@ -937,6 +939,28 @@ export interface WarmupStatus {
   started_unix_ms: number;
   finished_unix_ms: number | null;
   elapsed_ms: number;
+}
+
+/** One camera the home has set up, plugged in or not. */
+export interface CameraStatus {
+  /** Also the name the household knows it by. */
+  id: string;
+  main: boolean;
+  /** Whether it may be offered for viewing. */
+  connected: boolean;
+  /** `running`, `starting`, `reconnecting`, `disconnected`, `consent_off` or `off`. */
+  state: string;
+  last_frame_at: string | null;
+  last_error: string | null;
+  /** Rises when its picture begins again, which ends a stream already open. */
+  restarts: number;
+}
+
+/** What this app reads of GET /api/v1/vision/status. */
+export interface CamerasStatus {
+  cameras_enabled: boolean;
+  vision_enabled: boolean;
+  cameras: CameraStatus[];
 }
 
 /** Mirrors `vision_encoder.rs::EncoderState`; closed so an unknown `kind` fails the shape check. */
