@@ -110,15 +110,18 @@ export class WebVoiceBackend implements VoiceBackend {
   // ════════════════════════════════════════════════════════════════
 
   async recordWithVad(authToken?: string, sessionId?: string): Promise<Blob | null> {
+    if (this.destroyed) return null;
     // One mic owner at a time: a prior runPipeline's finally may have restarted the wake listener,
     // and both loops would catch the same utterance and each run the pipeline.
     this.stopWakeInternal();
     this.closeMic();
     this.cancelled = false;
 
-    let ctx: RecordingContext;
-    try { ctx = await this.openMic(); }
+    let opened: RecordingContext | null;
+    try { opened = await this.openMic(); }
     catch (err) { this.emitMicError(err); return null; }
+    if (!opened) return null;
+    const ctx = opened;
 
     const vad = createVadState();
     const td = new Float32Array(ctx.analyser.fftSize);
@@ -337,10 +340,22 @@ export class WebVoiceBackend implements VoiceBackend {
   // Private -- mic management
   // ════════════════════════════════════════════════════════════════
 
-  private async openMic(): Promise<RecordingContext> {
+  /** Null when the recording was given up while the browser was still granting the microphone. */
+  private async openMic(): Promise<RecordingContext | null> {
     const stream = await navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS);
+    // `closeMic` ran before there was a stream to close, so it is closed here.
+    const givenUp = () => {
+      if (!this.destroyed && !this.cancelled) return false;
+      stream.getTracks().forEach((t) => t.stop());
+      return true;
+    };
+    if (givenUp()) return null;
     const audioContext = new AudioContext();
     if (audioContext.state === "suspended") await audioContext.resume();
+    if (givenUp()) {
+      void audioContext.close().catch(() => {});
+      return null;
+    }
     const source = audioContext.createMediaStreamSource(stream);
     const analyser = audioContext.createAnalyser();
     analyser.fftSize = 2048;
