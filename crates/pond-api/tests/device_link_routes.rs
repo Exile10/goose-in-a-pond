@@ -22,7 +22,7 @@ use tower::ServiceExt;
 const PIN: &str = "246810";
 const WRONG: &str = "135790";
 
-/// Jerry, the main member; Arlene, a member; Ada, a guest. Jerry and Arlene each have a phone.
+/// Jerry, the main member; Halima, a member; Ada, a guest. Jerry and Halima each have a phone.
 struct Home {
     /// Peers on the pond's own loopback, which the LAN rule admits.
     router: axum::Router,
@@ -32,35 +32,35 @@ struct Home {
     handshake: Arc<SqliteHandshakeAdapter>,
     notices: Arc<MockMemberNotifier>,
     jerry: String,
-    arlene: String,
+    halima: String,
     ada: String,
     jerry_phone: String,
-    arlene_phone: String,
+    halima_phone: String,
     _dir: tempfile::TempDir,
 }
 
 /// `peer` is the last octet of this home's own loopback address: the pairing limiter counts per
 /// address for the whole test process.
 async fn home(peer: u8) -> Home {
-    home_where_arlene_hears_on(peer, "arlene-phone").await
+    home_where_halima_hears_on(peer, "halima-phone").await
 }
 
-/// As [`home`], with Arlene's notices queued for the device `hears_on`.
-async fn home_where_arlene_hears_on(peer: u8, hears_on: &str) -> Home {
+/// As [`home`], with Halima's notices queued for the device `hears_on`.
+async fn home_where_halima_hears_on(peer: u8, hears_on: &str) -> Home {
     let TestState {
         mut state,
         handshake,
         dir,
     } = app_state().await;
     let mut ids = Vec::new();
-    for name in ["Jerry", "Arlene", "Ada"] {
+    for name in ["Jerry", "Halima", "Ada"] {
         let member = CreateProfileRequest {
             display_name: name.into(),
             avatar_emoji: "duck".into(),
         };
         ids.push(state.profile_repo.create(member).await.unwrap().id);
     }
-    let [jerry, arlene, ada]: [String; 3] = ids.try_into().unwrap();
+    let [jerry, halima, ada]: [String; 3] = ids.try_into().unwrap();
     state
         .profile_repo
         .set_role(&ada, Role::Guest, None)
@@ -69,7 +69,7 @@ async fn home_where_arlene_hears_on(peer: u8, hears_on: &str) -> Home {
     let notices = Arc::new(
         MockMemberNotifier::new()
             .with_devices(&jerry, &["jerry-phone"])
-            .with_devices(&arlene, &[hears_on]),
+            .with_devices(&halima, &[hears_on]),
     );
     state.member_notifier = Some(notices.clone());
     let state = Arc::new(state);
@@ -81,7 +81,7 @@ async fn home_where_arlene_hears_on(peer: u8, hears_on: &str) -> Home {
     let router = from([127, 0, 0, peer]);
     // The first member's phone to pair takes the main member's seat.
     let jerry_phone = phone(&router, &handshake, "jerry-phone", &jerry).await;
-    let arlene_phone = phone(&router, &handshake, "arlene-phone", &arlene).await;
+    let halima_phone = phone(&router, &handshake, "halima-phone", &halima).await;
     Home {
         away: from([203, 0, 113, 9]),
         router,
@@ -89,10 +89,10 @@ async fn home_where_arlene_hears_on(peer: u8, hears_on: &str) -> Home {
         handshake,
         notices,
         jerry,
-        arlene,
+        halima,
         ada,
         jerry_phone,
-        arlene_phone,
+        halima_phone,
         _dir: dir,
     }
 }
@@ -256,27 +256,27 @@ async fn by_pin_from(
 async fn a_request_tells_the_member_and_the_main_member_and_says_who_heard() {
     let home = home(11).await;
     let dash = home.dashboard("dash", None).await;
-    let (status, asked) = home.ask(&dash, &home.arlene).await;
+    let (status, asked) = home.ask(&dash, &home.halima).await;
     assert_eq!(status, StatusCode::OK, "{asked}");
     assert_eq!(
         asked["told"],
         json!([
-            {"profile_id": home.arlene, "name": "Arlene", "delivery": "reached"},
+            {"profile_id": home.halima, "name": "Halima", "delivery": "reached"},
             {"profile_id": home.jerry, "name": "Jerry", "delivery": "reached"},
         ]),
     );
     let sent = home.notices.sent();
     let to: Vec<_> = sent.iter().map(|(who, _)| who.as_str()).collect();
-    assert_eq!(to, [home.arlene.as_str(), home.jerry.as_str()]);
+    assert_eq!(to, [home.halima.as_str(), home.jerry.as_str()]);
     assert_eq!(sent[0].1.title, "A dashboard asks to be yours");
-    assert_eq!(sent[1].1.title, "A dashboard asks to be Arlene's");
+    assert_eq!(sent[1].1.title, "A dashboard asks to be Halima's");
     for (_, notice) in &sent {
         let data = notice.data.as_ref().unwrap();
         assert_eq!(data["request_id"], asked["request_id"]);
         assert_eq!(data["open"], "devices");
     }
     let waiting = home.status(&dash).await;
-    assert_eq!(waiting["pending"]["name"], "Arlene", "{waiting}");
+    assert_eq!(waiting["pending"]["name"], "Halima", "{waiting}");
     assert_eq!(
         waiting["main_member"],
         json!({"id": home.jerry, "name": "Jerry"})
@@ -297,12 +297,12 @@ async fn the_main_member_asked_for_themselves_gets_one_notice() {
 
 #[tokio::test]
 async fn a_member_with_only_an_old_dashboard_is_not_said_to_have_been_told_on_a_phone() {
-    let home = home_where_arlene_hears_on(13, "old-dash").await;
-    home.dashboard("old-dash", Some(&home.arlene)).await;
+    let home = home_where_halima_hears_on(13, "old-dash").await;
+    home.dashboard("old-dash", Some(&home.halima)).await;
     let registry = &home.state.device_registry;
-    registry.unregister("arlene-phone").await.unwrap();
+    registry.unregister("halima-phone").await.unwrap();
     let dash = home.dashboard("dash", None).await;
-    let (status, asked) = home.ask(&dash, &home.arlene).await;
+    let (status, asked) = home.ask(&dash, &home.halima).await;
     assert_eq!(status, StatusCode::OK, "{asked}");
     assert_eq!(asked["told"][0]["delivery"], "no_phone", "{asked}");
     assert_eq!(asked["told"][1]["delivery"], "reached", "{asked}");
@@ -310,15 +310,15 @@ async fn a_member_with_only_an_old_dashboard_is_not_said_to_have_been_told_on_a_
 
 #[tokio::test]
 async fn a_phone_the_notice_did_not_get_to_is_not_said_to_be_missing() {
-    // Arlene has a phone; only her old dashboard's copy of the notice was queued.
-    let home = home_where_arlene_hears_on(20, "old-dash").await;
-    home.dashboard("old-dash", Some(&home.arlene)).await;
+    // Halima has a phone; only her old dashboard's copy of the notice was queued.
+    let home = home_where_halima_hears_on(20, "old-dash").await;
+    home.dashboard("old-dash", Some(&home.halima)).await;
     let dash = home.dashboard("dash", None).await;
-    let (status, asked) = home.ask(&dash, &home.arlene).await;
+    let (status, asked) = home.ask(&dash, &home.halima).await;
     assert_eq!(status, StatusCode::OK, "{asked}");
     assert_eq!(asked["told"][0]["delivery"], "failed", "{asked}");
     let (status, body) = home
-        .answer(&home.arlene_phone, &asked["request_id"], "approve")
+        .answer(&home.halima_phone, &asked["request_id"], "approve")
         .await;
     assert_eq!(status, StatusCode::OK, "she can still accept on it: {body}");
 }
@@ -327,19 +327,19 @@ async fn a_phone_the_notice_did_not_get_to_is_not_said_to_be_missing() {
 async fn either_of_the_two_may_answer() {
     let home = home(14).await;
     let dash = home.dashboard("dash", None).await;
-    let (_, asked) = home.ask(&dash, &home.arlene).await;
+    let (_, asked) = home.ask(&dash, &home.halima).await;
     let (status, body) = home
-        .answer(&home.arlene_phone, &asked["request_id"], "decline")
+        .answer(&home.halima_phone, &asked["request_id"], "decline")
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(home.status(&dash).await["linked_to"].is_null());
 
-    let (_, asked) = home.ask(&dash, &home.arlene).await;
+    let (_, asked) = home.ask(&dash, &home.halima).await;
     let (status, body) = home
         .answer(&home.jerry_phone, &asked["request_id"], "approve")
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(home.status(&dash).await["linked_to"]["id"], home.arlene);
+    assert_eq!(home.status(&dash).await["linked_to"]["id"], home.halima);
 }
 
 #[tokio::test]
@@ -347,22 +347,22 @@ async fn the_recovery_pin_links_the_dashboard_as_an_approval_does() {
     let home = home(15).await;
     home.set_pin().await;
     // Paired and never seen since: what an approval retires.
-    home.dashboard("old-dash", Some(&home.arlene)).await;
+    home.dashboard("old-dash", Some(&home.halima)).await;
     sqlx::query("UPDATE devices SET last_seen = '2026-01-01T00:00:00Z' WHERE id = 'old-dash'")
         .execute(&home.state.db.system)
         .await
         .unwrap();
     let dash = home.dashboard("dash", None).await;
-    // Waiting on Jerry when the person decides it is Arlene's after all.
+    // Waiting on Jerry when the person decides it is Halima's after all.
     let (_, waiting) = home.ask(&dash, &home.jerry).await;
     assert_eq!(home.status(&dash).await["has_recovery_pin"], true);
 
-    let (status, _, linked) = home.by_pin(&dash, &home.arlene, PIN).await;
+    let (status, _, linked) = home.by_pin(&dash, &home.halima, PIN).await;
     assert_eq!(status, StatusCode::OK, "{linked}");
     assert_eq!(linked["approved"], true, "{linked}");
     assert_eq!(linked["retired"], json!(["old-dash"]), "{linked}");
     let now = home.status(&dash).await;
-    assert_eq!(now["linked_to"]["id"], home.arlene, "{now}");
+    assert_eq!(now["linked_to"]["id"], home.halima, "{now}");
     assert!(now["pending"].is_null(), "{now}");
     let (status, _) = home
         .answer(&home.jerry_phone, &waiting["request_id"], "approve")
@@ -373,14 +373,14 @@ async fn the_recovery_pin_links_the_dashboard_as_an_approval_does() {
     let [_, (first, hers), (second, his)] = sent.as_slice() else {
         panic!("the request's notice, then one each for the link: {sent:?}");
     };
-    assert_eq!(first, &home.arlene, "her conversations can be read there");
+    assert_eq!(first, &home.halima, "her conversations can be read there");
     assert!(
         hers.body.contains("your conversations") && hers.body.contains("ask Jerry"),
         "{}",
         hers.body
     );
     assert_eq!(second, &home.jerry, "the PIN spoke for the main member");
-    assert!(his.body.contains("Arlene's conversations"), "{}", his.body);
+    assert!(his.body.contains("Halima's conversations"), "{}", his.body);
     for notice in [hers, his] {
         assert_eq!(notice.title, "A dashboard was linked with the recovery PIN");
     }
@@ -407,10 +407,10 @@ async fn the_main_member_linked_by_pin_is_told_once() {
 async fn a_yes_for_a_dashboard_that_became_somebodys_changes_nothing() {
     let home = home(22).await;
     let dash = home.dashboard("dash", None).await;
-    let (_, asked) = home.ask(&dash, &home.arlene).await;
+    let (_, asked) = home.ask(&dash, &home.halima).await;
     home.belongs_to(Some(&home.jerry)).await;
     let (status, body) = home
-        .answer(&home.arlene_phone, &asked["request_id"], "approve")
+        .answer(&home.halima_phone, &asked["request_id"], "approve")
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "already_linked");
@@ -426,14 +426,14 @@ async fn a_pin_and_a_phones_yes_at_once_link_the_dashboard_once() {
     let dash = home.dashboard("dash", None).await;
     for _ in 0..4 {
         home.belongs_to(None).await;
-        let (_, asked) = home.ask(&dash, &home.arlene).await;
+        let (_, asked) = home.ask(&dash, &home.halima).await;
         let ((pin, _, by_pin), (phone, by_phone)) = tokio::join!(
             home.by_pin(&dash, &home.jerry, PIN),
-            home.answer(&home.arlene_phone, &asked["request_id"], "approve"),
+            home.answer(&home.halima_phone, &asked["request_id"], "approve"),
         );
         let owner = match (pin, phone) {
             (StatusCode::OK, StatusCode::NOT_FOUND) => &home.jerry,
-            (StatusCode::CONFLICT, StatusCode::OK) => &home.arlene,
+            (StatusCode::CONFLICT, StatusCode::OK) => &home.halima,
             _ => panic!("one of them links it: {pin} {by_pin}, {phone} {by_phone}"),
         };
         assert_eq!(&home.status(&dash).await["linked_to"]["id"], owner);
@@ -448,7 +448,7 @@ async fn an_approved_request_never_reads_as_declined() {
     let dash = home.dashboard("dash", None).await;
     for _ in 0..12 {
         home.belongs_to(None).await;
-        let (_, asked) = home.ask(&dash, &home.arlene).await;
+        let (_, asked) = home.ask(&dash, &home.halima).await;
         let watch = async {
             for _ in 0..200 {
                 let now = home.status(&dash).await;
@@ -461,7 +461,7 @@ async fn an_approved_request_never_reads_as_declined() {
             panic!("the approval never showed");
         };
         let ((status, body), ()) = tokio::join!(
-            home.answer(&home.arlene_phone, &asked["request_id"], "approve"),
+            home.answer(&home.halima_phone, &asked["request_id"], "approve"),
             watch,
         );
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -491,11 +491,11 @@ async fn a_wrong_pin_counts_against_the_same_limit_as_pairing() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["tries_left"], 4, "{body}");
     for left in [3, 2, 1] {
-        let (status, _, body) = home.by_pin(&dash, &home.arlene, WRONG).await;
+        let (status, _, body) = home.by_pin(&dash, &home.halima, WRONG).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body, json!({"error": "wrong_pin", "tries_left": left}));
     }
-    let (status, headers, body) = home.by_pin(&dash, &home.arlene, WRONG).await;
+    let (status, headers, body) = home.by_pin(&dash, &home.halima, WRONG).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert_eq!(body["error"], "pin_cooling", "{body}");
     let wait = body["retry_after_secs"].as_i64().unwrap();
@@ -505,7 +505,7 @@ async fn a_wrong_pin_counts_against_the_same_limit_as_pairing() {
     // Cooling holds both, even for the right PIN.
     let (status, _, body) = pairing(PIN).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-    let (status, _, body) = home.by_pin(&dash, &home.arlene, PIN).await;
+    let (status, _, body) = home.by_pin(&dash, &home.halima, PIN).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert!(home.status(&dash).await["linked_to"].is_null());
 }
@@ -515,7 +515,7 @@ async fn the_pin_links_only_what_an_approval_could_and_a_refusal_spends_no_try()
     let home = home(17).await;
     home.set_pin().await;
     let dash = home.dashboard("dash", None).await;
-    let owned = home.dashboard("arlenes-dash", Some(&home.arlene)).await;
+    let owned = home.dashboard("halimas-dash", Some(&home.halima)).await;
     for (what, token, member, status, error) in [
         (
             "a guest",
@@ -533,7 +533,7 @@ async fn the_pin_links_only_what_an_approval_could_and_a_refusal_spends_no_try()
         ),
         (
             "a phone",
-            &home.arlene_phone,
+            &home.halima_phone,
             &home.jerry,
             StatusCode::CONFLICT,
             "not_a_dashboard",
@@ -545,11 +545,11 @@ async fn the_pin_links_only_what_an_approval_could_and_a_refusal_spends_no_try()
         let (got, _, body) = home.by_pin(token, member, WRONG).await;
         assert_eq!(got, status, "{what}, with a wrong PIN: {body}");
     }
-    let (status, _, body) = by_pin_from(&home.away, &dash, &home.arlene, PIN).await;
+    let (status, _, body) = by_pin_from(&home.away, &dash, &home.halima, PIN).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"], "pairing_requires_lan");
 
-    let (_, _, body) = home.by_pin(&dash, &home.arlene, WRONG).await;
+    let (_, _, body) = home.by_pin(&dash, &home.halima, WRONG).await;
     assert_eq!(
         body["tries_left"], 4,
         "nothing before this cost a try: {body}"
@@ -560,7 +560,7 @@ async fn the_pin_links_only_what_an_approval_could_and_a_refusal_spends_no_try()
 async fn with_no_pin_or_nobody_for_it_to_speak_for_the_dashboard_is_told_so() {
     let home = home(18).await;
     let dash = home.dashboard("dash", None).await;
-    let (status, _, body) = home.by_pin(&dash, &home.arlene, PIN).await;
+    let (status, _, body) = home.by_pin(&dash, &home.halima, PIN).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "no_recovery_pin");
 
@@ -572,20 +572,20 @@ async fn with_no_pin_or_nobody_for_it_to_speak_for_the_dashboard_is_told_so() {
         .execute(&home.state.db.system)
         .await
         .unwrap();
-    let (status, _, body) = home.by_pin(&dash, &home.arlene, PIN).await;
+    let (status, _, body) = home.by_pin(&dash, &home.halima, PIN).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "no_main_member");
     home.handshake
         .set_pairing_owner(&home.jerry, true)
         .await
         .unwrap();
-    let (status, _, body) = home.by_pin(&dash, &home.arlene, PIN).await;
+    let (status, _, body) = home.by_pin(&dash, &home.halima, PIN).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let owner = SqliteDeviceAttribution::new(home.state.db.system.clone())
         .device_profile("dash")
         .await
         .unwrap();
-    assert_eq!(owner.as_deref(), Some(home.arlene.as_str()));
+    assert_eq!(owner.as_deref(), Some(home.halima.as_str()));
 }
 
 /// Everything logged on this thread, fields included.
@@ -616,8 +616,8 @@ async fn the_pin_is_neither_logged_nor_echoed() {
         .with_ansi(false)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    let (_, _, refused) = home.by_pin(&dash, &home.arlene, WRONG).await;
-    let (status, _, linked) = home.by_pin(&dash, &home.arlene, PIN).await;
+    let (_, _, refused) = home.by_pin(&dash, &home.halima, WRONG).await;
+    let (status, _, linked) = home.by_pin(&dash, &home.halima, PIN).await;
     assert_eq!(status, StatusCode::OK, "{linked}");
     let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     for pin in [PIN, WRONG] {
