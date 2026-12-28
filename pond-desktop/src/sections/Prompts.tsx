@@ -5,7 +5,7 @@ import { api } from "../api/PondApiClient";
 import { PageHeader, ErrorBanner, SkeletonList } from "../components/shared";
 import { promptTemplateIsKept, promptTemplateIsOutdated } from "../api/types";
 import type { PromptTemplate } from "../api/types";
-import { useViewer } from "../hooks/useViewer";
+import { forThisViewer, useViewerTurn } from "../hooks/useViewer";
 import i18n from "../i18n";
 
 // ── Preset metadata ───────────────────────────────────────────
@@ -52,11 +52,7 @@ const TEMPLATE_VARS = [
 ];
 
 export function Prompts() {
-  const { turn } = useViewer();
-  return <PromptsPage key={turn} />;
-}
-
-function PromptsPage() {
+  const turn = useViewerTurn();
   const [prompts, setPrompts]     = useState<PromptTemplate[]>([]);
   const [active, setActive]       = useState<string>("balanced");
   const [bodies, setBodies]       = useState<Record<string, string>>({});
@@ -66,45 +62,28 @@ function PromptsPage() {
   const [resetting, setResetting] = useState(false);
   const [error, setError]         = useState<string | null>(null);
 
-  useEffect(() => {
-    api
-      .listPrompts()
+  // Read again for another viewer, not for each letter typed.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { reload(); }, [turn]);
+
+  /** Keeps what is being written, but not over a text that has changed or was kept back until now. */
+  function reload() {
+    setError(null);
+    setLoading(true);
+    forThisViewer(api.listPrompts())
       .then((list) => {
         const arr = Array.isArray(list) ? list : [];
         setPrompts(arr);
-
         const bodyMap: Record<string, string> = {};
         const origMap: Record<string, string> = {};
         for (const p of arr) {
-          bodyMap[p.name] = p.content;
+          bodyMap[p.name] = originals[p.name] === p.content ? bodies[p.name] : p.content;
           origMap[p.name] = p.content;
         }
         setBodies(bodyMap);
         setOriginals(origMap);
-
-        const firstPreset = PRESET_KEYS.find((k) => arr.some((p) => p.name === k));
-        if (firstPreset) setActive(firstPreset);
-        else if (arr.length) setActive(arr[0].name);
-      })
-      .catch((e) => setError(String(e)))
-      .finally(() => setLoading(false));
-  }, []);
-
-  function reload() {
-    setError(null);
-    setLoading(true);
-    api.listPrompts()
-      .then((list) => {
-        const arr = Array.isArray(list) ? list : [];
-        setPrompts(arr);
-        const bodyMap: Record<string, string> = {};
-        const origMap: Record<string, string> = {};
-        for (const p of arr) { bodyMap[p.name] = p.content; origMap[p.name] = p.content; }
-        setBodies(bodyMap);
-        setOriginals(origMap);
-        const firstPreset = PRESET_KEYS.find((k) => arr.some((p) => p.name === k));
-        if (firstPreset) setActive(firstPreset);
-        else if (arr.length) setActive(arr[0].name);
+        const first = PRESET_KEYS.find((k) => arr.some((p) => p.name === k)) ?? arr[0]?.name;
+        if (first) setActive((open) => (arr.some((p) => p.name === open) ? open : first));
       })
       .catch((e) => setError(String(e)))
       .finally(() => setLoading(false));

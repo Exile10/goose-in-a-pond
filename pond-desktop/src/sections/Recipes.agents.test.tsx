@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor, within, cleanup } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within, cleanup } from "@testing-library/react";
 import { api } from "../api/PondApiClient";
+import { __resetViewerForTests } from "../hooks/useViewer";
 import { ApiError, type AgentRecipe, type AgentSuggestion, type RecipeValidation } from "../api/types";
 import { clearOpenAgent, peekOpenAgent, requestOpenAgent } from "../agents/openAgent";
 import { agentRow, readyReport, reportOf } from "../agents/prefillFixtures";
@@ -92,6 +93,7 @@ const MORNING_COPY: AgentRecipe = {
 };
 
 beforeEach(() => {
+  __resetViewerForTests();
   vi.resetAllMocks();
   clearOpenAgent();
   vi.mocked(api.listRecipes).mockResolvedValue([GREETER, DAILY]);
@@ -336,6 +338,20 @@ describe("start-up copies on the Recipes screen", () => {
   });
 });
 
+it("leaves a new recipe being written alone when a slow save of another ends", async () => {
+  let end: (saved: AgentRecipe) => void = () => {};
+  vi.mocked(api.updateRecipe).mockReturnValue(new Promise((resolve) => { end = resolve; }));
+  render(<Recipes />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Daily summary" }));
+  fireEvent.click(screen.getByRole("button", { name: /Update recipe/ }));
+  expect(api.updateRecipe).toHaveBeenCalled();
+  fireEvent.click(screen.getAllByRole("button", { name: "Cancel" })[0]);
+  fireEvent.click(screen.getByRole("button", { name: /Add Recipe/ }));
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Rubbish" } });
+  await act(async () => end(DAILY));
+  expect(screen.getByLabelText<HTMLInputElement>("Title").value).toBe("Rubbish");
+});
+
 describe("what the pond keeps back from a visitor", () => {
   const agentsKept = "Not shown on this device: any agents other people here made";
   const recipesKept = "Not shown on this device: any recipes other people here made";
@@ -359,19 +375,6 @@ describe("what the pond keeps back from a visitor", () => {
     render(<Recipes />);
     expect(await screen.findByText(agentsKept)).toBeTruthy();
     expect(screen.getByRole("article", { name: "Greeter" })).toBeTruthy();
-  });
-
-  it("goes with the rest of the list once the browser is a member's", async () => {
-    vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "guest" });
-    vi.mocked(api.listRecipes).mockResolvedValue([]);
-    render(<Recipes />);
-    await screen.findByText(agentsKept);
-
-    vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "member" });
-    vi.mocked(api.listRecipes).mockResolvedValue([GREETER]);
-    fireEvent.focus(window);
-    expect(await screen.findByRole("article", { name: "Greeter" })).toBeTruthy();
-    expect(screen.queryByText(agentsKept)).toBeNull();
   });
 
   it("is nothing for the household, whose empty list is empty", async () => {

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { api } from "../api/PondApiClient";
 import type { DeviceSelf, PromptTemplate } from "../api/types";
+import { __resetViewerForTests } from "../hooks/useViewer";
 import { PromptsDetail } from "../hub/views/settings/Prompts";
 import { Prompts } from "./Prompts";
 
@@ -20,6 +21,7 @@ function answer(role: DeviceSelf["role"], prompts: PromptTemplate[]) {
 }
 
 beforeEach(() => {
+  __resetViewerForTests();
   vi.restoreAllMocks();
   vi.spyOn(api, "getSettings").mockResolvedValue({ prompt_style: "balanced" } as never);
 });
@@ -63,20 +65,4 @@ describe.each([
     expect(screen.queryByText(NOT_SHOWN)).toBeNull();
   });
 
-  it("reads the texts again and drops the draft once the browser is a member's", async () => {
-    answer("guest", TO_A_VISITOR);
-    await show();
-    pick(shipped);
-    fireEvent.change(screen.getByLabelText(editor), { target: { value: "A guest's draft." } });
-
-    answer("member", [EDITED, { ...SHIPPED, content: "Be brief with Gran." }, OWN]);
-    await act(async () => {
-      window.dispatchEvent(new Event("focus"));
-    });
-    await screen.findByRole(role, { name: own });
-    expect(text()).toBe("Call Gran at six.");
-    pick(shipped);
-    expect(text()).toBe("Be brief with Gran.");
-    expect(screen.queryByText("Unsaved")).toBeNull();
-  });
 });

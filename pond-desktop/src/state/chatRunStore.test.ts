@@ -257,6 +257,26 @@ describe("a turn waiting on its questions", () => {
     await held.end();
   });
 
+  it.each(["found open", "found closed", "not found out"])("queues nothing once a new chat was started, with the questions %s", async (how) => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const held = deferredStream();
+    vi.mocked(api.chatStream).mockReturnValueOnce(held.gen as never);
+    let settle: () => void = () => {};
+    vi.mocked(api.listQuestionBatches).mockReturnValue(new Promise((resolve, reject) => {
+      settle = () => (how === "not found out" ? reject(new Error("offline")) : resolve((how === "found open" ? OPEN : []) as never));
+    }));
+    sendTurn({ text: "plan a trip" });
+    await held.push({ type: "run_started", run_id: "r-1", session_id: "s-1", epoch: "e" } as ChatEvent);
+    await held.push(ASK);
+    sendTurn({ text: "my clinic is on Monday" });
+    resetConversation();
+    settle();
+    await flush();
+    expect(getChatRun().queued).toEqual([]);
+    expect(api.chatStream).toHaveBeenCalledTimes(1);
+    await held.end();
+  });
+
   it("drops the bubbles of a send the pond read as an answer", async () => {
     vi.mocked(api.chatStream).mockReturnValue(
       stream([

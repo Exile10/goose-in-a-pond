@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SuggestionQueue } from "./SuggestionQueue";
 import { api } from "../../api/PondApiClient";
+import { __resetViewerForTests, readViewer } from "../../hooks/useViewer";
 import type { Proposal, Suggestion } from "../../api/types";
 
 vi.mock("../../api/PondApiClient", () => ({
@@ -9,6 +10,7 @@ vi.mock("../../api/PondApiClient", () => ({
     listProposals: vi.fn(),
     decideProposal: vi.fn(),
     listSuggestions: vi.fn(),
+    deviceSelf: vi.fn(),
   },
 }));
 
@@ -25,6 +27,13 @@ function proposal(summary: string): Proposal {
     proposed_action: { type: "agent_prompt", prompt: summary },
     trigger: { kind: "sensor", source_id: "s1", signal: "idle", observed_at: "2026-09-15T07:59:00Z" },
   };
+}
+
+/** The pond first says who is looking, so all is read again. */
+async function learnWho() {
+  vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "member" });
+  await act(readViewer);
+  await act(async () => {});
 }
 
 const QUEUE = ["AAA", "BBB", "CCC", "DDD"].map(proposal);
@@ -301,5 +310,28 @@ describe("SuggestionQueue offers", () => {
 
     await waitFor(() => expect(vi.mocked(api.listSuggestions)).toHaveBeenCalled());
     expect(document.querySelector(".sq__error")).toBeNull();
+  });
+});
+
+describe("read again once the pond says who is looking", () => {
+  beforeEach(async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    __resetViewerForTests();
+    vi.mocked(api.deviceSelf).mockRejectedValue(new Error("offline"));
+    await readViewer();
+  });
+
+  it.each(["answers", "fails"])("keeps the list and the card that are open when the read %s", async (how) => {
+    render(<SuggestionQueue sessionId="s-1" />);
+    await waitFor(() => expect(openCard()).toBe("AAA"));
+    fireEvent.click(screen.getByText("BBB"));
+    fireEvent.click(screen.getByText(/more suggestions/));
+    expect(markedRow()).toBe("BBB");
+    if (how === "answers") vi.mocked(api.listProposals).mockResolvedValue({ proposals: [...QUEUE, proposal("EEE")], profile_id: null });
+    else vi.mocked(api.listProposals).mockRejectedValue(new Error("offline"));
+    await learnWho();
+    expect(api.listProposals).toHaveBeenCalledTimes(2);
+    expect(markedRow()).toBe("BBB");
+    expect(document.querySelectorAll(".sq__panel .sq__row")).toHaveLength(how === "answers" ? 5 : 4);
   });
 });

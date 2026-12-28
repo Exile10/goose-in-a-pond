@@ -185,6 +185,15 @@ describe("a pond with no weather in it", () => {
     expect(noWeatherLine(at(3))).toBe("The house is quiet, Jerry.");
   });
 
+  it("greets without a name when the pond gave none", () => {
+    const nameless = (weather: WeatherData, now: Date) => homeLine({ user: "", devices: [], weather, now });
+    expect(nameless(nothing, at(9))).toBe("Good morning.");
+    expect(nameless(nothing, at(14))).toBe("Good afternoon.");
+    expect(nameless(nothing, at(21))).toBe("Good evening.");
+    expect(nameless(nothing, at(3))).toBe("The house is quiet.");
+    expect(nameless({ ...nothing, cond: "Clear", temp: 12 }, at(3))).toBe("It is 12°C out. The house is quiet.");
+  });
+
   /** Control for the guard: keyed on `icon` alone, this fails while the test above still passes. */
   it("says nothing about a sky that sent an icon and no words", () => {
     const iconOnly: WeatherData = { ...nothing, icon: "partly-cloudy-day" };

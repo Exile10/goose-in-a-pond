@@ -19,6 +19,7 @@ vi.mock("../../../state/useAppContext", () => ({
 
 import { AccountDetail } from "./Account";
 import { api } from "../../../api/PondApiClient";
+import { __resetViewerForTests } from "../../../hooks/useViewer";
 import type { DeviceSelf } from "../../../api/types";
 
 async function renderScreen() {
@@ -32,6 +33,7 @@ function linkedAs(role: DeviceSelf["role"]) {
 
 afterEach(cleanup);
 beforeEach(() => {
+  __resetViewerForTests();
   vi.clearAllMocks();
   vi.mocked(api.getSettings).mockResolvedValue({} as never);
   vi.mocked(api.listDevices).mockResolvedValue([]);
@@ -78,7 +80,7 @@ describe("Account settings, the main member's name", () => {
     expect(screen.queryByText(NOT_SHOWN)).toBeNull();
   });
 
-  it("cannot be written over while the Pond has not said who this is, and is read again once it has", async () => {
+  it("cannot be written over while the Pond has not said who this is, and is shown once it has", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.mocked(api.deviceSelf).mockRejectedValue(new Error("offline"));
     vi.mocked(api.getSettings).mockResolvedValue({ user_name: "" } as never);
@@ -93,5 +95,70 @@ describe("Account settings, the main member's name", () => {
     });
     expect(screen.getByTestId("acct-hero-name").textContent).toBe("Liz");
     expect(nameRow()).toBeTruthy();
+  });
+});
+
+describe("Account settings, the home's name and time zone", () => {
+  const homeRow = () => screen.queryByRole("button", { name: /^Home name/ });
+  const zone = () => screen.queryByTestId<HTMLSelectElement>("acct-timezone-select");
+
+  it("cannot be changed before they are read", async () => {
+    let answer: (settings: unknown) => void = () => {};
+    vi.mocked(api.getSettings).mockReturnValue(new Promise((resolve) => { answer = resolve; }) as never);
+    await renderScreen();
+    expect(homeRow()).toBeNull();
+    expect(zone()).toBeNull();
+
+    await act(async () => answer({ home_name: "The Beach House", timezone: "Africa/Nairobi" }));
+    fireEvent.click(homeRow()!);
+    expect(screen.getByTestId<HTMLInputElement>("acct-home-input").value).toBe("The Beach House");
+    expect(zone()!.value).toBe("Africa/Nairobi");
+  });
+
+  describe("once read, when the Pond could not say at first who this is", () => {
+    const learn = async () => {
+      linkedAs("member");
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+    };
+    beforeEach(() => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.mocked(api.deviceSelf).mockRejectedValue(new Error("offline"));
+    });
+
+    it("keep the draft and the list open while all is read again, also when that fails", async () => {
+      vi.mocked(api.getSettings).mockResolvedValue({ home_name: "The Beach House", timezone: "Africa/Nairobi" } as never);
+      await renderScreen();
+      fireEvent.click(homeRow()!);
+      const box = screen.getByTestId<HTMLInputElement>("acct-home-input");
+      fireEvent.change(box, { target: { value: "The Pond" } });
+      const list = zone();
+      vi.mocked(api.getSettings).mockClear().mockRejectedValue(new Error("offline"));
+      await learn();
+      expect(api.getSettings).toHaveBeenCalled();
+      expect(screen.getByTestId("acct-home-input")).toBe(box);
+      expect(box.value).toBe("The Pond");
+      expect(zone()).toBe(list);
+    });
+
+    it("still cannot be changed if they were not among what was read", async () => {
+      vi.mocked(api.getSettings).mockResolvedValue({ user_name: "Liz" } as never);
+      await renderScreen();
+      expect(homeRow()).toBeTruthy();
+      vi.mocked(api.getSettings).mockRejectedValue(new Error("offline"));
+      await learn();
+      expect(homeRow()).toBeNull();
+      expect(zone()).toBeNull();
+    });
+  });
+
+  it("cannot be changed when they could not be read", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(api.getSettings).mockRejectedValue(new Error("offline"));
+    await renderScreen();
+    expect(screen.getAllByText(/^Could not check/).length).toBeGreaterThanOrEqual(3);
+    expect(homeRow()).toBeNull();
+    expect(zone()).toBeNull();
   });
 });

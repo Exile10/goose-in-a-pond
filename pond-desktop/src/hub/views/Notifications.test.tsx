@@ -1,7 +1,7 @@
 // The feed holds real schedule runs and the Pond's household notices: no fixtures, so its count
 // matches the bell's badge.
 
-import { render, screen, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it, beforeEach, onTestFinished, vi } from "vitest";
 import "../../i18n";
 import type { HouseholdNotice, ScheduleRunNotification } from "../../api/types";
@@ -15,6 +15,7 @@ const appState = {
 };
 const dispatch = vi.fn();
 const markNotificationsRead = vi.fn();
+const deviceSelf = vi.fn();
 
 vi.mock("../../state/useAppContext", () => ({
   useAppState: () => appState,
@@ -22,12 +23,16 @@ vi.mock("../../state/useAppContext", () => ({
 }));
 
 vi.mock("../../api/PondApiClient", () => ({
-  api: { markNotificationsRead: (ids: string[]) => markNotificationsRead(ids) },
+  api: {
+    markNotificationsRead: (ids: string[]) => markNotificationsRead(ids),
+    deviceSelf: () => deviceSelf(),
+  },
 }));
 
 vi.mock("../../components/ReliabilityCard", () => ({ ReliabilityCard: () => null }));
 
 import { NotificationsView } from "./Notifications";
+import { __resetViewerForTests } from "../../hooks/useViewer";
 
 function notice(over: Partial<HouseholdNotice> = {}): HouseholdNotice {
   return {
@@ -58,21 +63,54 @@ function run(over: Partial<ScheduleRunNotification> = {}): ScheduleRunNotificati
 }
 
 beforeEach(() => {
+  __resetViewerForTests();
   cleanup();
   appState.serverOnline = true;
   appState.scheduleRuns = [];
   appState.householdNotices = [];
   appState.noticeFeedFailed = false;
   dispatch.mockReset();
+  deviceSelf.mockReset();
+  deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: "owner" });
   markNotificationsRead.mockReset();
   markNotificationsRead.mockResolvedValue({ marked: 0 });
 });
 
 describe("what the feed will not remember", () => {
-  it("shows the empty state on a pond that has raised nothing", () => {
+  it("shows the empty state on a pond that has raised nothing", async () => {
     render(<NotificationsView />);
-    expect(screen.getByText("Nothing here yet")).toBeTruthy();
+    expect(await screen.findByText("Nothing here yet")).toBeTruthy();
     expect(screen.getByText("You're all caught up")).toBeTruthy();
+  });
+
+  it("says neither that all is read nor that there is nothing until it knows who is looking", async () => {
+    let answer: (self: unknown) => void = () => {};
+    deviceSelf.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    render(<NotificationsView />);
+    expect(screen.queryByText("Nothing here yet")).toBeNull();
+    expect(screen.queryByText("You're all caught up")).toBeNull();
+    expect(screen.getByText(/^Checking what this device may be shown/)).toBeTruthy();
+
+    await act(async () => answer({ device_id: "d1", profile: null, role: "member" }));
+    expect(screen.getByText("Nothing here yet")).toBeTruthy();
+    expect(screen.queryByText(/^Checking/)).toBeNull();
+  });
+
+  it("tells a visitor the household's notices are not shown, never that there are none", async () => {
+    const NOT_SHOWN = "Not shown on this device: any notices meant for the household";
+    deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: "guest" });
+    render(<NotificationsView />);
+    expect(await screen.findByText(NOT_SHOWN)).toBeTruthy();
+    expect(screen.queryByText("Nothing here yet")).toBeNull();
+    expect(screen.queryByText("You're all caught up")).toBeNull();
+    cleanup();
+
+    // Their own notices are listed, with the line above them.
+    appState.householdNotices = [notice({ read: true })];
+    render(<NotificationsView />);
+    expect(await screen.findByText(NOT_SHOWN)).toBeTruthy();
+    expect(screen.getByText("Model downloaded")).toBeTruthy();
+    expect(screen.queryByText("You're all caught up")).toBeNull();
   });
 
   it("invents no security, camera or battery events", () => {
@@ -115,10 +153,10 @@ describe("what the feed will not remember", () => {
     expect(screen.getByText("Briefing Exchange Rate: 129 KES")).toBeTruthy();
   });
 
-  it("stays empty when the server is unreachable", () => {
+  it("stays empty when the server is unreachable", async () => {
     appState.serverOnline = false;
     render(<NotificationsView />);
-    expect(screen.getByText("Nothing here yet")).toBeTruthy();
+    expect(await screen.findByText("Nothing here yet")).toBeTruthy();
     expect(
       screen.getByText("Connect to Goose server to see schedule and routine history"),
     ).toBeTruthy();

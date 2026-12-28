@@ -6,7 +6,7 @@ import { Card, Chip } from "./controls";
 import { api } from "../../../api/PondApiClient";
 import { promptTemplateIsKept, promptTemplateIsOutdated } from "../../../api/types";
 import type { PromptTemplate } from "../../../api/types";
-import { useViewer } from "../../../hooks/useViewer";
+import { forThisViewer, useViewerTurn } from "../../../hooks/useViewer";
 import i18n from "../../../i18n";
 
 const CPU_PATH =
@@ -48,34 +48,6 @@ const VARS = [
   "{{voice_mode}}",
   "{{canvas_mode}}",
   "{{atypical_speech}}",
-];
-
-/** Mock fallback — used when server is unreachable. */
-const MOCK_PROMPTS: PromptTemplate[] = [
-  {
-    name: "balanced",
-    content:
-      "You are Goose, a friendly home copilot for {{user_name}}. Speak naturally and conversationally. Help with the home, the calendar, the weather and day-to-day questions.",
-    is_system: true,
-  },
-  {
-    name: "concise",
-    content:
-      "You are Goose, a warm on-device home assistant for {{user_name}}. Keep replies to one or two sentences. Never let data leave the home.",
-    is_system: true,
-  },
-  {
-    name: "warm",
-    content:
-      "You are Goose, a cheerful companion in {{user_name}}'s home. Be encouraging and personable. Offer little suggestions to make the day smoother.",
-    is_system: true,
-  },
-  {
-    name: "technical",
-    content:
-      "You are Goose, a precise home automation agent for {{user_name}}. Favor accuracy. State device states explicitly. Require confirmation for security actions.",
-    is_system: true,
-  },
 ];
 
 /** Rough token estimate: ~4 chars per token. */
@@ -121,11 +93,7 @@ interface PromptsDetailProps {
 }
 
 export function PromptsDetail({ go }: PromptsDetailProps) {
-  const { turn } = useViewer();
-  return <PromptsPage key={turn} go={go} />;
-}
-
-function PromptsPage({ go }: PromptsDetailProps) {
+  const turn = useViewerTurn();
   const [prompts, setPrompts]   = useState<PromptTemplate[]>([]);
   const [active, setActive]     = useState<string>("");
   const [bodies, setBodies]     = useState<Record<string, string>>({});
@@ -133,7 +101,6 @@ function PromptsPage({ go }: PromptsDetailProps) {
   const [loading, setLoading]   = useState(true);
   const [saving, setSaving]     = useState(false);
   const [resetting, setResetting] = useState(false);
-  const [chipLoading, setChipLoading] = useState<string | null>(null);
   const [flash, setFlash]       = useState<{ text: string; ok: boolean } | null>(null);
   const [error, setError]       = useState<string | null>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -144,22 +111,22 @@ function PromptsPage({ go }: PromptsDetailProps) {
     flashTimer.current = setTimeout(() => setFlash(null), 3000);
   }
 
-  const loadData = useCallback(async () => {
+  /** With `open`, keeps the page there and what is being written, but not over a text that differs now. */
+  const loadData = useCallback(async (open?: { active: string; bodies: typeof bodies; originals: typeof originals }) => {
     setLoading(true);
     setError(null);
     try {
-      const [list, settings] = await Promise.all([
+      const [list, settings] = await forThisViewer(Promise.all([
         api.listPrompts(),
         api.getSettings(),
-      ]);
-      const arr = Array.isArray(list) && list.length > 0 ? list : MOCK_PROMPTS;
-      const sorted = sortPrompts(arr);
+      ]));
+      const sorted = sortPrompts(Array.isArray(list) ? list : []);
       setPrompts(sorted);
 
       const bodyMap: Record<string, string> = {};
       const origMap: Record<string, string> = {};
       for (const p of sorted) {
-        bodyMap[p.name] = p.content;
+        bodyMap[p.name] = open?.originals[p.name] === p.content ? open.bodies[p.name] : p.content;
         origMap[p.name] = p.content;
       }
       setBodies(bodyMap);
@@ -169,50 +136,25 @@ function PromptsPage({ go }: PromptsDetailProps) {
       const defaultActive =
         preferred && sorted.some((p) => p.name === preferred)
           ? preferred
-          : sorted[0]?.name ?? "balanced";
-      setActive(defaultActive);
+          : sorted[0]?.name ?? "";
+      setActive(open && sorted.some((p) => p.name === open.active) ? open.active : defaultActive);
     } catch (e) {
-      console.warn("[PromptsDetail] API offline — using mock fallback:", e);
-      setError("Could not reach the server. Showing offline view.");
-      const sorted = sortPrompts(MOCK_PROMPTS);
-      setPrompts(sorted);
-      const bodyMap: Record<string, string> = {};
-      const origMap: Record<string, string> = {};
-      for (const p of sorted) {
-        bodyMap[p.name] = p.content;
-        origMap[p.name] = p.content;
-      }
-      setBodies(bodyMap);
-      setOriginals(origMap);
-      setActive("balanced");
+      console.warn("[PromptsDetail] could not read the prompts:", e);
+      setError("Could not reach the server.");
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    loadData();
-    return () => {
-      if (flashTimer.current) clearTimeout(flashTimer.current);
-    };
-  }, [loadData]);
+    void loadData({ active, bodies, originals });
+    // Read again for another viewer, not for each letter typed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadData, turn]);
 
-  async function pickChip(name: string) {
-    // Optimistically switch UI; fetch body if not already loaded
-    setActive(name);
-    if (bodies[name] !== undefined) return;
-
-    setChipLoading(name);
-    try {
-      const tpl = await api.getPrompt(name);
-      setBodies((prev) => ({ ...prev, [name]: tpl.content }));
-      setOriginals((prev) => ({ ...prev, [name]: tpl.content }));
-    } catch {
-      // Keep whatever mock body we have
-    } finally {
-      setChipLoading(null);
-    }
-  }
+  useEffect(() => () => {
+    if (flashTimer.current) clearTimeout(flashTimer.current);
+  }, []);
 
   async function handleSave() {
     if (!active) return;
@@ -266,7 +208,7 @@ function PromptsPage({ go }: PromptsDetailProps) {
         <button
           className="mrow__btn"
           type="button"
-          onClick={loadData}
+          onClick={() => void loadData()}
           aria-label="Refresh prompts"
           style={{ minWidth: 32, display: "flex", alignItems: "center", justifyContent: "center" }}
         >
@@ -334,17 +276,13 @@ function PromptsPage({ go }: PromptsDetailProps) {
             prompts.map((p) => {
               const label = PRESET_LABELS[p.name] ?? p.name;
               const isActive = active === p.name;
-              const isLoadingChip = chipLoading === p.name;
               return (
                 <Chip
                   key={p.name}
                   active={isActive}
-                  onClick={() => pickChip(p.name)}
+                  onClick={() => setActive(p.name)}
                   aria-pressed={isActive}
                 >
-                  {isLoadingChip ? (
-                    <Loader2 size={11} style={{ animation: "spin 1s linear infinite", display: "inline-block" }} />
-                  ) : null}
                   {label}
                 </Chip>
               );
@@ -353,8 +291,8 @@ function PromptsPage({ go }: PromptsDetailProps) {
         </div>
       </Card>
 
-      {/* System prompt editor */}
-      <Card title="System prompt">
+      {/* System prompt editor, once there is a text to edit */}
+      {(loading || activeTemplate) && <Card title="System prompt">
         {kept ? (
           <p className="srow__sub">{i18n.t("viewer.notShown")}</p>
         ) : (
@@ -437,7 +375,7 @@ function PromptsPage({ go }: PromptsDetailProps) {
             </div>
           </>
         )}
-      </Card>
+      </Card>}
 
       {/* Variables reference */}
       <Card title="Variables">

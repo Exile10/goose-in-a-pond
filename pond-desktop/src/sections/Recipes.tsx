@@ -113,6 +113,8 @@ export function Recipes() {
   const [showForm, setShowForm] = useState(false);
   const [editingRecipe, setEditingRecipe] = useState<AgentRecipe | null>(null);
   const [form, setForm] = useState<RecipeFormState>(EMPTY_FORM);
+  /** Numbers each opening of the form, so a slow save closes only the one it was sent from. */
+  const formOpened = useRef(0);
   const [running, setRunning] = useState<string | null>(null);
   const [runTarget, setRunTarget] = useState<AgentRecipe | null>(null);
   const [runValues, setRunValues] = useState<Record<string, string>>({});
@@ -137,6 +139,7 @@ export function Recipes() {
   }
 
   function startCreate() {
+    formOpened.current += 1;
     setEditingRecipe(null);
     setForm(EMPTY_FORM);
     setShowForm(true);
@@ -147,6 +150,7 @@ export function Recipes() {
       setAgentBuilder(r);
       return;
     }
+    formOpened.current += 1;
     setEditingRecipe(r);
     setForm({
       name: r.name,
@@ -205,6 +209,7 @@ export function Recipes() {
   async function save() {
     if (!form.title.trim() || !form.prompt.trim()) return;
     const yaml = buildRecipeYaml(form);
+    const opened = formOpened.current;
     try {
       if (editingRecipe) {
         await api.updateRecipe(editingRecipe.id!, {
@@ -216,7 +221,7 @@ export function Recipes() {
         if (!name) return;
         await api.createRecipe({ name, description: form.description.trim(), yaml });
       }
-      resetForm();
+      if (formOpened.current === opened) resetForm();
       reload();
     } catch (e) {
       setError(String(e));

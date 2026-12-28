@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
+import { useTranslation } from "react-i18next";
 import { api } from "../api/PondApiClient";
-import type { ActivityEvent, ActivitySummary, EventCategory } from "../api/types";
+import { ApiError, type ActivityEvent, type ActivitySummary, type EventCategory } from "../api/types";
 import { describeEvent } from "./activity/describe";
 import { groupRepeats, rowTitle, type ActivityRow } from "./activity/group";
 
@@ -96,14 +97,12 @@ function PrivacyPanel({
   sensitiveEvents,
   shown,
 }: {
-  summary: ActivitySummary | null;
+  summary: ActivitySummary;
   window_: ActivityWindow;
   sensitiveEvents: ActivityEvent[];
   shown: number;
 }) {
-  const breakdown = summary
-    ? Object.entries(summary.by_category).sort(([, a], [, b]) => b - a)
-    : [];
+  const breakdown = Object.entries(summary.by_category).sort(([, a], [, b]) => b - a);
   return (
     <div className="act-privacy">
       <div className="act-privacy__head">
@@ -114,33 +113,31 @@ function PrivacyPanel({
         Privacy and the internet
       </div>
 
-      {summary && (
-        <div className="act-privacy__summary">
-          <div className="act-privacy__stat">
-            <span className="act-privacy__stat-n" data-testid="activity-total">
-              {summary.truncated ? `${summary.total}+` : summary.total}
-            </span>
-            <span className="act-privacy__stat-l">events {WINDOWS[window_].phrase}</span>
-          </div>
-          <div className="act-privacy__breakdown">
-            {breakdown.map(([cat, count], rank) => {
-              const meta = CATEGORY_META[cat as EventCategory] ?? CATEGORY_META.system;
-              // The busiest category gets the full accent; quieter ones fade towards the ground.
-              const tint = Math.max(30, 100 - rank * 15);
-              return (
-                <div key={cat} className="act-privacy__cat-row">
-                  <span
-                    className="act-privacy__cat-dot"
-                    style={{ "--act-tint": `${tint}%` } as React.CSSProperties}
-                  />
-                  <span className="act-privacy__cat-name">{meta.label}</span>
-                  <span className="act-privacy__cat-count">{count}</span>
-                </div>
-              );
-            })}
-          </div>
+      <div className="act-privacy__summary">
+        <div className="act-privacy__stat">
+          <span className="act-privacy__stat-n" data-testid="activity-total">
+            {summary.truncated ? `${summary.total}+` : summary.total}
+          </span>
+          <span className="act-privacy__stat-l">events {WINDOWS[window_].phrase}</span>
         </div>
-      )}
+        <div className="act-privacy__breakdown">
+          {breakdown.map(([cat, count], rank) => {
+            const meta = CATEGORY_META[cat as EventCategory] ?? CATEGORY_META.system;
+            // The busiest category gets the full accent; quieter ones fade towards the ground.
+            const tint = Math.max(30, 100 - rank * 15);
+            return (
+              <div key={cat} className="act-privacy__cat-row">
+                <span
+                  className="act-privacy__cat-dot"
+                  style={{ "--act-tint": `${tint}%` } as React.CSSProperties}
+                />
+                <span className="act-privacy__cat-name">{meta.label}</span>
+                <span className="act-privacy__cat-count">{count}</span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
 
       {sensitiveEvents.length > 0 ? (
         <div className="act-privacy__risks">
@@ -184,8 +181,11 @@ export function Logs() {
   const [summary, setSummary]         = useState<ActivitySummary | null>(null);
   const [loading, setLoading]         = useState(true);
   const [error, setError]             = useState<string | null>(null);
+  /** The pond keeps the activity from this browser, which is a visitor's. */
+  const [kept, setKept]               = useState(false);
   const [filter, setFilter]           = useState<EventCategory | "all">("all");
   const [window_, setWindow]          = useState<ActivityWindow>("day");
+  const { t } = useTranslation();
 
   const load = useCallback(() => {
     setLoading(true);
@@ -200,8 +200,18 @@ export function Logs() {
         // Drop `time.tick`, the scheduler's hourly heartbeat: noise in a human-facing feed.
         setEvents(res.events.filter((e) => e.action !== "time.tick"));
         setSummary(sum);
+        setKept(false);
       })
-      .catch((e) => setError(String(e)))
+      .catch((e) => {
+        if (!(e instanceof ApiError && e.status === 403)) {
+          setError(String(e));
+          return;
+        }
+        // Read before this browser became a visitor's, so not its to go on showing.
+        setEvents([]);
+        setSummary(null);
+        setKept(true);
+      })
       .finally(() => setLoading(false));
   }, [window_]);
 
@@ -263,12 +273,17 @@ export function Logs() {
           {error && <p className="act-error">{error}</p>}
 
           <div className="act-feed">
-            {loading && events.length === 0 && (
+            {kept && (
+              <div className="act-empty">
+                <p role="status">{t("viewer.notShown")}</p>
+              </div>
+            )}
+            {loading && !kept && events.length === 0 && (
               <div className="act-empty">
                 <div className="act-skeleton" /><div className="act-skeleton" /><div className="act-skeleton act-skeleton--sm" />
               </div>
             )}
-            {!loading && rows.length === 0 && (
+            {!loading && !kept && rows.length === 0 && (
               <div className="act-empty">
                 <p>No activity{filter !== "all" ? ` for ${CATEGORY_META[filter]?.label}` : ""} {WINDOWS[window_].phrase}.</p>
               </div>
@@ -277,12 +292,15 @@ export function Logs() {
           </div>
         </div>
 
-        <PrivacyPanel
-          summary={summary}
-          window_={window_}
-          sensitiveEvents={sensitiveEvents}
-          shown={events.length}
-        />
+        {/* Only over events that were read: its tick says that none of them is private. */}
+        {summary && (
+          <PrivacyPanel
+            summary={summary}
+            window_={window_}
+            sensitiveEvents={sensitiveEvents}
+            shown={events.length}
+          />
+        )}
       </div>
     </div>
   );

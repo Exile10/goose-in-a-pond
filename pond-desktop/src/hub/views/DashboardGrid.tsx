@@ -23,8 +23,10 @@ import { RemoteAccessCard } from "./widgets/RemoteAccessCard";
 import { TonightCard } from "./widgets/TonightCard";
 import { WidgetTrack } from "./widgets/WidgetTrack";
 import { AddWidgetButton, WidgetFrame } from "./widgets/WidgetFrame";
+import { keptLine, useViewer } from "../../hooks/useViewer";
+import i18n from "../../i18n";
 import { useHomeData } from "../state/hubDataStore";
-import { homeLine } from "../state/homeLine";
+import { homeLine, toName } from "../state/homeLine";
 import { greetingForHour, useNow } from "../state/useNow";
 import {
   CARDS,
@@ -62,6 +64,7 @@ export interface DashboardGridProps {
 
 export function DashboardGrid({ onNavigate, onTalk, sessionId, onAsk, variant = "hub" }: DashboardGridProps): ReactElement {
   const home = useHomeData();
+  const { viewer } = useViewer();
   const now = useNow();
   const layout = useDashboardLayout();
 
@@ -89,7 +92,7 @@ export function DashboardGrid({ onNavigate, onTalk, sessionId, onAsk, variant = 
   // homeLine falls back to the weather, which is zeroed when off (", 0° out."); greet instead.
   const quietLine =
     devices.length === 0 && !home.weatherEnabled
-      ? `${greetingForHour(now.getHours())}, ${home.user}.`
+      ? `${greetingForHour(now.getHours())}${toName(home.user)}.`
       : homeLine({ user: home.user, devices, weather: home.weather, now });
 
   function renderCard(card: PlacedCard): ReactNode {
@@ -166,6 +169,7 @@ export function DashboardGrid({ onNavigate, onTalk, sessionId, onAsk, variant = 
         temp={home.weatherEnabled ? home.weather.temp : null}
         hideTemp={weatherPlaced}
         userName={home.user}
+        nameKept={viewer ? keptLine(viewer, "nameNotShown") : i18n.t("viewer.checking")}
         subtitle={quietLine}
       />
 

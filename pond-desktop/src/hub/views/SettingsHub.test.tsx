@@ -25,6 +25,11 @@ describe("the Hub's Settings list", () => {
     expect(row?.sub).toBe("Wi-Fi, cable, Bluetooth and pairing");
   });
 
+  it("names nobody under Account", () => {
+    const row = SETTINGS.flatMap((g) => g.rows).find((r) => r.id === "account");
+    expect(row?.sub).toBe("Your profile and home");
+  });
+
   it("gives every row its own route", () => {
     const ids = SETTINGS.flatMap((g) => g.rows).map((r) => r.id);
     expect(new Set(ids).size).toBe(ids.length);

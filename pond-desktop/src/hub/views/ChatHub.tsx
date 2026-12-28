@@ -44,6 +44,7 @@ import type { PreparedImage } from "../../lib/imageAttach";
 import { useSuggestedPrompts } from "../../hooks/useSuggestedPrompts";
 import { useConversationModel } from "../../hooks/useConversationModel";
 import { useDeepResearch } from "../../hooks/useDeepResearch";
+import { useViewerTurn } from "../../hooks/useViewer";
 import { NoModelPicks } from "../../components/models/NoModelPicks";
 import { MarkdownText } from "../../components/MarkdownText";
 import "./chat.css";
@@ -160,17 +161,24 @@ export function ChatHubView() {
 
   // Presentation only: shown until the first real message, never stored.
   const [seed, setSeed] = useState<Row[]>(() => makeSeed(""));
+  /** Rises when this browser becomes someone else's, who is greeted by another name or none. */
+  const turn = useViewerTurn();
 
   // Populate the greeting with the real user name once settings are loaded
   useEffect(() => {
     if (!state.serverOnline) return;
+    let live = true;
+    // The name of whoever was here before goes at once, answer or none.
+    setSeed(makeSeed(""));
     api.getSettings()
       .then((s) => {
+        if (!live) return;
         setSeed(makeSeed(s.user_name?.trim() ?? ""));
         setShowTurnStats(s.show_turn_stats ?? false);
       })
       .catch(() => {});
-  }, [state.serverOnline]);
+    return () => { live = false; };
+  }, [state.serverOnline, turn]);
   const [text, setText] = useState("");
   const { enterSends } = useEnterSends();
   const [showTurnStats, setShowTurnStats] = useState(false);

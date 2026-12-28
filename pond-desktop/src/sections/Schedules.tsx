@@ -3,7 +3,7 @@ import { Switch } from "../components/Switch";
 import { Button, Separator } from "@heroui/react";
 import { Plus, Trash2, Play, Pencil, CalendarClock, ChevronDown, ChevronUp, Clock, List, Calendar, Repeat } from "lucide-react";
 import { api } from "../api/PondApiClient";
-import { useConfirm, SkeletonList } from "../components/shared";
+import { ErrorBanner, useConfirm, SkeletonList } from "../components/shared";
 import { useAppState, useAppDispatch } from "../state/useAppContext";
 import type { HouseholdProfile, Schedule, ScheduleRun, ChatEvent } from "../api/types";
 import { ApiError } from "../api/types";
@@ -19,7 +19,8 @@ import { ZonePicker } from "../components/ZonePicker";
 import { MarkdownText } from "../components/MarkdownText";
 import { markdownToPlainText } from "../lib/markdownBlocks";
 import i18n from "../i18n";
-import { keptLine, useViewer, type Viewer } from "../hooks/useViewer";
+import { forThisViewer, keptLine, useViewer, viewerRestarts, type Viewer } from "../hooks/useViewer";
+import type { AppAction } from "../state/reducer";
 import {
   type RepeatPattern,
   type ScheduleConfig,
@@ -114,10 +115,6 @@ const RUN_CHECK_GRACE_MS = 20_000;
 
 export function Schedules() {
   const { viewer, turn } = useViewer();
-  return <SchedulesPage key={turn} viewer={viewer} />;
-}
-
-function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
   const state = useAppState();
   const dispatch = useAppDispatch();
   const SCHED_PAGE = 10;
@@ -132,6 +129,11 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
     setRunningRoutine(id);
     const startedAt = new Date().toISOString();
     const t0 = Date.now();
+    const askedFor = viewerRestarts();
+    /** The run outlives this page, and its end is not for whoever is at the screen by then. */
+    const tell = (action: AppAction) => {
+      if (viewerRestarts() === askedFor) dispatch(action);
+    };
     dispatch({
       type: "SCHEDULE_RESULT",
       payload: { id: `routine-${id}`, schedule_id: id, schedule_label: name, status: "running", timestamp: t0 },
@@ -163,11 +165,11 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
         }
         // Shows the routine's does[]: the LLM output is discarded until MCP tool integrations exist.
         const result = detail ? JSON.stringify(detail.does) : name;
-        dispatch({
+        tell({
           type: "SCHEDULE_RESULT",
           payload: { id: `routine-${id}`, schedule_id: id, schedule_label: name, status: "completed", result, timestamp: Date.now() },
         });
-        dispatch({
+        tell({
           type: "ADD_SCHEDULE_RUN",
           payload: {
             id: `routine-${id}-${t0}`,
@@ -186,11 +188,11 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
         });
       } catch (e) {
         const error = String(e);
-        dispatch({
+        tell({
           type: "SCHEDULE_RESULT",
           payload: { id: `routine-${id}`, schedule_id: id, schedule_label: name, status: "failed", error, timestamp: Date.now() },
         });
-        dispatch({
+        tell({
           type: "ADD_SCHEDULE_RUN",
           payload: {
             id: `routine-${id}-${t0}`,
@@ -241,6 +243,8 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
 
   // New schedule form
   const [showForm, setShowForm]       = useState(false);
+  /** Numbers each opening of the form, so a slow save closes only the one it was sent from. */
+  const formOpened = useRef(0);
   const [name, setName]               = useState("");
   const [prompt, setPrompt]           = useState("");
   const [timezone, setTimezone]       = useState("UTC");
@@ -270,21 +274,28 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
    */
   function load(quiet = false) {
     if (!quiet) setLoading(true);
-    api
-      .listSchedules()
-      .then(setSchedules)
+    forThisViewer(api.listSchedules())
+      .then((list) => {
+        setSchedules(list);
+        setError(null);
+      })
       .catch((e) => setError(String(e)))
       .finally(() => setLoading(false));
   }
 
   useEffect(() => {
+    // What was held back from the last viewer is no blank for this one to fill in.
+    setSchedules([]);
+    if (editingSchedule && !editingSchedule.prompt) closeModal();
     load();
     // Without the names the cards simply do not say who made them.
     api
       .listProfiles()
       .then((r) => setMembers(r.profiles))
       .catch((e) => console.warn("[schedules] could not read the household members", e));
-  }, []);
+    // Only for another viewer, not for each edit begun.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [turn]);
 
   // Track running schedules and refresh on completion via global SSE listener.
   const latestScheduleResult = state.latestScheduleResult;
@@ -383,6 +394,7 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
     const finalCron = pickerCron.trim();
     if (!name.trim() || !finalCron || !prompt.trim()) return;
     if (repeat === "once" && !onceInstant()) return;
+    const form = formOpened.current;
     setSubmitting(true);
     try {
       await api.createSchedule({
@@ -393,13 +405,15 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
         enabled: true,
         once: repeat === "once",
       });
-      setName("");
-      setPrompt("");
-      setTimezone("UTC");
-      setExampleKey("Custom");
-      setRepeat("daily");
-      setSchedCfg(defaultConfig());
-      setShowForm(false);
+      if (formOpened.current === form) {
+        setName("");
+        setPrompt("");
+        setTimezone("UTC");
+        setExampleKey("Custom");
+        setRepeat("daily");
+        setSchedCfg(defaultConfig());
+        setShowForm(false);
+      }
       flashMsg("Schedule created.");
       load();
     } catch (e) {
@@ -411,6 +425,7 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
 
   async function handleUpdate() {
     if (!editingSchedule) return;
+    const form = formOpened.current;
     setSubmitting(true);
     try {
       const base = editBaseline ?? { name: "", prompt: "", timezone: "", timing: "" };
@@ -435,7 +450,7 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
         return;
       }
       await api.updateSchedule(editingSchedule.id, patch);
-      closeModal();
+      if (formOpened.current === form) closeModal();
       flashMsg("Schedule updated.");
       load();
     } catch (e) {
@@ -526,7 +541,13 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
     setEditBaseline(null);
   }
 
+  function startCreate() {
+    formOpened.current += 1;
+    setShowForm(true);
+  }
+
   function startEdit(s: Schedule) {
+    formOpened.current += 1;
     const parsed = scheduleToConfig(s);
     setName(s.name);
     setPrompt(s.prompt);
@@ -910,7 +931,7 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
             variant="primary"
             className="page-header-btn"
             isDisabled={!state.serverOnline}
-            onPress={() => setShowForm(true)}
+            onPress={startCreate}
           >
             <Plus size={14} /> New Schedule
           </Button>
@@ -920,7 +941,7 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
       {/* ── Feedback messages ───────────────────────────────── */}
       {actionMsg   && <p className="sched-msg--ok">{actionMsg}</p>}
       {actionError && <p className="sched-msg--err">{actionError}</p>}
-      {error       && <p className="sched-msg--err">{error}</p>}
+      {error       && <ErrorBanner error={error} onRetry={() => load()} />}
 
       <ScheduleOrRecipe />
 
@@ -930,13 +951,15 @@ function SchedulesPage({ viewer }: { viewer: Viewer | null }) {
       ) : schedules.length === 0 ? (
         <>
           {routinesEl}
-          <div className="empty-state">
-            <CalendarClock size={32} />
-            <span>No schedules yet. Automate recurring tasks by creating your first one.</span>
-            <button className="empty-state__cta" onClick={() => setShowForm(true)}>
-              <Plus size={14} /> New Schedule
-            </button>
-          </div>
+          {!error && (
+            <div className="empty-state">
+              <CalendarClock size={32} />
+              <span>No schedules yet. Automate recurring tasks by creating your first one.</span>
+              <button className="empty-state__cta" onClick={startCreate}>
+                <Plus size={14} /> New Schedule
+              </button>
+            </div>
+          )}
         </>
       ) : view === "calendar" ? (
         <>

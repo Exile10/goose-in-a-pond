@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api/PondApiClient";
+import { useViewerTurn } from "./useViewer";
 
 /** Fallback chips about the assistant, never the house: every pond can answer these. */
 const ABOUT_THE_ASSISTANT = [
@@ -11,6 +12,7 @@ const ABOUT_THE_ASSISTANT = [
 /** The composer's chips, from the suggestion engine. `sessionId` is optional; one narrows the audience. */
 export function useSuggestedPrompts(sessionId?: string | null): string[] {
   const [prompts, setPrompts] = useState<string[]>(ABOUT_THE_ASSISTANT);
+  const turn = useViewerTurn();
 
   useEffect(() => {
     let cancelled = false;
@@ -34,7 +36,7 @@ export function useSuggestedPrompts(sessionId?: string | null): string[] {
     return () => {
       cancelled = true;
     };
-  }, [sessionId]);
+  }, [sessionId, turn]);
 
   return prompts;
 }

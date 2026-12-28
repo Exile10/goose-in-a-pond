@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, cleanup } from "@testing-library/react";
+import { act, render, screen, cleanup } from "@testing-library/react";
 import { TonightCard } from "./TonightCard";
 import { placeOnEvening, untilText } from "../../state/evening";
 import { api } from "../../../api/PondApiClient";
@@ -46,6 +46,17 @@ describe("TonightCard", () => {
     expect(screen.getByText("1 more after that.")).toBeTruthy();
     expect(container.querySelectorAll(".tonight__mark")).toHaveLength(2);
     expect(container.querySelector(".tonight__mark[data-next]")).toBeTruthy();
+  });
+
+  it("asks again when the schedules could not be read, and claims nothing until it is told", async () => {
+    vi.useFakeTimers({ now: new Date(2026, 10, 11, 21, 0) });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(api.listSchedules).mockRejectedValueOnce(new Error("429")).mockResolvedValue([]);
+    render(<TonightCard onNavigate={() => {}} />);
+    await act(() => vi.advanceTimersByTimeAsync(1_999));
+    expect(screen.getByText(/^Checking what's left/)).toBeTruthy();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(screen.getByText("A quiet night")).toBeTruthy();
   });
 
   it("calls an empty night quiet rather than showing a count of nothing", async () => {

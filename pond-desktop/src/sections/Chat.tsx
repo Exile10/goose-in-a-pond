@@ -3,6 +3,7 @@ import { WarmupBanner } from "../components/WarmupBanner";
 import { ArrowLeft, ArrowUp, Check, Copy, Loader2, Pencil, PenSquare, PlayCircle, RefreshCw, ThumbsDown, ThumbsUp, Wand2, Wrench, X } from "lucide-react";
 import { api } from "../api/PondApiClient";
 import { useAppState, useAppDispatch } from "../state/useAppContext";
+import { useViewerRestarts, useViewerTurn, viewerTurn } from "../hooks/useViewer";
 import {
   useChatRun,
   getChatRun,
@@ -66,6 +67,10 @@ export function Chat() {
 
   // Turn state lives in `state/chatRunStore`: any sidebar press unmounts Chat, and the turn must survive it.
   const run = useChatRun();
+  /** Rises when this browser becomes someone else's: the lists are read again. */
+  const turn = useViewerTurn();
+  /** Rises when that someone may not have what is here. The shell starts every other page over then. */
+  const restarts = useViewerRestarts();
   const { messages, busy, queued, turnSeed, loadingSession } = run;
   const [ideas, setIdeas] = useState<Array<{
     id: string;
@@ -81,7 +86,7 @@ export function Chat() {
       if (active) setIdeas(res.cards ?? []);
     }).catch(() => {});
     return () => { active = false; };
-  }, [state.serverOnline, loadingSession, messages.length]);
+  }, [state.serverOnline, loadingSession, messages.length, turn]);
 
   const startedTasks = useMemo(() => messages.flatMap((m) => m.longTaskIds ?? []), [messages]);
   const startedTaskSet = useMemo(() => new Set(startedTasks), [startedTasks]);
@@ -262,43 +267,69 @@ export function Chat() {
   useEffect(() => {
     const before = lastSessionRef.current;
     lastSessionRef.current = run.sessionId;
-    if (before !== undefined && before !== run.sessionId) leaveResearch();
+    if (before === undefined || before === run.sessionId) return;
+    leaveResearch();
+    // The box holds the name of the conversation that was left.
+    setEditingTitle(false);
   }, [run.sessionId, leaveResearch]);
 
   const refreshSessions = useCallback(() => {
-    api.listSessions().then(setSessions).catch(() => {});
+    const askedFor = viewerTurn();
+    api.listSessions()
+      .then((list) => {
+        if (viewerTurn() === askedFor) setSessions(list);
+      })
+      .catch(() => {});
   }, []);
+
+  // Everything here of the last person's, but not the message being written.
+  const shownFor = useRef(restarts);
+  useEffect(() => {
+    if (shownFor.current === restarts) return;
+    shownFor.current = restarts;
+    setIdeas([]);
+    setSessions([]);
+    setUserName("");
+    setEditingTitle(false);
+    // Undecided again, so the wall waits for this person's list and never says there is none.
+    setView((v) => (v === "history" ? null : v));
+  }, [restarts]);
 
   useEffect(() => {
     if (!state.serverOnline) return;
+    let live = true;
     api.getSettings().then((s) => {
+      if (!live) return;
       setShowTurnStats(s.show_turn_stats ?? false);
       setUserName(s.user_name ?? "");
     }).catch(() => {});
-  }, [state.serverOnline]);
+    return () => { live = false; };
+  }, [state.serverOnline, turn]);
 
   // Opens on the wall, even mid-conversation; an empty pond opens a new chat instead. Only a live or
   // unseen turn overrides it, via `view`'s initialiser and the early return.
   useEffect(() => {
     if (!state.serverOnline || view !== null) return;
+    let live = true;
     api.listSessions()
       .then((list) => {
+        if (!live) return;
         setSessions(list);
         // Unless something opened a screen meanwhile, such as a notification's conversation.
         setView((v) => v ?? (list.length > 0 ? "history" : "thread"));
       })
       .catch((err) => {
         console.warn("Could not list conversations (non-fatal):", err);
-        setView((v) => v ?? "thread");
+        if (live) setView((v) => v ?? "thread");
       });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.serverOnline]);
+    return () => { live = false; };
+  }, [state.serverOnline, view, turn]);
 
   // Fetched whichever screen opened, so "All chats" always has a list behind it.
   useEffect(() => {
     if (!state.serverOnline) return;
     refreshSessions();
-  }, [state.serverOnline, refreshSessions]);
+  }, [state.serverOnline, refreshSessions, turn]);
 
   // Acknowledge a shown turn, or `hasLiveThread` stays true and every visit reopens it.
   useEffect(() => {
@@ -598,6 +629,7 @@ export function Chat() {
     // While `view` is null, the wall's skeleton avoids a flash of new chat before the wall.
     view !== "thread" ? (
       <ChatHistory
+        key={restarts}
         sessions={sessions}
         loading={view === null}
         onOpen={openConversation}

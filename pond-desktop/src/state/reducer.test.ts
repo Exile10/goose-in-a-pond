@@ -401,3 +401,17 @@ describe("reducer — schedule pop-ups", () => {
     expect(s.scheduleToasts.map((t) => `${t.id}:${t.status}`)).toEqual(["run-9:completed", "run-10:running"]);
   });
 });
+
+it("keeps a run unread when the recent runs are read again, and lists it once", () => {
+  const listed = (id: string, startedAt: string, read: boolean) => ({
+    id, scheduleId: "s", scheduleName: id, status: "completed" as const, result: null, error: null,
+    startedAt, finishedAt: null, durationMs: null, read, excerpt: "", recipe: null,
+  });
+  const live = listed("live", "2026-12-28T08:00:00Z", false);
+  const s = reducer({ ...BASE, scheduleRuns: [live], unreadRunCount: 1 }, {
+    type: "MERGE_SCHEDULE_RUNS",
+    payload: [listed("later", "2026-12-28T09:00:00Z", true), { ...live, read: true }],
+  });
+  expect(s.scheduleRuns.map((r) => [r.id, r.read])).toEqual([["later", true], ["live", false]]);
+  expect(s.unreadRunCount).toBe(1);
+});

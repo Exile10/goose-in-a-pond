@@ -173,6 +173,16 @@ every Pond without the loopback bypass) that reconnect with a growing pause (2 s
 
 1. On every (re)connect, `GET /notifications/history`, which also names the dashboard's own device
    id; then `GET /notifications/stream?device_id=` for that id.
+   It starts over, from an empty list, when the dashboard becomes someone else's: on being linked to
+   a member or having its role changed, which a visible page notices within about a minute. The
+   schedule pop-ups go with it. The open page starts over only when it held what the next viewer may
+   not have (`useViewerRestarts` in `GuiMode` and `Hub`): a visitor who becomes a member keeps the
+   page and what they were writing, and what had been held back is read again. An edit begun on a
+   text that was held back closes, since they were never shown what it would replace. Home and the
+   earlier runs, when they cannot be read after the change, are asked for again after 2, 5 and 15
+   seconds and then each minute (`untilRead`). A chat message being typed always stays. A role that
+   could not be read changes nothing, and nor does learning it later. A visitor's page says that
+   notices meant for the household are not shown on it.
 2. Every notice is merged by household id (`state/householdNotices.ts`): a copy addressed to this
    device carries `"{id}:{device_id}"` and is mapped back, so the live copy and the history row are
    one entry. A notice read on either side stays read.

@@ -3,6 +3,7 @@ import type { ComponentType } from "react";
 import { HubDrawer, type DrawerNav } from "./HubDrawer";
 import { ShellBar } from "./ShellBar";
 import { useAppState, useAppDispatch } from "../state/useAppContext";
+import { useViewerRestarts } from "../hooks/useViewer";
 import type { GuiSection } from "../desktopState";
 import type { ScheduleRunNotification } from "../api/types";
 import { HomeView } from "./views/Home";
@@ -121,6 +122,7 @@ function writeStoredRoute(route: string): void {
 export function Hub() {
   const [route, setRoute] = useState<string>(readStoredRoute);
   const [menuOpen, setMenuOpen] = useState(false);
+  const restarts = useViewerRestarts();
   const appState = useAppState();
   const dispatch = useAppDispatch();
 
@@ -188,7 +190,8 @@ export function Hub() {
         onBell={() => go("notifications")}
         unread={centreUnreadCount(appState.scheduleRuns, appState.householdNotices)}
       />
-      <main className="ghub__main" key={route}>
+      {/* Starts over as GuiMode's pages do; Chat clears its own. */}
+      <main className="ghub__main" key={route === "chat" ? route : `${route} ${restarts}`}>
         {renderView()}
       </main>
       <HubDrawer
@@ -197,7 +200,7 @@ export function Hub() {
         active={drawerActive}
         onNavigate={navigate}
       />
-      <HubOverlay />
+      <HubOverlay key={restarts} />
     </div>
   );
 }

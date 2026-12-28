@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor, cleanup, act } from "@testing-library/react";
+import { render, renderHook, screen, fireEvent, waitFor, cleanup, act } from "@testing-library/react";
 import { Chat } from "./Chat";
 import { api } from "../api/PondApiClient";
-import { __resetChatRunForTests, openSession, setChatRunBridge } from "../state/chatRunStore";
+import { __resetViewerForTests, useViewer, viewerMayHaveChanged } from "../hooks/useViewer";
+import { __resetChatRunForTests, openSession, resetConversation, setChatRunBridge } from "../state/chatRunStore";
 import { assistantRow, keptToolRow, userRow } from "../test-support/keptRows";
 import { ApiError } from "../api/types";
 import type { ChatEvent, VisionStatus } from "../api/types";
@@ -16,6 +17,7 @@ vi.mock("../api/PondApiClient", () => ({
   api: {
     // The empty chat lists idea cards to start from; none here.
     listIdeaCards: vi.fn().mockResolvedValue({ cards: [], set: { state: "none", made_at: null } }),
+    deviceSelf: vi.fn().mockResolvedValue({ device_id: "d1", profile: null, role: "owner" }),
     chatStream: vi.fn(),
     listSessions: vi.fn(),
     getSessionMessages: vi.fn(),
@@ -86,6 +88,7 @@ const READY_STATUS: VisionStatus = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  __resetViewerForTests();
   appState.sessionId = null;
   vi.mocked(api.listSessions).mockResolvedValue([]);
   vi.mocked(api.getSessionMessages).mockResolvedValue([]);
@@ -116,6 +119,93 @@ describe("Chat section", () => {
       // The greeting rotates and is personalised, so assert the empty-state card instead.
       expect(document.querySelector(".chat-empty")).toBeTruthy();
     });
+  });
+
+  it("reads the conversations and the name again when this browser becomes someone else's, and keeps the draft", async () => {
+    renderHook(() => useViewer());
+    render(<Chat />);
+    const input = await screen.findByLabelText<HTMLTextAreaElement>("Message input");
+    fireEvent.change(input, { target: { value: "half a thought" } });
+    const lists = vi.mocked(api.listSessions).mock.calls.length;
+    const names = vi.mocked(api.getSettings).mock.calls.length;
+
+    vi.mocked(api.deviceSelf).mockResolvedValueOnce({ device_id: "d1", profile: null, role: "guest" });
+    await act(async () => viewerMayHaveChanged());
+    expect(vi.mocked(api.listSessions).mock.calls.length).toBe(lists + 1);
+    expect(vi.mocked(api.getSettings).mock.calls.length).toBe(names + 1);
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Message input").value).toBe("half a thought");
+  });
+
+  it("drops a list that was asked for by the last person and comes after the change", async () => {
+    renderHook(() => useViewer());
+    render(<Chat />);
+    await screen.findByLabelText("Message input");
+    let late: (list: unknown) => void = () => {};
+    vi.mocked(api.listSessions).mockReturnValueOnce(new Promise((resolve) => { late = resolve as never; }));
+    fireEvent.click(screen.getByRole("button", { name: "All conversations" }));
+    vi.mocked(api.listSessions).mockResolvedValue([{ id: "sess-2", title: "The bins" }] as never);
+    vi.mocked(api.deviceSelf).mockResolvedValueOnce({ device_id: "d1", profile: null, role: "guest" });
+    await act(async () => viewerMayHaveChanged());
+    expect(screen.getByText("The bins")).toBeTruthy();
+    await act(async () => late([{ id: "sess-1", title: "The doctor" }]));
+    expect(screen.queryByText("The doctor")).toBeNull();
+  });
+
+  it("leaves nothing of the last person's on the wall, though the next one's list cannot be read", async () => {
+    vi.mocked(api.listSessions).mockResolvedValue([{ id: "sess-1", title: "The doctor" }] as never);
+    renderHook(() => useViewer());
+    render(<Chat />);
+    await screen.findByText("The doctor");
+    fireEvent.change(screen.getByLabelText("Search conversations"), { target: { value: "doctor" } });
+
+    let fail: (e: Error) => void = () => {};
+    vi.mocked(api.listSessions).mockReturnValue(new Promise((_, reject) => { fail = reject; }));
+    vi.mocked(api.deviceSelf).mockResolvedValueOnce({ device_id: "d1", profile: null, role: "guest" });
+    await act(async () => viewerMayHaveChanged());
+    expect(screen.queryByText("The doctor")).toBeNull();
+    expect(screen.getByLabelText<HTMLInputElement>("Search conversations").value).toBe("");
+    // Not read yet, so not said to be none.
+    expect(screen.queryByText("No conversations yet.")).toBeNull();
+    await act(async () => fail(new Error("offline")));
+    expect(screen.queryByText("The doctor")).toBeNull();
+  });
+
+  it("keeps a half-open rename and the conversation once a visitor's dashboard is a member's", async () => {
+    vi.mocked(api.deviceSelf).mockResolvedValueOnce({ device_id: "d1", profile: null, role: null });
+    vi.mocked(api.listSessions).mockResolvedValue([{ id: "sess-1", title: "The doctor" }] as never);
+    vi.mocked(api.getSessionMessages).mockResolvedValue([userRow({ content: "what did the doctor say" })]);
+    appState.sessionId = "sess-1";
+    renderHook(() => useViewer());
+    render(<Chat />);
+    const card = await screen.findByText("The doctor");
+    await act(async () => fireEvent.click(card));
+    fireEvent.click(await screen.findByRole("button", { name: "Rename conversation: The doctor" }));
+
+    await act(async () => viewerMayHaveChanged());
+    expect(screen.getByLabelText<HTMLInputElement>("Conversation name").value).toBe("The doctor");
+    expect(screen.getByText("what did the doctor say")).toBeTruthy();
+  });
+
+  it("keeps the draft and not the old name when the open conversation is taken away", async () => {
+    vi.mocked(api.listSessions).mockResolvedValue([{ id: "sess-1", title: "The doctor" }] as never);
+    vi.mocked(api.getSessionMessages).mockResolvedValue([userRow({ content: "what did the doctor say" })]);
+    appState.sessionId = "sess-1";
+    const { rerender } = render(<Chat />);
+    const card = await screen.findByText("The doctor");
+    await act(async () => fireEvent.click(card));
+    await screen.findByText("what did the doctor say");
+    fireEvent.change(screen.getByLabelText("Message input"), { target: { value: "half a thought" } });
+    fireEvent.click(screen.getByRole("button", { name: "Rename conversation: The doctor" }));
+    expect(screen.getByLabelText<HTMLInputElement>("Conversation name").value).toBe("The doctor");
+
+    // As AppContext does when a member is made a guest.
+    appState.sessionId = null;
+    act(() => resetConversation());
+    rerender(<Chat />);
+    expect(screen.queryByText("what did the doctor say")).toBeNull();
+    expect(screen.queryByLabelText("Conversation name")).toBeNull();
+    expect(document.querySelector(".chat-empty")).toBeTruthy();
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Message input").value).toBe("half a thought");
   });
 
   it("renders New chat button", async () => {

@@ -1,7 +1,9 @@
 import { useSyncExternalStore } from "react";
 import { api } from "../../api/PondApiClient";
 import { isAgentYaml } from "../../agents/agentModel";
-import { readViewer, type Viewer } from "../../hooks/useViewer";
+import {
+  currentViewer, followViewer, isAnotherViewer, readViewer, untilRead, viewerTurn, type Viewer,
+} from "../../hooks/useViewer";
 import type {
   AgentRecipe,
   Device,
@@ -35,19 +37,29 @@ type Subscriber = () => void;
 interface InternalState {
   data: HomeData;
   routines: RoutineDetail[];
+  /** Who all of this was last read for. */
+  viewer: Viewer | null;
+  /** `viewerTurn` when it was. */
+  turn: number;
   /** Who `routines` were read for: a visitor is sent only their own. */
   routinesViewer: Viewer | null;
   loaded: boolean;
-  loading: boolean;
+  /** Whether the last load left out the name, the devices, their rooms or the schedules. */
+  missing: boolean;
+  /** The load under way, if any. */
+  loading: Promise<void> | null;
   subs: Set<Subscriber>;
 }
 
 const state: InternalState = {
   data: EMPTY_HOME,
   routines: [],
+  viewer: null,
+  turn: 0,
   routinesViewer: null,
   loaded: false,
-  loading: false,
+  missing: false,
+  loading: null,
   subs: new Set(),
 };
 
@@ -210,6 +222,27 @@ function deriveCategories(devs: DeviceData[], cams: CameraData[]): CategoryData[
     out.push({ ...CATEGORY_TEMPLATE.plug, status: powerStatus(byKind.plug) });
   }
   return out;
+}
+
+/** Everything Home shows that comes of the device list. */
+function houseFrom(
+  list: Device[],
+  roomNameById: Map<string, string>,
+): Pick<HomeData, "devices" | "cameras" | "rooms" | "categories" | "devicesAreReal"> {
+  const devices: DeviceData[] = [];
+  const cameras: CameraData[] = [];
+  for (const d of list) {
+    const k = inferKind(d);
+    if (k === "camera") cameras.push(cameraFromApi(d));
+    else devices.push(deviceFromApi(d, k, roomNameById));
+  }
+  return {
+    devices,
+    cameras,
+    rooms: deriveRooms(devices),
+    categories: deriveCategories(devices, cameras),
+    devicesAreReal: true,
+  };
 }
 
 const SCENE_ICONS = ["sun", "moon", "film", "away", "focus"];
@@ -414,11 +447,18 @@ function nowPlayingFromApi(np: NowPlayingApiResponse | null): NowPlayingData {
 
 // ─── Loader ───────────────────────────────────────────────────
 
-async function load() {
-  if (state.loading) return;
-  state.loading = true;
+function load(): Promise<void> {
+  state.loading ??= readHome().finally(() => {
+    state.loading = null;
+  });
+  return state.loading;
+}
+
+async function readHome(): Promise<void> {
+  state.missing = true;
   try {
-    const [settings, devices, rooms, schedules, recipes, viewer, weather, nowPlaying] = await Promise.allSettled([
+    const before = viewerTurn();
+    const [settings, devices, rooms, schedules, recipes, , weather, nowPlaying] = await Promise.allSettled([
       api.getSettings(),
       api.listDevices(),
       api.listRooms(),
@@ -428,13 +468,14 @@ async function load() {
       api.getWeather(),
       api.getNowPlaying(),
     ]);
+    const viewer = currentViewer();
+    // The viewer changed meanwhile, so some of this may be the last person's: read it again.
+    if (viewerTurn() !== before) return await readHome();
 
     const sOK = settings.status === "fulfilled" ? (settings.value as Settings) : null;
-    const dOK = devices.status === "fulfilled" ? devices.value : [];
     const roomNameById = new Map(
       (rooms.status === "fulfilled" ? rooms.value : []).map((r) => [r.id, r.name] as const),
     );
-    const schOK = schedules.status === "fulfilled" ? schedules.value : [];
     const rcOK = recipes.status === "fulfilled" ? recipes.value : [];
     // A rejected fetch is "unreachable", not `{enabled:false}`, and keeps the last reading.
     const weatherAnswered = weather.status === "fulfilled";
@@ -443,38 +484,38 @@ async function load() {
     // The load's answer counts toward the 4XX run like any poll's.
     setNowPlayingBackoff(npOK);
 
-    const ctlDevices: DeviceData[] = [];
-    const cams: CameraData[] = [];
-    for (const d of dOK) {
-      const k = inferKind(d);
-      if (k === "camera") cams.push(cameraFromApi(d));
-      else ctlDevices.push(deviceFromApi(d, k, roomNameById));
-    }
+    // A read that failed keeps what this same viewer was last told: it does not mean there is none.
+    const last = isAnotherViewer(state.viewer, viewer) ? EMPTY_HOME : state.data;
+    const house = devices.status === "fulfilled" ? houseFrom(devices.value, roomNameById) : last;
 
-    const userName = (sOK?.user_name && sOK.user_name.trim()) || EMPTY_HOME.user;
+    // Blank when none is set, or when the pond kept it from a visitor: never a stand-in.
+    // On a first load the name may have come before the role changed, and a visitor is sent none.
+    const userName = viewer?.known && viewer.visitor ? "" : sOK ? (sOK.user_name?.trim() ?? "") : last.user;
 
     // Field by field, never spread over an older object: a spread keeps slices nobody asked for.
     state.data = {
       user: userName,
-      devices: ctlDevices,
-      cameras: cams,
-      rooms: deriveRooms(ctlDevices),
-      categories: deriveCategories(ctlDevices, cams),
-      scenes: scenesFromSchedules(schOK),
+      devices: house.devices,
+      cameras: house.cameras,
+      rooms: house.rooms,
+      categories: house.categories,
+      scenes: schedules.status === "fulfilled" ? scenesFromSchedules(schedules.value) : last.scenes,
       weather: weatherAnswered ? weatherFromApi(wOK) : state.data.weather,
       weatherEnabled: weatherAnswered ? Boolean(wOK?.enabled) : state.data.weatherEnabled,
       weatherStatus: weatherStatusFor(weatherAnswered, wOK),
-      devicesAreReal: true,
+      devicesAreReal: house.devicesAreReal,
       nowPlaying: nowPlayingFromApi(npOK),
     };
     state.routines = routinesFromRecipes(rcOK);
-    state.routinesViewer = viewer.status === "fulfilled" ? viewer.value : null;
+    state.viewer = viewer;
+    state.turn = before;
+    // A list that could not be read is still short for whoever it was short for.
+    if (recipes.status === "fulfilled" || viewer?.visitor) state.routinesViewer = viewer;
     state.loaded = true;
+    state.missing = [settings, devices, rooms, schedules].some((read) => read.status === "rejected");
     emit();
   } catch {
     // Keep what the last successful load left (the empty home before the first).
-  } finally {
-    state.loading = false;
   }
 }
 
@@ -499,8 +540,8 @@ if (typeof window !== "undefined") {
     void refreshWeather();
     void refreshNowPlaying();
   });
-  // Who this browser is linked to may have changed, and with it which routines the pond sends.
   window.addEventListener("focus", () => void refreshRoutines());
+  followViewer(() => void readForViewer());
 }
 
 // ─── Public API ───────────────────────────────────────────────
@@ -534,16 +575,45 @@ export function refreshHomeData(): Promise<void> {
   return load();
 }
 
-/** Re-fetches just the routines, with who they were read for. */
+/** Re-fetches just the routines, which are then this viewer's. */
 async function refreshRoutines(): Promise<void> {
   try {
-    const [viewer, recipes] = await Promise.all([readViewer(), api.listRecipes()]);
+    const before = viewerTurn();
+    const recipes = await api.listRecipes();
+    // The last person's: `readForViewer` reads this one's.
+    if (viewerTurn() !== before) return;
     state.routines = routinesFromRecipes(recipes);
-    state.routinesViewer = viewer;
+    state.routinesViewer = currentViewer();
     emit();
   } catch {
     // Keep the last list, and who it was read for.
   }
+}
+
+/** All of Home again once `turn` rises; learning that this is a visitor corrects only the wording. */
+async function readForViewer(): Promise<void> {
+  const turn = viewerTurn();
+  if (isAnotherViewer(state.viewer, currentViewer())) {
+    const { weather, weatherEnabled, weatherStatus, nowPlaying } = state.data;
+    // Gone at once: a load, or one under way, waits for the slowest answer, which can take seconds.
+    state.data = { ...EMPTY_HOME, weather, weatherEnabled, weatherStatus, nowPlaying };
+    state.routines = [];
+    emit();
+  }
+  // A load under way answers for whoever asked it, so it ends before the two are compared.
+  await state.loading;
+  const viewer = currentViewer();
+  if (!isAnotherViewer(state.viewer, viewer)) {
+    state.viewer = viewer;
+    if (state.routinesViewer) state.routinesViewer = viewer;
+    emit();
+    // A load that met the change itself has read for this viewer, though maybe not all of it.
+    if (state.turn === turn && (turn === 0 || !state.missing)) return;
+  }
+  await untilRead(async () => {
+    await load();
+    if (state.missing) throw new Error("part of Home could not be read");
+  }, () => viewerTurn() !== turn);
 }
 
 /** Re-fetches just the weather slice, without the full dashboard reload. */
@@ -596,9 +666,12 @@ export async function controlNowPlaying(action: MusicControlAction): Promise<voi
 export function __resetHubDataForTests(): void {
   state.data = EMPTY_HOME;
   state.routines = [];
+  state.viewer = null;
+  state.turn = 0;
   state.routinesViewer = null;
   state.loaded = false;
-  state.loading = false;
+  state.missing = false;
+  state.loading = null;
   // Poll state is module state and would otherwise leak into the next test.
   nowPlayingBackoff = null;
   backoffTicks = 0;

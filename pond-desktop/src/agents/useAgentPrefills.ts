@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/PondApiClient";
 import { ApiError, type PrefillReport } from "../api/types";
+import { useViewerTurn } from "../hooks/useViewer";
 
 /** Often enough that a build reads as moving, rarely enough that a Jetson is not asked about it every second. */
 export const PREFILL_ACTIVE_POLL_MS = 5_000;
@@ -36,6 +37,7 @@ export function useAgentPrefills(): PrefillsState {
   const [report, setReport] = useState<PrefillReport | null>(null);
   const [supported, setSupported] = useState(true);
   const [round, setRound] = useState(0);
+  const turn = useViewerTurn();
   const [busy, setBusy] = useState<Record<string, true>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
 
@@ -63,7 +65,7 @@ export function useAgentPrefills(): PrefillsState {
       live = false;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [supported, round]);
+  }, [supported, round, turn]);
 
   const refresh = useCallback(() => setRound((n) => n + 1), []);
 

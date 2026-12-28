@@ -2,10 +2,11 @@
 // as object URLs of token-fetched bytes: a bare attachment URL 401s in `<img src>`.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, renderHook, screen, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { ChatHubView } from "./ChatHub";
 import { api } from "../../api/PondApiClient";
 import { ApiError } from "../../api/types";
+import { __resetViewerForTests, useViewer, viewerMayHaveChanged } from "../../hooks/useViewer";
 import type { ChatEvent, VisionStatus } from "../../api/types";
 import { __resetChatRunForTests, openSession } from "../../state/chatRunStore";
 import { assistantRow, keptToolRow, userRow } from "../../test-support/keptRows";
@@ -15,6 +16,7 @@ import type { PreparedImage } from "../../lib/imageAttach";
 
 vi.mock("../../api/PondApiClient", () => ({
   api: {
+    deviceSelf: vi.fn().mockResolvedValue({ device_id: "d1", profile: null, role: "owner" }),
     getSettings: vi.fn().mockResolvedValue({ user_name: "", show_turn_stats: false }),
     getModelCapabilities: vi.fn().mockResolvedValue({
       thinking: false,
@@ -68,12 +70,32 @@ beforeEach(() => {
   // Re-set each test: `mockResolvedValue` overrides outlive the test that set them.
   vi.clearAllMocks();
   __resetChatRunForTests();
+  __resetViewerForTests();
   vi.mocked(api.getVisionStatus).mockResolvedValue(READY_STATUS);
   vi.mocked(prepareImage).mockResolvedValue(fakePrepared());
 });
 
 afterEach(() => {
   cleanup();
+});
+
+it("greets a visitor by no name once this browser is no longer a member's", async () => {
+  vi.mocked(api.getSettings).mockResolvedValue({ user_name: "Ada" } as never);
+  vi.mocked(api.listSuggestions).mockResolvedValue({ suggestions: [{ prompt: "Ring the clinic?" }] } as never);
+  // As AppContext does.
+  renderHook(() => useViewer());
+  render(<ChatHubView />);
+  await screen.findByText(/^Morning, Ada/);
+  expect(await screen.findByText("Ring the clinic?")).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Message input"), { target: { value: "half a thought" } });
+
+  vi.mocked(api.getSettings).mockRejectedValue(new Error("offline"));
+  vi.mocked(api.listSuggestions).mockResolvedValue({ suggestions: [] } as never);
+  vi.mocked(api.deviceSelf).mockResolvedValueOnce({ device_id: "d1", profile: null, role: "guest" });
+  await act(async () => viewerMayHaveChanged());
+  expect(screen.queryByText(/^Morning, Ada/)).toBeNull();
+  expect(screen.queryByText("Ring the clinic?")).toBeNull();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Message input").value).toBe("half a thought");
 });
 
 describe("ChatHubView — history images", () => {

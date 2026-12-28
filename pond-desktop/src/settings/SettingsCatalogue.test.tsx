@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, render, screen, fireEvent, waitFor, cleanup, within } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, cleanup, within } from "@testing-library/react";
 import { SettingsCatalogueView } from "./SettingsCatalogue";
 import { summariseRetitle, parseText } from "./catalogueView";
 import { api } from "../api/PondApiClient";
+import { __resetViewerForTests } from "../hooks/useViewer";
 import { ApiError } from "../api/types";
 import { SETUP_WAITING, makeConnections } from "../network/connectionsFixtures";
 
@@ -127,6 +128,7 @@ function rowFor(label: string): HTMLElement {
 }
 
 beforeEach(() => {
+  __resetViewerForTests();
   vi.clearAllMocks();
   mockApi.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: "owner" });
   deviceZoneValue = "Africa/Nairobi";
@@ -179,22 +181,6 @@ describe("SettingsCatalogue", () => {
       expect(screen.getByLabelText<HTMLInputElement>("Your name").value).toBe("Liz");
       expect(screen.getAllByText(/^Could not check/)).toHaveLength(2);
       expect(screen.queryByLabelText("Latitude")).toBeNull();
-    });
-
-    it("is read again, without the visitor's draft, once the browser is a member's", async () => {
-      mockApi.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: "guest" });
-      await renderPage(BLANKS);
-      open("Account & Home");
-      fireEvent.change(screen.getByLabelText("Location"), { target: { value: "Mombasa" } });
-
-      mockApi.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: "member" });
-      mockApi.getSettings.mockResolvedValue({ ...BLANKS, user_name: "Liz", weather_location_name: "Nairobi" });
-      await act(async () => {
-        window.dispatchEvent(new Event("focus"));
-      });
-      open("Account & Home");
-      expect(screen.getByLabelText<HTMLInputElement>("Your name").value).toBe("Liz");
-      expect(screen.getByLabelText<HTMLInputElement>("Location").value).toBe("Nairobi");
     });
 
     it("is nothing for the household, whose blanks are the truth", async () => {

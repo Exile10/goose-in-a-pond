@@ -6,6 +6,7 @@
 
 import type { Dispatch } from "react";
 import type { SseFrame } from "../player/sse";
+import { ApiError } from "../api/types";
 import type {
   HouseholdNotice,
   NotificationHistoryResponse,
@@ -24,6 +25,9 @@ export interface FeedApi {
 
 /** Pauses between reconnects, in ms; the last repeats. */
 export const RECONNECT_PAUSES_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
+
+/** Before a refused feed is asked for again: only a change of role can open it. */
+export const REFUSED_PAUSE_MS = 10 * 60_000;
 
 type Sleep = (ms: number, signal: AbortSignal) => Promise<void>;
 
@@ -70,21 +74,33 @@ export function noticeFromFrame(
   return isTransient(notice) ? null : notice;
 }
 
-/** Run `connect` until `signal` aborts, pausing longer after each failure in a row. */
+/**
+ * Run `connect` until `signal` aborts, pausing longer after each failure in a row, and longest while
+ * it is `refused`, which is warned of once.
+ */
 async function keepConnected(
   name: string,
   connect: () => Promise<void>,
   signal: AbortSignal,
   wait: Sleep,
+  refused: (err: unknown) => boolean = () => false,
 ): Promise<void> {
   let failures = 0;
+  let warned = false;
   while (!signal.aborted) {
     try {
       await connect();
       // The stream ended on its own (a server restart): reconnect after the shortest pause.
       failures = 0;
+      warned = false;
     } catch (err) {
       if (signal.aborted) return;
+      if (refused(err)) {
+        if (!warned) console.warn(`[${name}] the Pond refuses this feed; asked for again now and then`, err);
+        warned = true;
+        await wait(REFUSED_PAUSE_MS, signal);
+        continue;
+      }
       console.warn(`[${name}] feed failed; reconnecting`, err);
       failures += 1;
     }
@@ -117,12 +133,16 @@ export function followHouseholdNotices(
           throw new Error("the notification history answer is not one");
         }
       } catch (err) {
-        dispatch({ type: "SET_NOTICE_FEED_FAILED", payload: true });
+        if (!signal.aborted) dispatch({ type: "SET_NOTICE_FEED_FAILED", payload: true });
         throw err;
       }
+      // Stopped while it read: that answer was for the viewer before.
+      if (signal.aborted) return;
       dispatch({ type: "SET_NOTICE_FEED_FAILED", payload: false });
       dispatch({ type: "MERGE_HOUSEHOLD_NOTICES", payload: history.notifications });
       for await (const frame of api.streamNotifications(history.device_id, signal)) {
+        // A chunk read before the stop can still hold frames.
+        if (signal.aborted) return;
         const notice = noticeFromFrame(frame, history.device_id);
         if (notice) dispatch({ type: "MERGE_HOUSEHOLD_NOTICES", payload: [notice] });
       }
@@ -190,7 +210,10 @@ export function runFromFrame(
   return { toast, run };
 }
 
-/** Schedule and rule runs as they start and finish: a toast, and the run's card. */
+/**
+ * Schedule and rule runs as they start and finish: a toast, and the run's card. The Pond refuses
+ * them to a visitor. AppContext opens the feed again at once for the next viewer it sees.
+ */
 export function followScheduleRuns(
   api: FeedApi,
   dispatch: Dispatch<AppAction>,
@@ -201,6 +224,7 @@ export function followScheduleRuns(
     "schedules",
     async () => {
       for await (const frame of api.streamScheduleEvents(signal)) {
+        if (signal.aborted) return;
         const parsed = runFromFrame(frame);
         if (!parsed) continue;
         dispatch({ type: "SCHEDULE_RESULT", payload: parsed.toast });
@@ -210,5 +234,6 @@ export function followScheduleRuns(
     },
     signal,
     wait,
+    (err) => err instanceof ApiError && err.status === 403,
   );
 }

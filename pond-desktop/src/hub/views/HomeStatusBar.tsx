@@ -20,6 +20,8 @@ export interface HomeStatusBarProps {
   hideTemp?: boolean;
   /** The name the pond knows, for the monogram. Empty string when it has none. */
   userName: string;
+  /** What to say of an empty name in place of "No name set", when the pond may have kept it back. */
+  nameKept?: string | null;
   /** The one-sentence line under the greeting -- weather and what's due, or quiet. */
   subtitle: string;
 }
@@ -31,6 +33,7 @@ export function HomeStatusBar({
   temp,
   hideTemp = false,
   userName,
+  nameKept = null,
   subtitle,
 }: HomeStatusBarProps): React.ReactElement {
   // `useNow` re-ticks: a shelf panel is never reloaded, so a mount-time clock goes stale.
@@ -121,7 +124,7 @@ export function HomeStatusBar({
         <span
           className="hbar__avatar"
           role="img"
-          aria-label={name ? `Signed in as ${name}` : "No name set"}
+          aria-label={name ? `Signed in as ${name}` : (nameKept ?? "No name set")}
         >
           {monogram || (
             <HubIco

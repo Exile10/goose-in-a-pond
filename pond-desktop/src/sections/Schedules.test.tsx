@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
 import { Schedules } from "./Schedules";
 import { api } from "../api/PondApiClient";
+import { __resetViewerForTests } from "../hooks/useViewer";
 import type { HouseholdProfile, Schedule } from "../api/types";
 
 // ── Mock PondApiClient ────────────────────────────────────────────────────────
@@ -64,6 +65,7 @@ function renderSchedules() {
 }
 
 beforeEach(() => {
+  __resetViewerForTests();
   vi.resetAllMocks();
   vi.mocked(api.listProfiles).mockResolvedValue({ profiles: [] });
   vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "owner" });
@@ -125,22 +127,6 @@ describe("Schedules section", () => {
       expect(screen.getAllByText(NOT_SHOWN)).toHaveLength(1);
     });
 
-    it("closes a form opened on a blank once the browser is a member's, and reads what it asks", async () => {
-      vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: null });
-      vi.mocked(api.listSchedules).mockResolvedValue([kept]);
-      renderSchedules();
-      fireEvent.click(await screen.findByRole("button", { name: "Edit schedule" }));
-
-      vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "member" });
-      vi.mocked(api.listSchedules).mockResolvedValue([activeSchedule]);
-      await act(async () => {
-        window.dispatchEvent(new Event("focus"));
-      });
-      expect(screen.queryByLabelText("Schedule prompt")).toBeNull();
-      expect(screen.getByText("Give me a morning briefing")).toBeTruthy();
-      expect(screen.queryByText(NOT_SHOWN)).toBeNull();
-    });
-
     it("is not what a member with a schedule that asks nothing is on", async () => {
       vi.mocked(api.listSchedules).mockResolvedValue([
         { ...activeSchedule, prompt: "", kind: { type: "webhook", webhook_url: "http://nas.local/run" }, made_by: null },
@@ -181,7 +167,7 @@ describe("Schedules section", () => {
     renderSchedules();
 
     await waitFor(() => {
-      expect(screen.getByText(/network error/i)).toBeTruthy();
+      expect(screen.getByText(/^Could not reach the server/)).toBeTruthy();
     });
   });
 
@@ -428,6 +414,53 @@ describe("Schedules edit", () => {
     save();
     await waitFor(() => expect(screen.getByText(/Nothing changed/)).toBeTruthy());
     expect(api.updateSchedule).not.toHaveBeenCalled();
+  });
+});
+
+describe("a slow save of a schedule", () => {
+  const field = (label: string) => screen.queryByLabelText<HTMLInputElement>(label);
+  const press = (name: string | RegExp) => fireEvent.click(screen.getAllByRole("button", { name })[0]);
+  let end: (saved: Schedule) => void = () => {};
+  const slow = () => new Promise<Schedule>((resolve) => { end = resolve; });
+
+  it("leaves a newer form open once an update ends", async () => {
+    vi.mocked(api.listSchedules).mockResolvedValue([activeSchedule]);
+    vi.mocked(api.updateSchedule).mockReturnValue(slow());
+    renderSchedules();
+    fireEvent.click(await screen.findByRole("button", { name: "Edit schedule" }));
+    fireEvent.change(field("Schedule name")!, { target: { value: "Dawn" } });
+    press("Update Schedule");
+    press("Cancel");
+    press(/New Schedule/);
+    fireEvent.change(field("Schedule name")!, { target: { value: "Rubbish" } });
+    await act(async () => end(activeSchedule));
+    expect(field("Schedule name")?.value).toBe("Rubbish");
+  });
+
+  it("leaves a newer form as it is once a create ends, and clears one that was only closed", async () => {
+    vi.mocked(api.listSchedules).mockResolvedValue([]);
+    vi.mocked(api.createSchedule).mockImplementation(slow);
+    renderSchedules();
+    await act(async () => {});
+    const fill = (name: string) => {
+      fireEvent.change(field("Schedule name")!, { target: { value: name } });
+      fireEvent.change(field("Schedule prompt")!, { target: { value: "Bins" } });
+    };
+    press(/New Schedule/);
+    fill("Dawn");
+    press("Create Schedule");
+    press("Cancel");
+    press(/New Schedule/);
+    fill("Rubbish");
+    await act(async () => end(activeSchedule));
+    expect(field("Schedule name")?.value).toBe("Rubbish");
+    expect(field("Schedule prompt")?.value).toBe("Bins");
+
+    press("Create Schedule");
+    press("Cancel");
+    await act(async () => end(activeSchedule));
+    press(/New Schedule/);
+    expect(field("Schedule name")?.value).toBe("");
   });
 });
 

@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@heroui/react";
 import { Switch } from "../components/Switch";
 
@@ -33,7 +33,7 @@ import { modelLabel, rolesFor } from "../sections/models/modelsView";
 import { diffSettings, foldServerState } from "./state";
 import { parseText, summariseRetitle, textValue } from "./catalogueView";
 import { ErrorBanner, SkeletonList } from "../components/shared";
-import { keptLine, useViewer, type Viewer } from "../hooks/useViewer";
+import { forThisViewer, keptLine, useViewer, viewerTurn } from "../hooks/useViewer";
 import { FactoryResetModal } from "./FactoryResetModal";
 import {
   CATALOGUE,
@@ -506,12 +506,11 @@ function EntryRow({
 
 export function SettingsCatalogueView({ onBack }: { onBack?: () => void } = {}) {
   const { viewer, turn } = useViewer();
-  return <SettingsCataloguePage key={turn} viewer={viewer} onBack={onBack} />;
-}
-
-function SettingsCataloguePage({ viewer, onBack }: { viewer: Viewer | null; onBack?: () => void }) {
   const [settings, setSettings] = useState<Partial<Settings>>({});
   const [baseline, setBaseline] = useState<Partial<Settings>>({});
+  /** The viewer's `turn` they were read in. Until it is this one, a blank may be one held back. */
+  const [readIn, setReadIn] = useState<number | null>(null);
+  const isRead = readIn === turn;
   const [models, setModels] = useState<ModelEntry[] | null>(null);
   const [zones, setZones] = useState<ZoneChoice[]>([]);
   const [audio, setAudio] = useState<AudioDeviceStatus | null>(null);
@@ -577,11 +576,13 @@ function SettingsCataloguePage({ viewer, onBack }: { viewer: Viewer | null; onBa
     }
   }, []);
 
+  const baselineRef = useRef(baseline);
+  baselineRef.current = baseline;
   const load = useCallback(() => {
     setLoading(true);
     setLoadError(null);
-    api
-      .getSettings()
+    const asked = viewerTurn();
+    forThisViewer(api.getSettings())
       .then((s) => {
         // Checked, not trusted: `request` casts any body (e.g. `dev:vite`'s index.html) to `T`.
         if (!s || typeof s !== "object" || Array.isArray(s)) {
@@ -590,14 +591,16 @@ function SettingsCataloguePage({ viewer, onBack }: { viewer: Viewer | null; onBa
           );
           return;
         }
-        setSettings(s);
+        // What was typed stays, but never over a value that has changed or was kept back until now.
+        setSettings((typed) => ({ ...typed, ...diffSettings(baselineRef.current, s) }));
         setBaseline(structuredClone(s));
+        setReadIn(asked);
       })
       .catch((e) => setLoadError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
   }, []);
 
-  useEffect(load, [load]);
+  useEffect(load, [load, turn]);
 
   useEffect(() => {
     // A registry failure only degrades lookups to text boxes; not a load error.
@@ -962,7 +965,7 @@ function SettingsCataloguePage({ viewer, onBack }: { viewer: Viewer | null; onBa
           </button>
           <Button
             variant="primary"
-            isDisabled={!dirty || saving || errorCount > 0}
+            isDisabled={!isRead || !dirty || saving || errorCount > 0}
             onPress={save}
           >
             {saveLabel}
@@ -977,7 +980,7 @@ function SettingsCataloguePage({ viewer, onBack }: { viewer: Viewer | null; onBa
           )}
           onComplete={() => {
             setCalibrating(false);
-            // Calibration writes server-side, so re-read; `foldServerState` keeps other edits in progress.
+            // Calibration writes server-side, so re-read, which keeps other edits in progress.
             void load();
           }}
           onCancel={() => setCalibrating(false)}
@@ -1022,8 +1025,8 @@ function SettingsCataloguePage({ viewer, onBack }: { viewer: Viewer | null; onBa
         </p>
       )}
 
-      {loading || viewer === null ? (
-        <SkeletonList rows={8} />
+      {loading || viewer === null || !isRead ? (
+        !loadError && <SkeletonList rows={8} />
       ) : (
         <>
           <section

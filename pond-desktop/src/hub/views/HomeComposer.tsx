@@ -3,7 +3,8 @@
 // account of how fragile that math is), so this doesn't touch that column at all -- it's a second,
 // independent entry point that simply doesn't render below the width those panels use.
 
-import { useState, type FormEvent, type KeyboardEvent } from "react";
+import { type FormEvent, type KeyboardEvent } from "react";
+import { useChatDraft } from "../../hooks/useChatDraft";
 import { HubIco } from "../primitives/HubIco";
 import { micEl } from "../primitives/icons";
 import { sendsMessage, useEnterSends } from "../state/enterSendsStore";
@@ -17,7 +18,7 @@ export interface HomeComposerProps {
 }
 
 export function HomeComposer({ onAsk, onTalk }: HomeComposerProps) {
-  const [text, setText] = useState("");
+  const [text, setText] = useChatDraft("home");
   const { enterSends } = useEnterSends();
 
   function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {

@@ -9,6 +9,7 @@ import {
 import { useAppDispatch, useAppState } from "../../state/useAppContext";
 import { api } from "../../api/PondApiClient";
 import type { HouseholdNotice, ScheduleRunNotification } from "../../api/types";
+import { keptLine, useViewer } from "../../hooks/useViewer";
 import { listedNotices, openSection, openSessionId, openWatchId } from "../../state/householdNotices";
 import {
   CATEGORY_COLOR,
@@ -192,6 +193,9 @@ export function NotificationsView({ go }: NotificationsViewProps) {
   const dispatch = useAppDispatch();
   const { serverOnline, scheduleRuns, householdNotices, noticeFeedFailed } = useAppState();
   const [saveFailed, setSaveFailed] = useState(false);
+  const { viewer } = useViewer();
+  /** The household's notices are left out for a visitor, so an empty list is not all there is. */
+  const kept = keptLine(viewer, "noticesNotShown");
 
   // Both lists are kept fresh by AppContext, so nothing is fetched here.
   const items = useMemo<Notification[]>(() => {
@@ -257,7 +261,7 @@ export function NotificationsView({ go }: NotificationsViewProps) {
           <div className="nfeed__sub">
             {unreadCount > 0
               ? t("notifications.unread", { count: unreadCount })
-              : t("notifications.caughtUp")}
+              : viewer && !kept && t("notifications.caughtUp")}
           </div>
         </div>
         <button
@@ -286,14 +290,21 @@ export function NotificationsView({ go }: NotificationsViewProps) {
         </div>
       )}
 
+      {kept && groups.length > 0 && <div className="nfeed__offline-note">{kept}</div>}
+
+      {/* Which empty text is true depends on who is looking. */}
+      {groups.length === 0 && !viewer && (
+        <div className="nfeed__empty" aria-busy="true">{t("viewer.checking")}</div>
+      )}
+
       {/* empty state */}
-      {groups.length === 0 && (
+      {groups.length === 0 && viewer && (
         <div className="nfeed__empty">
           <div className="nfeed__empty-icon">
             <Bell size={24} color="var(--pp)" strokeWidth={2} />
           </div>
-          <div className="nfeed__empty-title">{t("notifications.emptyTitle")}</div>
-          <div className="nfeed__empty-body">{t("notifications.emptyBody")}</div>
+          <div className="nfeed__empty-title">{kept ?? t("notifications.emptyTitle")}</div>
+          {!kept && <div className="nfeed__empty-body">{t("notifications.emptyBody")}</div>}
         </div>
       )}
 

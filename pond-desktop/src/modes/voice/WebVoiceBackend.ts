@@ -72,6 +72,7 @@ export class WebVoiceBackend implements VoiceBackend {
 
   private serverUrl: string;
   private cancelled = false;
+  private destroyed = false;
   private pipelineActive = false;
   private abortController: AbortController | null = null;
   private ttsSource: AudioBufferSourceNode | null = null;
@@ -288,6 +289,7 @@ export class WebVoiceBackend implements VoiceBackend {
   }
 
   startWakeListener(word: string, variants: string[]): void {
+    if (this.destroyed) return;
     this._wakeWord = word;
     this._wakeNorm = [word.toLowerCase().trim(), ...variants.map((v) => v.toLowerCase().trim()).filter(Boolean)];
     this.stopWakeInternal();
@@ -310,6 +312,20 @@ export class WebVoiceBackend implements VoiceBackend {
   playPing(): void { playPingTone(); }
 
   destroy(): void {
+    this.destroyed = true;
+    // What is still being read belongs to a screen that is gone.
+    this.onAudioLevel = null;
+    this.onStateChange = null;
+    this.onTranscript = null;
+    this.onAgentToken = null;
+    this.onToolCall = null;
+    this.onError = null;
+    this.onWaiting = null;
+    this.onSessionId = null;
+    this.onResponseMeta = null;
+    this.onWakeDetected = null;
+    this.onWakeInterrupt = null;
+    this.onDismissed = null;
     this.cancelPipeline();
     this.stopWakeInternal();
     this.closeMic();

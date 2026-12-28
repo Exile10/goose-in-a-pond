@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/PondApiClient";
 import type { AgentRecipe } from "../api/types";
-import { useViewer } from "../hooks/useViewer";
+import { forThisViewer, useViewer } from "../hooks/useViewer";
 
 /**
  * The household's recipes, with the loading and error state both screens draw the same way. The
@@ -16,8 +16,7 @@ export function useRecipeList() {
   const reload = useCallback(() => {
     setLoading(true);
     setError(null);
-    api
-      .listRecipes()
+    forThisViewer(api.listRecipes())
       .then((res) => setRecipes(Array.isArray(res) ? res : []))
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));

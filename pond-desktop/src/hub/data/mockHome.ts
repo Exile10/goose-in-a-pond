@@ -144,10 +144,10 @@ const SILENT_PLAYER: NowPlayingData = {
 
 /**
  * What a household sees before their pond has answered: empty, so nothing can pass for a real
- * house. `user` stays because a name to greet claims nothing about the home.
+ * house, and no name, so nobody is greeted as someone else.
  */
 export const EMPTY_HOME: HomeData = {
-  user: "Jerry",
+  user: "",
   weather: NO_WEATHER,
   rooms: [],
   devices: [],
@@ -161,7 +161,7 @@ export const EMPTY_HOME: HomeData = {
 };
 
 export const HOME: HomeData = {
-  user: "Jerry",
+  user: "",
   weather: {
     temp: 64,
     cond: "Partly cloudy",

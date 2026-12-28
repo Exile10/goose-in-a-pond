@@ -300,6 +300,14 @@ describe("what the screen will not claim", () => {
     cleanup();
   });
 
+  it("greets nobody by name, and says nobody is signed in, when the pond gave no name", async () => {
+    const { DashboardGrid: Grid } = await mountWith({ ...base, user: "", nowPlaying: silent });
+    const { container } = render(<Grid sessionId="s" onNavigate={() => {}} onTalk={() => {}} />);
+    expect(container.querySelector(".hbar__subtitle")?.textContent).toMatch(/^Good \w+\.$/);
+    expect(screen.queryByLabelText(/^Signed in as/)).toBeNull();
+    cleanup();
+  });
+
   it("offers no transport for a music service that is not connected", async () => {
     const { DashboardGrid: Grid } = await mountWith({ ...base, nowPlaying: silent });
     render(<Grid sessionId="s" onNavigate={() => {}} onTalk={() => {}} />);

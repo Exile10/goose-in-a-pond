@@ -183,10 +183,15 @@ void i18n.use(initReactI18next).init({
     membersFailed: 'The household members could not be read, so this code can only be bound as the Pond decides. Reload this page to try again.',
   }, viewer: {
     notShown: 'Not shown on this device',
+    nameNotShown: 'Name not shown on this device',
     agentsNotShown: 'Not shown on this device: any agents other people here made',
     recipesNotShown: 'Not shown on this device: any recipes other people here made',
     routinesNotShown: 'Not shown on this device: any routines other people here made',
+    noticesNotShown: 'Not shown on this device: any notices meant for the household',
     notSure: 'Could not check what this device may be shown, so there may be more here',
+    checking: 'Checking what this device may be shown…',
+  }, account: {
+    listLine: 'Your profile and home',
   }, devices: {
     open: 'Open', notOpen: 'Not open',
   } } } },

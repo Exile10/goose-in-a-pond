@@ -6,6 +6,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../api/PondApiClient";
 import type { Proposal, ProposalDecision, Suggestion } from "../../api/types";
+import { useViewerTurn } from "../../hooks/useViewer";
 import { HubIco } from "./HubIco";
 import { HP_PATHS } from "./icons";
 import "./suggestion-queue.css";
@@ -64,6 +65,9 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
   const [listOpen, setListOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const turn = useViewerTurn();
+  /** The `turn` the proposals were last asked for in. */
+  const listedIn = useRef(turn);
 
   const shortPanel = useShortPanel();
 
@@ -74,8 +78,13 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
 
   useEffect(() => {
     let cancelled = false;
-    setListOpen(false);
-    setError(null);
+    // Read again for another turn, it leaves open what is open.
+    const again = listedIn.current !== turn;
+    listedIn.current = turn;
+    if (!again) {
+      setListOpen(false);
+      setError(null);
+    }
 
     async function load(): Promise<void> {
       if (!sessionId) {
@@ -88,10 +97,10 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
         const list = await api.listProposals(sessionId);
         if (cancelled) return;
         setProposals(list.proposals);
-        setActiveId(null);
+        if (!again) setActiveId(null);
       } catch {
         // No banner: an error would be the loudest thing on a screen meant to be quiet.
-        if (cancelled) return;
+        if (cancelled || again) return;
         setProposals([]);
         setActiveId(null);
       }
@@ -101,7 +110,7 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
     return () => {
       cancelled = true;
     };
-  }, [sessionId]);
+  }, [sessionId, turn]);
 
   // Needs no session (null on a cold launch), but refetches when one narrows the audience to personal.
   useEffect(() => {
@@ -123,7 +132,7 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
     return () => {
       cancelled = true;
     };
-  }, [sessionId]);
+  }, [sessionId, turn]);
 
   // Cleared on unmount so a pending toast can't setState on a gone component.
   useEffect(() => {

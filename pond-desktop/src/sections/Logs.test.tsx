@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ActivityEvent } from "../api/types";
+import { ApiError, type ActivityEvent } from "../api/types";
 
 vi.mock("../api/PondApiClient", () => ({
   api: {
@@ -9,6 +9,7 @@ vi.mock("../api/PondApiClient", () => ({
   },
 }));
 
+import "../i18n";
 import { api } from "../api/PondApiClient";
 import { Logs } from "./Logs";
 
@@ -54,6 +55,21 @@ describe("Activity log", () => {
     expect(screen.getByText("events in the last 24 hours")).toBeTruthy();
     expect(screen.getByTestId("activity-private-count").textContent)
       .toBe("1 of the 25 latest events hold private details");
+  });
+
+  it("drops what was read, and says it is not shown, once the pond refuses a visitor", async () => {
+    render(<Logs />);
+    expect(await screen.findByTestId("activity-total")).toBeTruthy();
+
+    vi.mocked(api.listActivity).mockRejectedValue(new ApiError(403, "guests may not read this"));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("Not shown on this device")).toBeTruthy();
+    expect(screen.queryAllByTestId("activity-row")).toHaveLength(0);
+    expect(screen.queryByText(/guests may not read this/)).toBeNull();
+    expect(screen.queryByText(/^No activity/)).toBeNull();
+    // Nothing was read, so nothing can be said of how private it is.
+    expect(screen.queryByText("Nothing private in the events shown")).toBeNull();
+    expect(screen.queryByTestId("activity-total")).toBeNull();
   });
 
   it("bounds the list by the window the select names", async () => {

@@ -4,6 +4,7 @@ import { api } from "../../api/PondApiClient";
 import type { AgentRecipe, DeviceSelf } from "../../api/types";
 import { Schedules } from "../../sections/Schedules";
 import { __resetHubDataForTests, refreshHomeData } from "../state/hubDataStore";
+import { __resetViewerForTests } from "../../hooks/useViewer";
 import { RoutinesView } from "./Routines";
 
 vi.mock("../../api/PondApiClient", () => ({
@@ -37,6 +38,7 @@ function answer(role: DeviceSelf["role"], recipes: AgentRecipe[]) {
 }
 
 beforeEach(() => {
+  __resetViewerForTests();
   __resetHubDataForTests();
   vi.mocked(api.getSettings).mockResolvedValue({} as never);
   vi.mocked(api.listDevices).mockResolvedValue([]);

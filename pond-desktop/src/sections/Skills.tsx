@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Card, CardContent, Button, Input } from "@heroui/react";
 import { Switch } from "../components/Switch";
 
@@ -7,8 +7,8 @@ import {
   Bell, Clock, Calendar, MessageCircle, Home, Shield, Lightbulb, Wrench, Music,
 } from "lucide-react";
 import { api } from "../api/PondApiClient";
-import { PageHeader, useConfirm } from "../components/shared";
-import { keptLine, useViewer, type Viewer } from "../hooks/useViewer";
+import { ErrorBanner, PageHeader, useConfirm } from "../components/shared";
+import { forThisViewer, keptLine, useViewer } from "../hooks/useViewer";
 import type { UserSkill } from "../api/types";
 
 // ── Icon set — a small curated palette, one lucide icon per skill kind ──
@@ -56,10 +56,6 @@ function SkillIcon({ icon, name, size = 16 }: { icon: string; name?: string; siz
 
 export function Skills() {
   const { viewer, turn } = useViewer();
-  return <SkillsPage key={turn} viewer={viewer} />;
-}
-
-function SkillsPage({ viewer }: { viewer: Viewer | null }) {
   const confirm = useConfirm();
   const [skills, setSkills] = useState<UserSkill[]>([]);
   const [loading, setLoading] = useState(true);
@@ -71,20 +67,30 @@ function SkillsPage({ viewer }: { viewer: Viewer | null }) {
   const [content, setContent] = useState("");
   const [showForm, setShowForm] = useState(false);
   const [editingSkill, setEditingSkill] = useState<UserSkill | null>(null);
+  /** Numbers each opening of the form, so a slow save closes only the one it was sent from. */
+  const formOpened = useRef(0);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   // The pond sends a visitor every skill with its instructions blank.
   const contentKept = editingSkill && !editingSkill.content ? keptLine(viewer) : null;
 
   function load() {
     setLoading(true);
-    api
-      .listSkills(true)
+    setLoadError(null);
+    forThisViewer(api.listSkills(true))
       .then((res) => setSkills(Array.isArray(res) ? res : []))
-      .catch((e) => setError(String(e)))
+      .catch((e) => setLoadError(String(e)))
       .finally(() => setLoading(false));
   }
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    // What was held back from the last viewer is no blank for this one to fill in.
+    setSkills([]);
+    if (editingSkill && !editingSkill.content) resetForm();
+    load();
+    // Only for another viewer, not for each edit begun.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [turn]);
 
   function resetForm() {
     setShowForm(false);
@@ -96,7 +102,13 @@ function SkillsPage({ viewer }: { viewer: Viewer | null }) {
     setContent("");
   }
 
+  function startCreate() {
+    formOpened.current += 1;
+    setShowForm(true);
+  }
+
   function startEdit(s: UserSkill) {
+    formOpened.current += 1;
     setEditingSkill(s);
     setName(s.name);
     setDescription(s.description);
@@ -120,6 +132,7 @@ function SkillsPage({ viewer }: { viewer: Viewer | null }) {
 
   async function save() {
     if (!name.trim() || !description.trim() || !content.trim()) return;
+    const form = formOpened.current;
     try {
       if (editingSkill) {
         await api.updateSkill(editingSkill.id, {
@@ -131,7 +144,7 @@ function SkillsPage({ viewer }: { viewer: Viewer | null }) {
       } else {
         await api.addSkill(name.trim(), description.trim(), content.trim(), icon);
       }
-      resetForm();
+      if (formOpened.current === form) resetForm();
       load();
     } catch (e) {
       setError(String(e));
@@ -164,7 +177,7 @@ function SkillsPage({ viewer }: { viewer: Viewer | null }) {
         action={
           <Button
             variant="secondary"
-            onPress={() => (showForm ? resetForm() : setShowForm(true))}
+            onPress={() => (showForm ? resetForm() : startCreate())}
           >
             {showForm ? null : <Plus size={14} />} {showForm ? "Cancel" : "Add Skill"}
           </Button>
@@ -246,10 +259,11 @@ function SkillsPage({ viewer }: { viewer: Viewer | null }) {
       {error && (
         <p className="text-error text-error--sm">{error}</p>
       )}
+      {loadError && <ErrorBanner error={loadError} onRetry={load} />}
 
       {loading || viewer === null ? (
         <p className="muted-12">Loading...</p>
-      ) : skills.length === 0 && !showForm ? (
+      ) : skills.length === 0 && !showForm && !loadError ? (
         <Card className="card">
           <CardContent className="card-body--list">
             <div className="empty-state">

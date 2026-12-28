@@ -165,6 +165,8 @@ export function useVoicePipeline(): VoicePipelineAPI {
       destroyed = true;
       backendRef.current?.destroy();
       backendRef.current = null;
+      // A turn cut off here reports no end, so the next backend would seem to be mid-turn.
+      dispatch({ type: "SET_VOICE_STATE", payload: "idle" });
     };
   }, [state.serverUrl]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -190,19 +192,21 @@ export function useVoicePipeline(): VoicePipelineAPI {
     const backend = backendRef.current;
     if (!backend || !wakeWord) return;
 
-    // Load calibrated variants
-    api.getSettings().then((s) => {
-      const variants: string[] = s.voice_wake_word_transcriptions ?? [];
+    let live = true;
+    const listen = (variants: string[]) => {
+      // Voice mode closed, or took another backend, while the variants were read.
+      if (!live || backendRef.current !== backend) return;
       wakeVariantsRef.current = variants;
       backend.startWakeListener(wakeWord, variants);
       dispatch({ type: "SET_VOICE_STATE", payload: "wait" });
-    }).catch(() => {
-      wakeVariantsRef.current = [];
-      backend.startWakeListener(wakeWord, []);
-      dispatch({ type: "SET_VOICE_STATE", payload: "wait" });
-    });
+    };
+    // Load calibrated variants
+    api.getSettings().then((s) => listen(s.voice_wake_word_transcriptions ?? [])).catch(() => listen([]));
 
-    return () => { backend.stopWakeListener(); };
+    return () => {
+      live = false;
+      backend.stopWakeListener();
+    };
   }, [wakeWord, dispatch]);
 
   // ── Conversational turn-taking ─────────────────────────
@@ -231,6 +235,7 @@ export function useVoicePipeline(): VoicePipelineAPI {
 
       dispatch({ type: "SET_VOICE_STATE", payload: "recording" });
       backend.recordWithVad(stateRef.current.sessionToken ?? undefined, stateRef.current.sessionId ?? undefined).then((blob) => {
+        if (backendRef.current !== backend) return;
         if (blob) {
           dispatch({ type: "SET_VOICE_STATE", payload: "thinking" });
           dispatch({
@@ -310,6 +315,7 @@ export function useVoicePipeline(): VoicePipelineAPI {
     }, maxSecs * 1000);
 
     backend.recordWithVad(stateRef.current.sessionToken ?? undefined, stateRef.current.sessionId ?? undefined).then((blob) => {
+      if (backendRef.current !== backend) return;
       clearTimers();
       if (blob) {
         dispatch({ type: "SET_VOICE_STATE", payload: "thinking" });

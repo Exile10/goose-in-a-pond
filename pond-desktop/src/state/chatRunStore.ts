@@ -456,12 +456,15 @@ function waitingOnQuestions(): boolean {
 /**
  * Words typed while the turn waits on its questions answer the first open one as "Other": the
  * pond hands them to the waiting turn, whose card then shows them. Only while the chat's batch
- * is still open, so they never start a second turn beside the first; otherwise they queue.
+ * is still open, so they never start a second turn beside the first; otherwise they queue. Once
+ * the conversation was left meanwhile, they go nowhere.
  */
 async function answerWaitingQuestions(text: string): Promise<void> {
   const sessionId = state.sessionId;
+  const left = () => state.sessionId !== sessionId;
   try {
     const open = sessionId ? await api.listQuestionBatches(sessionId) : [];
+    if (left()) return;
     if (open.some((b) => b.purpose === "chat" && b.state !== "waiting")) {
       const stream = api.chatStream(text, sessionId);
       const first = await stream.next();
@@ -471,6 +474,7 @@ async function answerWaitingQuestions(text: string): Promise<void> {
   } catch (e) {
     console.warn("Could not answer the waiting questions:", e);
   }
+  if (left()) return;
   state.queued = [...state.queued, text];
   commit();
 }

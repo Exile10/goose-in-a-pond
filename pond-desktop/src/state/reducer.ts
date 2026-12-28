@@ -38,6 +38,7 @@ export interface ContextCard {
 }
 
 const TRANSCRIPT_CAP = 50;
+const RUN_CAP = 50;
 
 export interface LastResponseMeta {
   modelName: string;
@@ -119,7 +120,8 @@ export type AppAction =
   | { type: "SET_NEEDS_ONBOARDING"; payload: boolean }
   | { type: "SCHEDULE_RESULT"; payload: ScheduleToast }
   | { type: "DISMISS_TOAST"; payload: string }
-  | { type: "SET_SCHEDULE_RUNS"; payload: ScheduleRunNotification[] }
+  /** Runs read from the Pond, added to those listed, which know whether they were read here. */
+  | { type: "MERGE_SCHEDULE_RUNS"; payload: ScheduleRunNotification[] }
   | { type: "ADD_SCHEDULE_RUN"; payload: ScheduleRunNotification }
   | {
       type: "UPDATE_SCHEDULE_RUN";
@@ -134,6 +136,8 @@ export type AppAction =
   | { type: "MARK_ALL_RUNS_READ" }
   /** History or live notices, already under their household ids; merged by id. */
   | { type: "MERGE_HOUSEHOLD_NOTICES"; payload: HouseholdNotice[] }
+  /** This browser became someone else's: drop the notices, runs and pop-ups of the viewer before. */
+  | { type: "FORGET_NOTICES" }
   | { type: "MARK_NOTICES_READ"; payload: string[] }
   | { type: "SET_NOTICE_FEED_FAILED"; payload: boolean }
   | { type: "SET_DEBRIEF_CONTEXT"; payload: DebriefContext | null }
@@ -345,8 +349,13 @@ export function reducer(state: AppState, action: AppAction): AppState {
         ),
       };
 
-    case "SET_SCHEDULE_RUNS": {
-      const runs = action.payload;
+    case "MERGE_SCHEDULE_RUNS": {
+      const readHere = new Map(state.scheduleRuns.map((r) => [r.id, r.read]));
+      const fresh = action.payload.map((r) => ({ ...r, read: readHere.get(r.id) ?? r.read }));
+      const ids = new Set(fresh.map((r) => r.id));
+      const runs = [...state.scheduleRuns.filter((r) => !ids.has(r.id)), ...fresh]
+        .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
+        .slice(0, RUN_CAP);
       return {
         ...state,
         scheduleRuns: runs,
@@ -358,7 +367,7 @@ export function reducer(state: AppState, action: AppAction): AppState {
       const run = action.payload;
       // Avoid duplicates — replace if same id exists (e.g. running -> completed)
       const filtered = state.scheduleRuns.filter((r) => r.id !== run.id);
-      const updated = [run, ...filtered].slice(0, 50);
+      const updated = [run, ...filtered].slice(0, RUN_CAP);
       return {
         ...state,
         scheduleRuns: updated,
@@ -409,6 +418,17 @@ export function reducer(state: AppState, action: AppAction): AppState {
       return {
         ...state,
         householdNotices: mergeNotices(state.householdNotices, action.payload),
+      };
+
+    case "FORGET_NOTICES":
+      return {
+        ...state,
+        householdNotices: [],
+        scheduleRuns: [],
+        unreadRunCount: 0,
+        scheduleToasts: [],
+        latestScheduleResult: null,
+        debriefContext: null,
       };
 
     case "MARK_NOTICES_READ": {

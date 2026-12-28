@@ -36,6 +36,11 @@ function names(devices: DeviceData[]): string {
   return `${n[0]}, ${n[1]} and ${n.length - 2} more`;
 }
 
+/** The name as a sentence ends on it; nothing when the pond gave none. */
+export function toName(user: string): string {
+  return user && `, ${user}`;
+}
+
 /** Most important first; the weather is already in the header, so it speaks only when nothing else does. */
 export function homeLine({ user, devices, weather, now }: HomeLineInput): string {
   const hour = now.getHours();
@@ -86,7 +91,7 @@ function skyLine(weather: WeatherData, hour: number, user: string): string {
   const wet = /rain|drizzle|shower|storm/.test(cond);
   const clear = /clear|sun/.test(cond);
 
-  if (hour < 6) return `It is ${weather.temp}°C out, ${user}. The house is quiet.`;
+  if (hour < 6) return `It is ${weather.temp}°C out${toName(user)}. The house is quiet.`;
   if (wet) return `${weather.cond} out, and ${weather.temp}°C.`;
   if (clear && hour < 12) return `Clear and ${weather.temp}°C this morning.`;
   if (clear) return `Clear and ${weather.temp}°C out.`;
@@ -95,8 +100,8 @@ function skyLine(weather: WeatherData, hour: number, user: string): string {
 
 /** The fallback when the pond knows nothing: a greeting claims nothing about the house. */
 function hourLine(hour: number, user: string): string {
-  if (hour < 6)  return `The house is quiet, ${user}.`;
-  if (hour < 12) return `Good morning, ${user}.`;
-  if (hour < 18) return `Good afternoon, ${user}.`;
-  return `Good evening, ${user}.`;
+  if (hour < 6)  return `The house is quiet${toName(user)}.`;
+  if (hour < 12) return `Good morning${toName(user)}.`;
+  if (hour < 18) return `Good afternoon${toName(user)}.`;
+  return `Good evening${toName(user)}.`;
 }

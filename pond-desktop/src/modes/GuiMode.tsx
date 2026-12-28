@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ToastContainer } from "../components/Toast";
 import { useAppState, useAppDispatch } from "../state/useAppContext";
+import { useViewerRestarts } from "../hooks/useViewer";
 import type { GuiSection } from "../desktopState";
 import { Hub } from "../hub/Hub";
 import { HubDrawer, type DrawerNav } from "../hub/HubDrawer";
@@ -61,6 +62,7 @@ export function GuiMode() {
   const state = useAppState();
   const dispatch = useAppDispatch();
   const [menuOpen, setMenuOpen] = useState(false);
+  const restarts = useViewerRestarts();
 
   function navigate(nav: DrawerNav) {
     if (nav.kind === "voice") {
@@ -84,7 +86,9 @@ export function GuiMode() {
           unread={centreUnreadCount(state.scheduleRuns, state.householdNotices)}
         />
         <main className="app-content">
-          <SectionContent section={state.section} />
+          {/* A page holds what one person read and typed, so it starts over for someone who may not
+              have it. Chat clears its own, to keep the message being written. */}
+          <SectionContent key={state.section === "chat" ? "chat" : restarts} section={state.section} />
         </main>
       </div>
       <HubDrawer
@@ -94,7 +98,7 @@ export function GuiMode() {
         onNavigate={navigate}
       />
       <ToastContainer />
-      <HubOverlay />
+      <HubOverlay key={restarts} />
     </div>
   );
 }

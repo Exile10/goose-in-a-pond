@@ -8,7 +8,7 @@ import { invoke, listen, isDesktopShell } from "../shell";
 import { api } from "../api/PondApiClient";
 import { isSignInRequired } from "../api/hostCredential";
 import { refreshHomeData } from "../hub/state/hubDataStore";
-import { setChatRunBridge, resumeActiveRun } from "./chatRunStore";
+import { resetConversation, resumeActiveRun, setChatRunBridge } from "./chatRunStore";
 import { DispatchCtx, StateCtx } from "./useAppContext";
 import { reducer, buildInitialState } from "./reducer";
 import {
@@ -17,6 +17,7 @@ import {
   inferRecipe,
 } from "./liveFeeds";
 import type { ScheduleRunNotification } from "../api/types";
+import { isAnotherViewer, leavesTheirsBehind, untilRead, useViewer } from "../hooks/useViewer";
 import { markdownToPlainText } from "../lib/markdownBlocks";
 
 /** Survives one dropped beat inside the registry's 5-minute online window; stays clear of the per-IP budget. */
@@ -25,17 +26,34 @@ const SELF_HEARTBEAT_MS = 120_000;
 export function AppContextProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(reducer, undefined, buildInitialState);
 
+  // Not before a request can be answered: until then every read fails.
+  const { viewer, turn } = useViewer(state.serverOnline && (!isDesktopShell() || !!state.sessionToken));
+  const viewerBefore = useRef(viewer);
+  // Declared before the feeds, so what they read for the next viewer lands on an empty list.
+  useEffect(() => {
+    const was = viewerBefore.current;
+    viewerBefore.current = viewer;
+    if (!was || !viewer || !isAnotherViewer(was, viewer)) return;
+    dispatch({ type: "FORGET_NOTICES" });
+    if (!leavesTheirsBehind(was, viewer)) return;
+    // Here, not in Chat: the open conversation outlives that screen.
+    resetConversation();
+    dispatch({ type: "SET_SESSION_ID", payload: null });
+    dispatch({ type: "CLEAR_TRANSCRIPT" });
+  }, [viewer]);
+
   // The live feeds live here, not in a section, so toasts and the bell work on every page.
-  // `serverUrl` is a dependency so a sidecar that moved ports gets fresh connections.
+  // `serverUrl` is a dependency so a sidecar that moved ports gets fresh connections, and `turn`
+  // because the history leaves out what a visitor may not see.
   useEffect(() => {
     if (!state.serverOnline) return;
     const controller = new AbortController();
     void followScheduleRuns(api, dispatch, controller.signal);
     void followHouseholdNotices(api, dispatch, controller.signal);
 
-    api
-      .getAllRecentRuns(5)
+    void untilRead(() => api.getAllRecentRuns(5), () => controller.signal.aborted)
       .then((runs) => {
+        if (!runs) return;
         const notifications: ScheduleRunNotification[] = runs.map((r) => ({
           id: r.id,
           scheduleId: r.schedule_id,
@@ -50,14 +68,11 @@ export function AppContextProvider({ children }: { children: ReactNode }) {
           excerpt: markdownToPlainText(r.result ?? r.error ?? "").slice(0, 80),
           recipe: inferRecipe(r.schedule_name),
         }));
-        dispatch({ type: "SET_SCHEDULE_RUNS", payload: notifications });
-      })
-      .catch((err) => {
-        console.warn("[schedules] recent runs could not be read (non-fatal):", err);
+        dispatch({ type: "MERGE_SCHEDULE_RUNS", payload: notifications });
       });
 
     return () => controller.abort();
-  }, [state.serverOnline, state.serverUrl]);
+  }, [state.serverOnline, state.serverUrl, turn]);
 
   // hubDataStore fetches at import, racing a cold server boot; refetch once online.
   useEffect(() => {

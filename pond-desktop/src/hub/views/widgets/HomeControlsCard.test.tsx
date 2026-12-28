@@ -1,7 +1,7 @@
 // A device that didn't answer reads "Not reporting", never "Off": that's a claim about the world.
 
-import { render, screen, cleanup, waitFor, fireEvent } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, render, screen, cleanup, waitFor, fireEvent } from "@testing-library/react";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 const listDevices = vi.fn();
 const invokeTool = vi.fn();
@@ -173,6 +173,19 @@ describe("when the device list cannot be read", () => {
     expect(await screen.findByText(/Could not reach the pond/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Add your first device/ })).toBeNull();
     expect(screen.queryByText(/Checking what the house holds/)).toBeNull();
+  });
+
+  it("asks again by itself after a short pause", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    listDevices.mockRejectedValueOnce(new Error("connection refused"));
+    mount();
+    await act(() => vi.advanceTimersByTimeAsync(1_999));
+    expect(screen.getByText(/Could not reach the pond/)).toBeTruthy();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(screen.getByText("Hall Lamp")).toBeTruthy();
   });
 
   /** A launch read often fails before the sidecar serves; the retry is the way back without a reload. */
