@@ -159,6 +159,17 @@ impl QuestionRepository for SqliteQuestionRepository {
         rows.iter().map(question_of).collect()
     }
 
+    async fn batch_unanswered(&self, batch_id: &str) -> Result<bool> {
+        let unanswered: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(state = 'answered'), 0) = 0 FROM questions WHERE batch_id = ?",
+        )
+        .bind(batch_id)
+        .fetch_one(&self.pool)
+        .await
+        .context("read whether a batch of questions was answered")?;
+        Ok(unanswered != 0)
+    }
+
     async fn for_session(&self, profile_id: &str, session_id: &str) -> Result<Vec<Question>> {
         let rows = sqlx::query(&format!(
             "SELECT {COLUMNS} FROM questions WHERE profile_id = ? AND session_id = ? \
@@ -380,6 +391,11 @@ mod tests {
             .await
             .unwrap();
         repo.mark_asked("jerry", "b1", noon()).await.unwrap();
+        assert!(repo.batch_unanswered("b1").await.unwrap());
+        assert!(
+            repo.batch_unanswered("never stored").await.unwrap(),
+            "nobody can have answered it"
+        );
 
         drive.asked_at = Some(noon());
         drive
@@ -392,6 +408,7 @@ mod tests {
             )
             .unwrap();
         assert!(repo.save(&drive).await.unwrap());
+        assert!(!repo.batch_unanswered("b1").await.unwrap());
         cook.asked_at = Some(noon());
         assert!(cook.skip(noon() + Duration::minutes(3)));
         assert!(repo.save(&cook).await.unwrap());

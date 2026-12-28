@@ -54,6 +54,7 @@ impl Database {
         "cards",
         "cart_items",
         "cart_prices",
+        "chat_sends",
         "check_in_plans",
         "check_ins",
         "connector_webhooks",
@@ -518,6 +519,24 @@ mod tests {
             templates.0, 1,
             "kept tables must survive the reset untouched"
         );
+    }
+
+    #[tokio::test]
+    async fn the_wipe_forgets_the_ids_phones_sent_messages_under() {
+        let tmp = tempdir().unwrap();
+        let db = Database::init(tmp.path()).await.unwrap();
+        sqlx::query("INSERT INTO chat_sends (device_id, client_message_id) VALUES ('phone', 'm')")
+            .execute(&db.system)
+            .await
+            .unwrap();
+
+        db.wipe_personal_data().await.unwrap();
+
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_sends")
+            .fetch_one(&db.system)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[tokio::test]

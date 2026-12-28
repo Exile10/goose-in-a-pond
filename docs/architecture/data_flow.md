@@ -73,7 +73,11 @@ Step by step, in `drive_turn`:
    turn this is from the authenticated device, never from the body.
 4. **User message**: `ChatService::persist_user_message_with_images` writes the user row (and image
    attachments) before inference, so a failed stream still leaves the question stored. The row id
-   is kept so a cancelled turn that said nothing can be retracted.
+   is kept so a cancelled turn that said nothing can be retracted, on its own. A message with a
+   `client_message_id` goes through `persist_user_message_once`, which stores the id with the row
+   or, when a stop took the id first, stores nothing and ends the run. `message_saved` waits until
+   step 5 is over and the conversation is seen to be the speaker's still: until then the question may
+   be taken back, with its record (`take_back_question`).
 5. **Waits**: a quiet compaction pass on this session is waited out (`quiet_passes().turn_arrives`);
    a `llamafile` chat provider is started on demand; a warming engine yields a `status` frame.
 6. **Agent**: `state.agent.chat_stream(AgentRequest)`. With the default backend this is
@@ -157,6 +161,11 @@ reattach, replays the handle's frame ring and then tails its broadcast.
   desktop chat sends `resumable: true` (`RunPolicy::Detached`).
 - Detached runs are capped (`DEFAULT_MAX_RUNS`, 8, counting runs in flight) and kept reattachable
   for `DEFAULT_RETENTION` (120 s) after they finish.
+- A message sent with a `client_message_id` starts one turn however often it arrives. Its record in
+  `chat_sends` is written in the same transaction as the message, and marked with `ended_at` when the
+  turn ends. Until the pond can no longer refuse the message, the id is held in memory
+  (`crates/pond-api/src/chat_sends.rs`). At startup, before the listeners serve, `mark_cut_sends`
+  marks the messages whose turns never ended as interrupted. See [one turn per message](../api.md#one-turn-per-message).
 - Runs live in memory. After a server restart the epoch no longer matches and a reattach gets
   `410 run_lost`; the client falls back to the persisted messages.
 

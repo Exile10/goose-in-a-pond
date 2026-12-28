@@ -45,7 +45,7 @@ use pond_core::user_data::domain::schedule::{
 };
 use pond_core::user_data::domain::sensor::SensorReading;
 use pond_core::user_data::domain::session::{
-    IdentificationSource, SessionIdentity, SessionReader, SessionSurface,
+    ChatSend, CutSend, IdentificationSource, SessionIdentity, SessionReader, SessionSurface,
 };
 use pond_core::user_data::domain::settings::Settings;
 use pond_core::user_data::ports::device_attribution::DeviceAttribution;
@@ -278,6 +278,11 @@ pub fn api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/chat", post(chat))
         .route("/chat/runs/{run_id}/events", get(reattach_run_events))
         .route("/chat/runs/{run_id}/cancel", post(cancel_run))
+        // By the phone's own id: before the run is named, and after the pond has forgotten it.
+        .route(
+            "/chat/sends/{client_message_id}",
+            get(crate::chat_sends::look).delete(crate::chat_sends::stop),
+        )
         // By session id: a restarted client knows nothing else.
         .route(
             "/sessions/{session_id}/active-run",
@@ -2307,6 +2312,13 @@ struct ChatRequest {
     /// default to false: voice cancels speculative turns by dropping the socket.
     #[serde(default)]
     resumable: bool,
+    /// The sender's own id for this message: one that has a record never starts a second turn.
+    #[serde(default)]
+    client_message_id: Option<String>,
+    /// That id, held until the pond can no longer refuse the message. Taken by `chat_stream`, never
+    /// read from the body.
+    #[serde(skip)]
+    held_send: Option<crate::chat_sends::HeldSend>,
     /// Grounding context when this turn was initiated from a suggestion card.
     #[serde(default)]
     suggestion_context: Option<pond_core::user_data::domain::suggestion::SuggestionContext>,
@@ -2384,6 +2396,9 @@ async fn chat(
             Json(json!({"error": format!("Invalid request: {}", e)})),
         )
     })?;
+    if req.client_message_id.is_some() {
+        return Err(crate::chat_sends::unsupported());
+    }
     if !req.audio.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -2820,13 +2835,48 @@ async fn chat_stream(
         )
     })?;
 
+    // Before the conversation is looked at, let alone made: a repeat must not bring back one that
+    // was deleted.
+    if let Some(id) = req.client_message_id.take() {
+        match crate::chat_sends::take_up(&state, &caller, &id, req.resumable).await? {
+            crate::chat_sends::TakenUp::First(held) => req.held_send = Some(held),
+            crate::chat_sends::TakenUp::Repeat(send) => return Ok(send.already_sent()),
+        }
+    }
+
     if let Some(asked) = req.session_id.take() {
         let (session_id, speaker) =
             turn_session(&state, &caller, &device, asked, req.device_locked).await?;
         // A turn there waits on questions: the typed words answer them as "Other".
         if !req.device_locked && req.audio.is_empty() {
-            if let Some(answered) = typed_answer(&state, &session_id, &req.message).await {
-                return Ok(answered.into_response());
+            let answered = match req.held_send.take() {
+                Some(held) => {
+                    // Its own task: a phone that hangs up part way must not leave its words
+                    // recorded as an answer they never became.
+                    let (answered, held) = tokio::spawn(typed_answer_once(
+                        state.clone(),
+                        caller.clone(),
+                        held,
+                        session_id.clone(),
+                        req.message.clone(),
+                    ))
+                    .await
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "a typed answer ended early");
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error": "the pond could not take these words as an answer"})),
+                        )
+                    })??;
+                    req.held_send = Some(held);
+                    answered
+                }
+                None => typed_answer(&state, &session_id, &req.message)
+                    .await
+                    .map(IntoResponse::into_response),
+            };
+            if let Some(answered) = answered {
+                return Ok(answered);
             }
         }
         req.session_id = Some(session_id);
@@ -2965,6 +3015,40 @@ async fn typed_answer(
     Some(Sse::new(futures::stream::iter(
         frames.map(|frame| Ok(Event::default().data(frame.to_string()))),
     )))
+}
+
+/// [`typed_answer`] for a message under the phone's own id. The id is recorded first, so a repeat
+/// or a stop finds it taken; when the questions closed in between it is given back, and the words
+/// go on as an ordinary turn, under the hold this returns.
+async fn typed_answer_once(
+    state: Arc<AppState>,
+    caller: crate::member_access::Caller,
+    held: crate::chat_sends::HeldSend,
+    session_id: String,
+    message: String,
+) -> Result<(Option<Response<Body>>, crate::chat_sends::HeldSend), (StatusCode, Json<Value>)> {
+    let Some(batch_id) = state.engine.desk.waiting_batch(&session_id) else {
+        return Ok((None, held));
+    };
+    let send = ChatSend {
+        batch_id: Some(batch_id),
+        ..held.record(&session_id)
+    };
+    if !state
+        .session_storage
+        .claim_send(&send)
+        .await
+        .map_err(crate::chat_sends::unavailable)?
+    {
+        let stopped = crate::chat_sends::repeat_of(&state, &caller, &send).await?;
+        return Ok((Some(stopped), held));
+    }
+    if let Some(answered) = typed_answer(&state, &session_id, &message).await {
+        return Ok((Some(answered.into_response()), held));
+    }
+    // Left behind, the record would say these words answered something.
+    let stopped = crate::chat_sends::give_back(&state, &caller, &held, &send).await?;
+    Ok((stopped, held))
 }
 
 /// Maps an image-limit violation onto an HTTP status, or passes a legal set through.
@@ -3910,7 +3994,8 @@ fn spawn_run(
 
 /// Answers again the turns a stop cut off: a person's message stored with no reply after it.
 /// One at a time, each as an ordinary turn nobody is reading, so its reply is stored where the
-/// person finds it. Returns how many were answered.
+/// person finds it. Never one sent under the phone's own id ([`mark_cut_sends`]). Returns how many
+/// were answered.
 pub async fn answer_cut_turns(state: Arc<AppState>, since: chrono::DateTime<chrono::Utc>) -> usize {
     let cut = match state.session_storage.cut_turns(since).await {
         Ok(cut) => cut,
@@ -3962,10 +4047,31 @@ pub async fn answer_cut_turns(state: Arc<AppState>, since: chrono::DateTime<chro
         let Ok(run_permit) = state.runs.permits.clone().try_acquire_owned() else {
             break;
         };
+        // The turns before this one took their time, and somebody may have written here since.
+        match state
+            .session_storage
+            .messages_after(&turn.session_id, &turn.message_id)
+            .await
+        {
+            Ok(Some(0)) => {}
+            Ok(_) => {
+                tracing::info!(
+                    target: "giap::trace",
+                    kind = "cut_turn_passed_by",
+                    session_id = %turn.session_id,
+                    "a turn a stop cut off is no longer the last of its conversation; left as it is"
+                );
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(%error, session_id = %turn.session_id, "could not see what follows a cut turn; leaving it unanswered");
+                continue;
+            }
+        }
         // The turn saves the message again; the cut copy would make two.
         if let Err(error) = state
             .session_storage
-            .delete_messages_from(&turn.session_id, &turn.message_id)
+            .delete_message(&turn.session_id, &turn.message_id)
             .await
         {
             tracing::warn!(%error, session_id = %turn.session_id, "a cut turn could not be cleared to answer again");
@@ -3984,40 +4090,108 @@ pub async fn answer_cut_turns(state: Arc<AppState>, since: chrono::DateTime<chro
         );
         run_turn(state.clone(), run, Some(run_permit), req, device).await;
         answered += 1;
-        if let Some(sender) = state.notification_sender.clone() {
-            use pond_core::mcp::domain::notice_delivery::{marked, QUIET_PASS_KEY};
-            use pond_core::mcp::ports::notification::{Notification, OpenScreen};
-            let notice = Notification {
-                id: format!("cut-turn-{}", turn.message_id),
-                target: "broadcast".to_string(),
-                category: "info".to_string(),
-                title: "Goose answered after restarting".to_string(),
-                body: "It was restarted in the middle of a reply, and has now finished it."
-                    .to_string(),
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                data: marked(
-                    Some(OpenScreen::chat(Some(&turn.session_id)).data()),
-                    QUIET_PASS_KEY,
-                ),
-            };
-            tell_whose_turn_it_was(&state, sender.as_ref(), &turn.session_id, notice).await;
-        }
+        tell_whose_turn_it_was(
+            &state,
+            &turn.session_id,
+            &turn.message_id,
+            "Goose answered after restarting",
+            "It was restarted in the middle of a reply, and has now finished it.",
+        )
+        .await;
     }
     answered
 }
 
-/// Tells whoever a conversation belongs to: its member, else the device it was begun on. One begun
-/// at the pond itself is the household's.
+/// Marks as interrupted the messages sent under a phone's own id whose turns a stop cut off: their
+/// tools' results are saved only at the end of a turn, so nobody can tell what was done, and asking
+/// again is the person's to choose. For before the listeners serve, so no phone asks about one first
+/// or sends another behind it unmarked. Returns the newest marked in each conversation, for
+/// [`tell_of_cut_sends`].
+pub async fn mark_cut_sends(state: &AppState) -> Vec<CutSend> {
+    let cut = match state.session_storage.cut_sends().await {
+        Ok(cut) => cut,
+        Err(error) => {
+            tracing::warn!(%error, "could not look for messages a stop cut off");
+            return Vec::new();
+        }
+    };
+    let interrupted = pond_core::user_data::domain::message_note::MessageNote {
+        interrupted: true,
+        ..Default::default()
+    };
+    let mut marked: Vec<CutSend> = Vec::new();
+    for send in cut {
+        let run = send.run_id.as_deref();
+        if run.is_some_and(|run| state.runs.registry.get(run).is_some()) {
+            // This process's own turn: no stop cut it off.
+            continue;
+        }
+        // The mark is also what keeps it from being found, and told of, at the next start.
+        if let Err(error) = state
+            .session_storage
+            .set_message_note(&send.session_id, &send.message_id, &interrupted)
+            .await
+        {
+            tracing::warn!(%error, session_id = %send.session_id, "could not mark a cut message as interrupted");
+            continue;
+        }
+        tracing::info!(
+            target: "giap::trace",
+            kind = "cut_turn_not_repeated",
+            session_id = %send.session_id,
+            "a turn a stop cut off was sent under its own id; it is marked interrupted, not run again"
+        );
+        marked.retain(|earlier| earlier.session_id != send.session_id);
+        marked.push(send);
+    }
+    marked
+}
+
+/// Says that the turns [`mark_cut_sends`] found were interrupted, once per conversation.
+pub async fn tell_of_cut_sends(state: &AppState, cut: Vec<CutSend>) {
+    for send in cut {
+        tell_whose_turn_it_was(
+            state,
+            &send.session_id,
+            &send.message_id,
+            "Goose was interrupted",
+            "Your Pond restarted before Goose finished. Part of it may be done. Open the chat to \
+             ask again.",
+        )
+        .await;
+    }
+}
+
+/// Tells whoever a cut turn's conversation belongs to: its member, else the device it was begun on.
+/// One begun at the pond itself is the household's.
 async fn tell_whose_turn_it_was(
     state: &AppState,
-    sender: &dyn pond_core::mcp::ports::notification::NotificationSender,
     session_id: &str,
-    mut notice: pond_core::mcp::ports::notification::Notification,
+    message_id: &str,
+    title: &str,
+    body: &str,
 ) {
+    use pond_core::mcp::domain::notice_delivery::{marked, QUIET_PASS_KEY};
+    use pond_core::mcp::ports::notification::{Notification, OpenScreen};
+    let Some(sender) = state.notification_sender.clone() else {
+        return;
+    };
+    let mut notice = Notification {
+        id: format!("cut-turn-{message_id}"),
+        target: "broadcast".to_string(),
+        category: "info".to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        data: marked(
+            Some(OpenScreen::chat(Some(session_id)).data()),
+            QUIET_PASS_KEY,
+        ),
+    };
     let session = match state.session_storage.get_session(session_id).await {
         Ok(session) => session,
         Err(error) => {
-            tracing::warn!(%error, session_id, "could not read whose cut turn was answered; telling nobody");
+            tracing::warn!(%error, session_id, "could not read whose turn was cut; telling nobody");
             return;
         }
     };
@@ -4038,7 +4212,7 @@ async fn tell_whose_turn_it_was(
         (None, None) => sender.broadcast(notice).await,
     };
     if let Err(error) = told {
-        tracing::warn!(%error, session_id, "could not say a cut turn was answered");
+        tracing::warn!(%error, session_id, "could not say what became of a cut turn");
     }
 }
 
@@ -4091,7 +4265,11 @@ async fn run_turn(
     let _run_permit = run_permit;
     // Dropped last, after the end-of-turn stamp below, so idle work never sees a gap.
     let _in_flight = state.runs.turn_started();
+    let send = req.held_send.as_ref().map(|held| held.turn_record(&run));
     drive_turn(&state, &run, req, device).await;
+    if let Some(send) = &send {
+        crate::chat_sends::turn_ended(&state, send).await;
+    }
     // Re-stamp now the turn is over: idle work (summaries, consolidation) must measure from a
     // turn's end, not its start, or a long turn looks idle mid-generation.
     state.note_user_activity().await;
@@ -4109,7 +4287,7 @@ async fn run_turn(
 async fn drive_turn(
     state: &Arc<AppState>,
     run: &Arc<crate::runs::RunHandle>,
-    req: ChatRequest,
+    mut req: ChatRequest,
     device: ProvenDevice,
 ) {
     use futures::StreamExt;
@@ -4171,18 +4349,31 @@ async fn drive_turn(
     // ── Persist user message ────────────────────────────────────────────
     // Images persist with the message so later turns still see them after a trim or restart.
     // The id is kept for the repair below: this row lands before inference starts.
-    let user_message_id = match chat_service
-        .persist_user_message_with_images(
-            &pond_core::models::domain::document_input::persisted_text(
-                &req.message,
-                &req.audio,
-                &req.documents,
-            ),
-            req.images.clone(),
-        )
-        .await
-    {
-        Ok(id) => id,
+    let words = pond_core::models::domain::document_input::persisted_text(
+        &req.message,
+        &req.audio,
+        &req.documents,
+    );
+    let held = req.held_send.take();
+    let send = held.as_ref().map(|held| held.turn_record(run));
+    let saved = match send.clone() {
+        Some(send) => {
+            chat_service
+                .persist_user_message_once(&words, req.images.clone(), send)
+                .await
+        }
+        None => chat_service
+            .persist_user_message_with_images(&words, req.images.clone())
+            .await
+            .map(Some),
+    };
+    let user_message_id = match saved {
+        Ok(Some(id)) => id,
+        // Only a stop takes an id this turn holds. Nothing was saved, so nothing may run.
+        Ok(None) => {
+            end_stopped_send(run, model_role, &settings.chat_model);
+            return;
+        }
         Err(e) => {
             let data =
                 json!({"error": format!("Failed to persist user message: {}", e)}).to_string();
@@ -4204,6 +4395,7 @@ async fn drive_turn(
     }
 
     // ── On-demand llamafile startup ─────────────────────────────────────
+    let mut engine_failed = None;
     {
         let is_llamafile_role = settings.chat_provider == "llamafile";
 
@@ -4223,14 +4415,10 @@ async fn drive_turn(
                     let (_url, ready) = manager.ensure_started_and_wait(model_hint, 90).await;
 
                     if !ready {
-                        let data = json!({"error":
+                        engine_failed = Some(json!({"error":
                             "llamafile did not start within 90 s — \
                              check that a model file is installed"
-                        })
-                        .to_string();
-                        run.push(data, true);
-                        run.finish(crate::runs::RunState::Failed);
-                        return;
+                        }));
                     }
                 }
             }
@@ -4261,7 +4449,36 @@ async fn drive_turn(
         still_the_speakers(state, &session_id, &turn_scope, &req.speaker).await
     {
         take_back_question(state, &session_id, &user_message_id).await;
+        // Before the phone hears of it: it may send the same id again at once.
+        drop(held);
         run.push(refusal.to_string(), true);
+        run.finish(crate::runs::RunState::Failed);
+        return;
+    }
+
+    // ── The message is the pond's to keep ───────────────────────────────
+    // Said only now that nothing here can refuse it, and the only proof of it on the stream: a phone
+    // told so lets go of its own copy.
+    if let Some(send) = &send {
+        let saved = json!({
+            "type": "message_saved",
+            "client_message_id": send.client_message_id,
+            "user_message_id": user_message_id,
+            "session_id": session_id,
+        });
+        run.push(saved.to_string(), false);
+    }
+    drop(held);
+
+    let model_name_for_done = settings.chat_model.clone();
+
+    if let Some(error) = engine_failed {
+        if run.cancel.is_cancelled() {
+            drop_orphaned_message(state, run, &session_id, &user_message_id).await;
+            end_stopped_send(run, model_role, &model_name_for_done);
+            return;
+        }
+        run.push(error.to_string(), true);
         run.finish(crate::runs::RunState::Failed);
         return;
     }
@@ -4269,8 +4486,6 @@ async fn drive_turn(
     let mut usage_prompt_tokens: u32 = 0;
     let mut usage_completion_tokens: u32 = 0;
     let mut turn_stats: Option<pond_core::shared::domain::turn_stats::TurnStats> = None;
-
-    let model_name_for_done = settings.chat_model.clone();
 
     // ── Deep research ───────────────────────────────────────────────────
     // Before anything starts researching, the model asks structured clarifying questions on scope
@@ -4382,6 +4597,13 @@ async fn drive_turn(
     let mut agent_stream = match state.agent.chat_stream(agent_req).await {
         Ok(s) => s,
         Err(e) => {
+            // Research already under way is something said, so its message stays.
+            if run.cancel.is_cancelled() && deep_research_task.is_none() {
+                tracing::info!(target: "giap::runs", run_id = %run.run_id, error = %e, "the model failed after its turn was stopped");
+                drop_orphaned_message(state, run, &session_id, &user_message_id).await;
+                end_stopped_send(run, model_role, &model_name_for_done);
+                return;
+            }
             let data = json!({"error": e.to_string()}).to_string();
             run.push(data, true);
             run.finish(crate::runs::RunState::Failed);
@@ -4587,26 +4809,7 @@ async fn drive_turn(
     // Whether the words of a voice note are in its row's note, for a client that shows them.
     let mut hearing = false;
     if cancelled && said_nothing {
-        match state
-            .session_storage
-            .delete_messages_from(&session_id, &user_message_id)
-            .await
-        {
-            Ok(()) => tracing::info!(
-                target: "giap::runs",
-                run_id = %run.run_id,
-                session_id = %session_id,
-                user_message_id = %user_message_id,
-                "run ended before it said anything; removed the orphaned user message"
-            ),
-            Err(e) => tracing::warn!(
-                target: "giap::runs",
-                run_id = %run.run_id,
-                session_id = %session_id,
-                error = %e,
-                "could not remove the orphaned user message"
-            ),
-        }
+        drop_orphaned_message(state, run, &session_id, &user_message_id).await;
     } else {
         turn.keep_not_set_lines();
         chat_service.note_turn_receipts(std::mem::take(&mut turn.receipts));
@@ -4800,6 +5003,66 @@ async fn drive_turn(
     run.push(data, true);
 }
 
+/// Removes the message of a turn stopped before Goose said anything. Its own row alone: another
+/// message may have been saved behind it, with a turn of its own.
+async fn drop_orphaned_message(
+    state: &AppState,
+    run: &crate::runs::RunHandle,
+    session_id: &str,
+    user_message_id: &str,
+) {
+    match state
+        .session_storage
+        .delete_message(session_id, user_message_id)
+        .await
+    {
+        Ok(()) => tracing::info!(
+            target: "giap::runs",
+            run_id = %run.run_id,
+            session_id = %session_id,
+            user_message_id = %user_message_id,
+            "run ended before it said anything; removed the orphaned user message"
+        ),
+        Err(e) => tracing::warn!(
+            target: "giap::runs",
+            run_id = %run.run_id,
+            session_id = %session_id,
+            error = %e,
+            "could not remove the orphaned user message"
+        ),
+    }
+}
+
+/// Ends a run whose message was stopped and is not kept, as a cancelled turn ends: the state
+/// first, then the frames.
+fn end_stopped_send(run: &crate::runs::RunHandle, model_role: &str, model_name: &str) {
+    tracing::info!(
+        target: "giap::runs",
+        run_id = %run.run_id,
+        session_id = %run.session_id,
+        "a message was stopped before Goose said anything; its run ends without a turn"
+    );
+    run.finish(crate::runs::RunState::Cancelled);
+    let cancelled = json!({
+        "type": "cancelled",
+        "run_id": run.run_id,
+        "at_seq": run.last_seq(),
+    });
+    run.push(cancelled.to_string(), false);
+    let done = json!({
+        "done": true,
+        "interrupted": true,
+        "run_id": run.run_id,
+        "session_id": run.session_id,
+        "user_message_id": null,
+        "hearing": false,
+        "model_role": model_role,
+        "model_name": model_name,
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0},
+    });
+    run.push(done.to_string(), true);
+}
+
 /// Whether this subscriber started the turn or came back to it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AttachKind {
@@ -4943,7 +5206,7 @@ fn attach_sse(
 /// May this caller follow this run? The device that started it: frames can be private. One the pond
 /// started itself, answering late or after a stop, is whoever's may use its conversation, and
 /// nobody's once that is deleted.
-async fn may_reattach(
+pub(crate) async fn may_reattach(
     state: &Arc<AppState>,
     run: &crate::runs::RunHandle,
     caller: &crate::member_access::Caller,
@@ -5103,7 +5366,7 @@ async fn cancel_session_run(
 }
 
 /// Fires the token; never `JoinHandle::abort()`, which would skip the persistence tail.
-fn cancel_handle(run: &crate::runs::RunHandle, requested_by: Option<&str>) {
+pub(crate) fn cancel_handle(run: &crate::runs::RunHandle, requested_by: Option<&str>) {
     if run.state().is_terminal() {
         return;
     }
@@ -15343,6 +15606,9 @@ async fn agent_chat_stream(
         }
     };
 
+    if !body["client_message_id"].is_null() {
+        return crate::chat_sends::unsupported().into_response();
+    }
     let message = body["message"].as_str().unwrap_or("").to_string();
     let session_id = body["session_id"]
         .as_str()
@@ -21308,6 +21574,8 @@ async fn run_recipe(
     let chat_req = ChatRequest {
         // Schedule-driven: no client will come back to resume it.
         resumable: false,
+        client_message_id: None,
+        held_send: None,
         session_id,
         speaker,
         message: prompt,
@@ -23215,17 +23483,15 @@ async fn still_the_speakers(
     ))
 }
 
-/// Removes a refused turn's question from the conversation. Left as its last message it would look
-/// like a turn a stop cut short, and be answered as the conversation's new member.
+/// Removes a refused turn's question from the conversation, and the record of the id it was sent
+/// under, so the same id may be judged afresh. Left as the last message it would look like a turn a
+/// stop cut short, and be answered as the conversation's new member. What was said since stays.
 async fn take_back_question(state: &Arc<AppState>, session_id: &str, message_id: &str) {
-    let storage = &state.session_storage;
-    let taken_back = match storage.get_messages(session_id).await {
-        // Something said since makes it no cut turn, and is not this turn's to remove.
-        Ok(messages) if messages.last().is_none_or(|last| last.id != message_id) => return,
-        Ok(_) => storage.delete_messages_from(session_id, message_id).await,
-        Err(e) => Err(e),
-    };
-    match taken_back {
+    match state
+        .session_storage
+        .take_back_message(session_id, message_id)
+        .await
+    {
         Ok(()) => tracing::info!(session_id, "took a refused turn's question back"),
         Err(e) => tracing::warn!(
             error = %e,

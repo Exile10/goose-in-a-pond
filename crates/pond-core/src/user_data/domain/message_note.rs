@@ -13,7 +13,9 @@ pub struct MessageNote {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<SuggestionOffer>,
     /// The turn was ended before its reply was heard out: on the reply, or on the request when
-    /// nothing had been said yet, unless it was the pond's own stop that ended it.
+    /// nothing had been said yet. The pond's own stop marks only a request sent under a phone's own
+    /// id, whatever follows it, as that is never run again; any other is answered once the pond is
+    /// back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
     /// The request was spoken to the voice loop. Its text is only what the transcriber made of it,

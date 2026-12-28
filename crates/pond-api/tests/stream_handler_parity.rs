@@ -334,6 +334,25 @@ fn chat_stream_persists_the_turn_before_it_closes_the_stream() {
     );
 }
 
+/// Until the row and its id are stored, a stop can still take the message, and until its speaker is
+/// checked again the pond can: only then may the phone be told it is there and let its copy go.
+#[test]
+fn chat_stream_records_the_message_before_anything_is_done_about_it() {
+    let body = handler_body(CHAT);
+    let steps = [
+        ".persist_user_message_once(",
+        "end_stopped_send(",
+        ".turn_arrives(",
+        "still_the_speakers(",
+        "take_back_question(",
+        "\"message_saved\"",
+        "start_deep_research(",
+        ".chat_stream(agent_req)",
+    ]
+    .map(|step| position(body, step, CHAT));
+    assert!(steps.is_sorted(), "{CHAT} is out of order: {steps:?}");
+}
+
 // ── The other half: the route, driven ────────────────────────────────────────
 
 /// Always-completed onboarding, so its gate never blocks the route under test.

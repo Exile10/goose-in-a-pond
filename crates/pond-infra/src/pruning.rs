@@ -32,6 +32,10 @@ pub const NOTIFICATIONS_MAX_AGE_DAYS: u32 = 30;
 /// never reconnects cannot grow the table without bound between passes.
 pub const NOTIFICATIONS_PER_DEVICE_KEEP: u32 = 500;
 
+/// Days the record of a phone's message id is kept: three times as long as the phone will send a
+/// message again under its old id, so a repeat always finds it.
+pub const CHAT_SENDS_DAYS: u32 = 90;
+
 fn clamp_retention_days(days: u32) -> i64 {
     (days as i64).min(MAX_RETENTION_DAYS)
 }
@@ -127,6 +131,7 @@ pub async fn prune_once(logs: &Pool<Sqlite>, system: &Pool<Sqlite>, config: &Pru
     prune_orphan_voice_prints(system).await;
     prune_notifications(system).await;
     prune_notification_history(system).await;
+    prune_chat_sends(system).await;
 }
 
 /// Sweeps `>= Sensitive` past the sensitivity cap, then each category past its retention.
@@ -358,6 +363,24 @@ async fn prune_notification_history(pool: &Pool<Sqlite>) {
             error = %e,
             "pruning: notification history failed"
         ),
+    }
+}
+
+/// The records of phones' message ids after [`CHAT_SENDS_DAYS`].
+async fn prune_chat_sends(pool: &Pool<Sqlite>) {
+    match sqlx::query("DELETE FROM chat_sends WHERE created_at < datetime('now', ?)")
+        .bind(format!("-{CHAT_SENDS_DAYS} days"))
+        .execute(pool)
+        .await
+    {
+        Ok(r) => info!(
+            kind = "chat_sends_pruned",
+            deleted = r.rows_affected(),
+            "pruning: message ids past retention"
+        ),
+        Err(e) => {
+            warn!(kind = "chat_sends_prune_failed", error = %e, "pruning: message ids failed")
+        }
     }
 }
 
@@ -673,6 +696,30 @@ mod tests {
         .await
         .unwrap();
         assert!(!oldest_kept, "the oldest rows go first");
+    }
+
+    #[tokio::test]
+    async fn prune_chat_sends_keeps_ninety_days() {
+        let (logs, system, _tmp) = make_pools().await;
+        for (id, age) in [("old", "-91 days"), ("kept", "-89 days")] {
+            sqlx::query(
+                "INSERT INTO chat_sends (device_id, client_message_id, created_at) \
+                 VALUES ('phone', ?, datetime('now', ?))",
+            )
+            .bind(id)
+            .bind(age)
+            .execute(&system)
+            .await
+            .unwrap();
+        }
+
+        prune_once(&logs, &system, &PruningConfig::default()).await;
+
+        let left: Vec<String> = sqlx::query_scalar("SELECT client_message_id FROM chat_sends")
+            .fetch_all(&system)
+            .await
+            .unwrap();
+        assert_eq!(left, ["kept"]);
     }
 
     #[tokio::test]

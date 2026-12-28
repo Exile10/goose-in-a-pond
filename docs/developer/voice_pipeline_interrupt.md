@@ -41,7 +41,8 @@ back its text before it is cancelled. If the database was too busy to save the r
 its session on the first turn, within `REQUEST_SAVED_WITHIN` (250 ms), the turn's end tries once
 more. The chat shows "Interrupted" under a marked message.
 
-After a restart the pond answers again a message a stop left without a reply (`answer_cut_turns`).
+After a restart the pond answers again a message a stop left without a reply (`answer_cut_turns`),
+except one sent under the phone's own id, which it only marks as interrupted (`mark_cut_sends`).
 It leaves alone a marked one, and any spoken to the voice loop (`spoken` in its note): only the
 transcriber's guess at those words is stored, not the recording Goose heard.
 

@@ -1,7 +1,8 @@
 use crate::models::domain::message::ImageAttachment;
 use crate::user_data::domain::message_note::MessageNote;
 use crate::user_data::domain::session::{
-    ExtractionCursor, MessageAttachment, Session, SessionIdentity, SessionMessage, SessionSurface,
+    ChatSend, ExtractionCursor, MessageAttachment, Session, SessionIdentity, SessionMessage,
+    SessionSurface,
 };
 use crate::user_data::ports::session_storage::{SessionStorage, SessionStorageError};
 use std::collections::HashMap;
@@ -25,6 +26,8 @@ pub struct InMemorySessionStorage {
     extraction_cursors: Arc<RwLock<HashMap<String, ExtractionCursor>>>,
     /// GIAP session id -> who the pond believes spoke; modelled, as the default drops writes.
     identities: Arc<RwLock<HashMap<String, SessionIdentity>>>,
+    /// (device id, client message id) -> what became of that message.
+    sends: Arc<RwLock<HashMap<(String, String), ChatSend>>>,
     locked: AtomicBool,
 }
 
@@ -39,6 +42,7 @@ impl InMemorySessionStorage {
             title_provenance: Arc::new(RwLock::new(HashMap::new())),
             extraction_cursors: Arc::new(RwLock::new(HashMap::new())),
             identities: Arc::new(RwLock::new(HashMap::new())),
+            sends: Arc::new(RwLock::new(HashMap::new())),
             locked: AtomicBool::new(false),
         }
     }
@@ -146,6 +150,54 @@ impl SessionStorage for InMemorySessionStorage {
         }
 
         Ok(message)
+    }
+
+    async fn find_send(
+        &self,
+        device_id: &str,
+        client_message_id: &str,
+    ) -> Result<Option<ChatSend>, SessionStorageError> {
+        let key = (device_id.to_string(), client_message_id.to_string());
+        Ok(self.sends.read().await.get(&key).cloned())
+    }
+
+    async fn claim_send(&self, send: &ChatSend) -> Result<bool, SessionStorageError> {
+        self.writable()?;
+        let key = (send.device_id.clone(), send.client_message_id.clone());
+        let mut sends = self.sends.write().await;
+        if sends.contains_key(&key) {
+            return Ok(false);
+        }
+        sends.insert(key, send.clone());
+        Ok(true)
+    }
+
+    async fn add_message_once(
+        &self,
+        session_id: String,
+        message: SessionMessage,
+        send: &ChatSend,
+    ) -> Result<bool, SessionStorageError> {
+        let key = (send.device_id.clone(), send.client_message_id.clone());
+        // Held across the insert, so the row and the record land together as in SQLite.
+        let mut sends = self.sends.write().await;
+        if sends.contains_key(&key) {
+            return Ok(false);
+        }
+        self.add_message(session_id, message).await?;
+        sends.insert(key, send.clone());
+        Ok(true)
+    }
+
+    async fn forget_send(
+        &self,
+        device_id: &str,
+        client_message_id: &str,
+    ) -> Result<(), SessionStorageError> {
+        self.writable()?;
+        let key = (device_id.to_string(), client_message_id.to_string());
+        self.sends.write().await.remove(&key);
+        Ok(())
     }
 
     async fn set_message_note(
@@ -789,6 +841,35 @@ mod tests {
             storage.first_user_message("s").await.unwrap(),
             Some("what is the capital of Kenya?".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_twice_under_one_id_is_stored_once() {
+        let storage = InMemorySessionStorage::new();
+        storage.create_session("s".to_string()).await.unwrap();
+        let send = ChatSend {
+            device_id: "phone".into(),
+            client_message_id: "m".into(),
+            session_id: Some("s".into()),
+            message_id: Some("row".into()),
+            run_id: None,
+            batch_id: None,
+        };
+        let row = |id: &str| SessionMessage::new(id.into(), "s".into(), ChatMessage::user("hi"));
+        for (id, first) in [("row", true), ("again", false)] {
+            let added = storage
+                .add_message_once("s".into(), row(id), &send)
+                .await
+                .unwrap();
+            assert_eq!(added, first);
+        }
+        assert_eq!(storage.get_messages("s").await.unwrap().len(), 1);
+        assert_eq!(storage.find_send("tablet", "m").await.unwrap(), None);
+        assert!(!storage.claim_send(&send).await.unwrap());
+
+        storage.forget_send("phone", "m").await.unwrap();
+        assert_eq!(storage.find_send("phone", "m").await.unwrap(), None);
+        assert!(storage.claim_send(&send).await.unwrap());
     }
 
     #[tokio::test]

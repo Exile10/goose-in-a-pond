@@ -34,7 +34,7 @@ flowchart TD
 |---|---|---|
 | No model chosen | `refuse_without_a_model` | 409 with code `NoConversationModel::CODE`; nothing is picked or downloaded instead |
 | Pictures | `image_limit_response`, `prepare_turn_images` | Size and type limits (400/413/415), a 409 when the chat model cannot see pictures, then a WebP re-encode |
-| User message | `ChatService::persist_user_message_with_images` | Written before inference |
+| User message | `ChatService::persist_user_message_with_images`, or `persist_user_message_once` for one sent under the phone's own id | Written before inference |
 | Quiet compaction | `RunSupervisor::quiet_passes().turn_arrives` (`runs.rs`, `quiet_pass.rs`) | A background compaction on this session is waited for; a `status` frame says so when it is writing this turn's summary |
 | Engine readiness | `llamafile_manager`, `state.warmup` | Starts llamafile on demand (90 s limit); a warming engine yields a `status` frame |
 

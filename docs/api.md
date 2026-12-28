@@ -291,6 +291,8 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | POST | /chat/stream | token +onb | own chat | One turn as SSE; resumable on request |
 | GET | /chat/runs/{run_id}/events | token +onb | run owner | Reattach to a run (SSE) |
 | POST | /chat/runs/{run_id}/cancel | token +onb | run owner | Stop a run |
+| GET | /chat/sends/{client_message_id} | token +onb | sender's device | What became of a message sent under the phone's own id |
+| DELETE | /chat/sends/{client_message_id} | token +onb | sender's device | Stop a message by its id, arrived or not |
 | GET | /sessions/{session_id}/active-run | token +onb | run owner | The run in flight for a session |
 | DELETE | /sessions/{session_id}/active-run | token +onb | run owner | Stop the run in flight for a session |
 | POST | /agent/chat/stream | token +onb | own chat | One turn through the agent loop as SSE (not resumable) |
@@ -790,8 +792,9 @@ only and is refused here. `init` answers `PakeChallenge {challenge_id, challenge
 `verify` takes `PakeVerifyRequest {challenge_id, share, confirm, device_name?}` and answers
 `HandshakeResponse`: `accepted`, `session_token`, `refresh_token`, `expires_at`, `hostname`,
 `server_version`, `capabilities` (`chat`, `devices`, `settings`, `routines` for device-action
-routines and asking before a missed run, and `private_schedules` for keeping who made a schedule and
-taking a `member_reminder` over REST), `rejection_reason`, and `server_proof` (T_server in hex),
+routines and asking before a missed run, `private_schedules` for keeping who made a schedule and
+taking a `member_reminder` over REST, and `chat_sends` for
+[one turn per message id](#one-turn-per-message)), `rejection_reason`, and `server_proof` (T_server in hex),
 which the phone must verify before keeping the tokens. A refusal is a `200` with `accepted: false` and the
 same code in both `rejection_reason` and `error`. Two refusals carry more: see
 [the pairing lock](#the-pairing-lock).
@@ -1161,6 +1164,7 @@ The same `ChatRequest`, answered as Server-Sent Events. Every frame is an unname
 | `type` | Fields | Meaning |
 |---|---|---|
 | `run_started` | `run_id, session_id, epoch, resumable` | First frame of a resumable run |
+| `message_saved` | `client_message_id, user_message_id, session_id` | The message is stored, and the Pond will no longer refuse it. Only for one sent with a `client_message_id`; `run_started` alone proves nothing was kept |
 | `status` | `content` | Progress ("Compacting context...", "Model starting...") |
 | `thinking` | `content` | Reasoning text |
 | `text` | `content`, `token` (same value) | Answer text |
@@ -1202,6 +1206,65 @@ frames carry SSE `id` = sequence number. A client that reconnects:
   dropped. An `epoch` from before a restart is `410 {"error":"run_lost","reason":"server_restarted",...}`.
 - `POST /chat/runs/{run_id}/cancel` and `DELETE /sessions/{session_id}/active-run` stop the run:
   `{run_id, state, at_seq}`. Idempotent.
+
+### One turn per message
+
+A phone that queues a message, or loses the connection before the answer, cannot tell whether the
+Pond got it. With `client_message_id` on `POST /chat/stream` it may send the same message again as
+often as it likes: the Pond keeps the id with the message and starts one turn for it. A Pond that
+does this lists `chat_sends` in its pairing `capabilities`.
+
+The id is 1 to 255 visible ASCII characters, new for each message, and belongs to the paired device
+that sent it: two phones may use the same one. The first time, the turn runs as usual. A repeat never
+opens a stream. It is `409 {"error", "code": "already_sent", ...}` with the fields below, whatever
+became of the first, and with `Retry-After: 2` while `state` is `starting`.
+
+`GET /chat/sends/{client_message_id}` says what became of the message. Every key is always present:
+
+| Field | Meaning |
+|---|---|
+| `client_message_id` | The id asked about |
+| `state` | See below |
+| `session_id`, `user_message_id` | Where the message was stored, or `null` |
+| `run_id`, `epoch` | Its run, while the Pond still holds it and this caller may follow it, else `null` |
+| `batch_id` | The questions it answered, or `null` |
+
+| `state` | Meaning |
+|---|---|
+| `starting` | Being checked: the Pond may still refuse it. Ask again shortly |
+| `running` | Its turn is running. Follow `run_id` with `epoch` |
+| `answered` | Something follows it in the conversation. Read the messages to see what |
+| `unanswered` | Stored, with nothing after it |
+| `question_answered` | It answered questions a turn was waiting on, and started no turn |
+| `removed` | Stopped before it was stored, or no longer in its conversation |
+
+An id the Pond has no record of is `404 {"code": "unknown_send"}`, and so is another device's. It is
+safe to send. A refused message keeps no record, so the same id can be corrected and sent again. That
+includes one stored and then refused because its conversation became someone else's while it waited
+for the model: it is removed with its record, its stream ends in an `error` frame with no
+`message_saved` before it, and its `state` was `starting` all along.
+
+`DELETE /chat/sends/{client_message_id}` stops the message wherever it has got to and answers `200`
+with the same fields, however often it is called. One that has not arrived is recorded as `removed`,
+so it starts nothing if it arrives later. A running turn is cancelled as `/chat/runs/{run_id}/cancel`
+does, and answers `running`, or `starting` when it had not reached the model yet; ask again until it
+says what came of it. A turn stopped after it began but before its message was stored ends with
+`cancelled` and a `done` frame whose `user_message_id` is `null`. A turn stopped before it said
+anything takes its own message with it, and nothing saved after that message.
+
+After a restart the Pond answers again a message it left without a reply, but not one sent with an
+id: what that turn had already done is not known. It marks every such message interrupted before it
+serves any request, however long it was off, with pictures or not and whatever follows it, and tells
+whoever's conversation it is, once per conversation. A turn that ended, even in an error, was not cut
+and is not marked. Words that were to answer a question when the Pond stopped, and did not reach it,
+lose their record, so they can be sent again. Records are kept for 90 days.
+
+| `400` `code` | Meaning |
+|---|---|
+| `invalid_client_message_id` | Not 1 to 255 visible ASCII characters |
+| `client_message_id_needs_device` | The caller is not a paired device |
+| `client_message_id_needs_resumable` | Sent without `resumable: true` |
+| `client_message_id_unsupported` | Sent to `/chat` or `/agent/chat/stream`, which do not keep ids |
 
 ### `POST /agent/chat/stream`
 

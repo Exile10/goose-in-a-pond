@@ -74,13 +74,15 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// What a paired client may rely on. `routines`: device-action routines and asking before a
 /// missed run, so the app shows those controls only to a pond that has them. `private_schedules`:
-/// keeping who made a schedule, and taking a private one from its member's phone.
+/// keeping who made a schedule, and taking a private one from its member's phone. `chat_sends`: a
+/// chat message sent under the phone's own id runs once, however often it is sent.
 pub const POND_CAPABILITIES: &[&str] = &[
     "chat",
     "devices",
     "settings",
     "routines",
     "private_schedules",
+    "chat_sends",
 ];
 
 /// Process-local plaintext codes (only hashes persist), so a restart invalidates unused ones.

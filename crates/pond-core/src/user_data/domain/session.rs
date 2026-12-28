@@ -222,6 +222,30 @@ pub struct CutTurn {
     pub text: String,
 }
 
+/// A message sent under a phone's own id ([`ChatSend`]) whose turn never ended: the pond stopped
+/// in the middle of it. What it had done is not known, so it must never be run a second time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutSend {
+    pub session_id: String,
+    pub message_id: String,
+    pub run_id: Option<String>,
+}
+
+/// What became of a message a phone sent under its own id. Ids only, never the words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSend {
+    /// The device the token proved; with `client_message_id`, the key.
+    pub device_id: String,
+    pub client_message_id: String,
+    pub session_id: Option<String>,
+    /// The stored user row. `None` for an answer to a question, or a message stopped before it
+    /// was saved.
+    pub message_id: Option<String>,
+    pub run_id: Option<String>,
+    /// The question batch the words answered, when they started no turn.
+    pub batch_id: Option<String>,
+}
+
 /// Where a conversation was started, so each screen can list its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

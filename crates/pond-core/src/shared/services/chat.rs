@@ -20,7 +20,7 @@ use crate::shared::services::print_output::PrintOutput;
 use crate::shared::services::stdin_input::StdinInput;
 use crate::shared::services::voice_control::{StopReason, VoiceControl};
 use crate::user_data::domain::message_note::{MessageNote, Receipt};
-use crate::user_data::domain::session::{SessionMessage, SessionSurface};
+use crate::user_data::domain::session::{ChatSend, SessionMessage, SessionSurface};
 use crate::user_data::ports::session_storage::SessionStorage;
 use anyhow::Result;
 use futures::StreamExt as _;
@@ -1269,17 +1269,50 @@ impl ChatService {
         message: &str,
         images: Vec<crate::models::domain::message::ImageAttachment>,
     ) -> Result<String> {
-        let id = Uuid::new_v4().to_string();
-        let sm = SessionMessage::new(
-            id.clone(),
-            self.session_id(),
-            ChatMessage::user_with_images(message, images),
-        );
+        let row = self.user_row(message, images);
+        let id = row.id.clone();
         self.session_storage
-            .add_message(self.session_id(), sm)
+            .add_message(self.session_id(), row)
             .await?;
         self.member_turn_saved().await;
         Ok(id)
+    }
+
+    /// [`Self::persist_user_message_with_images`] for a message sent under the phone's own id,
+    /// recorded in the same write. `None`, with nothing saved, when that id already has a record.
+    pub async fn persist_user_message_once(
+        &self,
+        message: &str,
+        images: Vec<crate::models::domain::message::ImageAttachment>,
+        send: ChatSend,
+    ) -> Result<Option<String>> {
+        let row = self.user_row(message, images);
+        let id = row.id.clone();
+        let send = ChatSend {
+            message_id: Some(id.clone()),
+            ..send
+        };
+        if !self
+            .session_storage
+            .add_message_once(self.session_id(), row, &send)
+            .await?
+        {
+            return Ok(None);
+        }
+        self.member_turn_saved().await;
+        Ok(Some(id))
+    }
+
+    fn user_row(
+        &self,
+        message: &str,
+        images: Vec<crate::models::domain::message::ImageAttachment>,
+    ) -> SessionMessage {
+        SessionMessage::new(
+            Uuid::new_v4().to_string(),
+            self.session_id(),
+            ChatMessage::user_with_images(message, images),
+        )
     }
 
     /// Persist the assistant side of a turn, after the agent stream drains.

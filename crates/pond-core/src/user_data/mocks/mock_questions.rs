@@ -68,6 +68,12 @@ impl QuestionRepository for InMemoryQuestionRepository {
         Ok(self.oldest_first(|q| q.profile_id == profile_id && q.batch_id == batch_id))
     }
 
+    async fn batch_unanswered(&self, batch_id: &str) -> Result<bool> {
+        let batch = self.oldest_first(|q| q.batch_id == batch_id);
+        let answered = batch.iter().any(|q| q.state == QuestionState::Answered);
+        Ok(!answered)
+    }
+
     async fn for_session(&self, profile_id: &str, session_id: &str) -> Result<Vec<Question>> {
         Ok(self.oldest_first(|q| {
             q.profile_id == profile_id && q.session_id.as_deref() == Some(session_id)

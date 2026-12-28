@@ -424,6 +424,8 @@ pub struct RunSupervisor {
     quiet_passes: crate::quiet_pass::QuietPasses,
     /// The Voice agent's background compiles, which wait for quiet like the passes do.
     pub(crate) voice_prefill: crate::voice_agent::VoicePrefillQueue,
+    /// The messages being checked under a phone's own id, before their turns are recorded.
+    pub(crate) sends: crate::chat_sends::SendsInFlight,
     preempt_hook: Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>,
 }
 
@@ -446,6 +448,7 @@ impl RunSupervisor {
             turns_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             quiet_passes: crate::quiet_pass::QuietPasses::default(),
             voice_prefill: crate::voice_agent::VoicePrefillQueue::default(),
+            sends: crate::chat_sends::SendsInFlight::default(),
             preempt_hook: Arc::new(std::sync::OnceLock::new()),
         }
     }

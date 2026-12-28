@@ -6,11 +6,11 @@ use pond_core::models::domain::image_limits::extension_for_mime;
 use pond_core::models::domain::message::{ChatMessage, ImageAttachment, Role, ToolCallRecord};
 use pond_core::user_data::domain::message_note::MessageNote;
 use pond_core::user_data::domain::session::{
-    CutTurn, ExtractionCursor, IdentificationSource, MessageAttachment, Session, SessionIdentity,
-    SessionMessage, SessionSurface,
+    ChatSend, CutSend, CutTurn, ExtractionCursor, IdentificationSource, MessageAttachment, Session,
+    SessionIdentity, SessionMessage, SessionSurface,
 };
 use pond_core::user_data::ports::session_storage::{SessionStorage, SessionStorageError};
-use sqlx::{Pool, Row, Sqlite};
+use sqlx::{Pool, Row, Sqlite, SqliteConnection};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -198,6 +198,73 @@ pub struct SqliteSessionStorage {
     attachment_dir: PathBuf,
 }
 
+fn storage_error(e: sqlx::Error) -> SessionStorageError {
+    SessionStorageError::StorageError(e.to_string())
+}
+
+/// The message row, and the conversation's stamp with it.
+async fn insert_message(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+    message: &SessionMessage,
+) -> Result<(), SessionStorageError> {
+    let tool_calls_json = if message.message.tool_calls.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&message.message.tool_calls).ok()
+    };
+
+    sqlx::query(
+        "INSERT INTO session_messages \
+             (id, session_id, role, content, tool_call_id, tool_calls_json, created_at, \
+              prompt_tokens, completion_tokens, reasoning_tokens, note_json) \
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?)",
+    )
+    .bind(&message.id)
+    .bind(session_id)
+    .bind(role_to_str(&message.message.role))
+    .bind(&message.message.content)
+    .bind(&message.message.tool_call_id)
+    .bind(&tool_calls_json)
+    .bind(message.prompt_tokens.map(|v| v as i64))
+    .bind(message.completion_tokens.map(|v| v as i64))
+    .bind(message.reasoning_tokens.map(|v| v as i64))
+    .bind(message.note.as_ref().and_then(MessageNote::to_stored))
+    .execute(&mut *conn)
+    .await
+    .map_err(storage_error)?;
+
+    sqlx::query("UPDATE sessions SET updated_at = datetime('now') WHERE id = ?")
+        .bind(session_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(storage_error)?;
+    Ok(())
+}
+
+/// Records the send; `false` when its id already has a record.
+async fn insert_send(
+    conn: &mut SqliteConnection,
+    send: &ChatSend,
+) -> Result<bool, SessionStorageError> {
+    let inserted = sqlx::query(
+        "INSERT INTO chat_sends \
+             (device_id, client_message_id, session_id, message_id, run_id, batch_id) \
+         VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (device_id, client_message_id) DO NOTHING",
+    )
+    .bind(&send.device_id)
+    .bind(&send.client_message_id)
+    .bind(&send.session_id)
+    .bind(&send.message_id)
+    .bind(&send.run_id)
+    .bind(&send.batch_id)
+    .execute(conn)
+    .await
+    .map_err(storage_error)?;
+    Ok(inserted.rows_affected() > 0)
+}
+
 impl SqliteSessionStorage {
     pub fn new(pool: Pool<Sqlite>) -> Self {
         Self {
@@ -294,6 +361,56 @@ impl SqliteSessionStorage {
                 );
             }
         }
+    }
+
+    /// Removes one message with its pictures, and with `forget_send` the record of its id.
+    async fn remove_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        forget_send: bool,
+    ) -> Result<(), SessionStorageError> {
+        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+        let files: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM message_attachments WHERE message_id = ? AND session_id = ? \
+             RETURNING file_path",
+        )
+        .bind(message_id)
+        .bind(session_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+        let removed = sqlx::query("DELETE FROM session_messages WHERE id = ? AND session_id = ?")
+            .bind(message_id)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        if removed.rows_affected() == 0 {
+            tx.rollback().await.map_err(storage_error)?;
+            return Err(SessionStorageError::MessageNotFound(message_id.to_string()));
+        }
+        if forget_send {
+            sqlx::query("DELETE FROM chat_sends WHERE message_id = ?")
+                .bind(message_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_error)?;
+        }
+        sqlx::query("UPDATE sessions SET updated_at = datetime('now') WHERE id = ?")
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
+
+        // Files last, best-effort, as in `delete_messages_from`.
+        for path in files {
+            if let Err(error) = tokio::fs::remove_file(&path).await {
+                tracing::warn!(%path, %error, "could not remove a deleted message's attachment file");
+            }
+        }
+        Ok(())
     }
 
     /// Called on session delete: the CASCADE removes the rows but not the files.
@@ -694,42 +811,119 @@ impl SessionStorage for SqliteSessionStorage {
     ) -> Result<SessionMessage, SessionStorageError> {
         self.get_session(&session_id).await?; // guard: session must exist
 
-        let tool_calls_json = if message.message.tool_calls.is_empty() {
-            None
-        } else {
-            serde_json::to_string(&message.message.tool_calls).ok()
-        };
-
-        sqlx::query(
-            "INSERT INTO session_messages \
-                 (id, session_id, role, content, tool_call_id, tool_calls_json, created_at, \
-                  prompt_tokens, completion_tokens, reasoning_tokens, note_json) \
-             VALUES (?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?)",
-        )
-        .bind(&message.id)
-        .bind(&session_id)
-        .bind(role_to_str(&message.message.role))
-        .bind(&message.message.content)
-        .bind(&message.message.tool_call_id)
-        .bind(&tool_calls_json)
-        .bind(message.prompt_tokens.map(|v| v as i64))
-        .bind(message.completion_tokens.map(|v| v as i64))
-        .bind(message.reasoning_tokens.map(|v| v as i64))
-        .bind(message.note.as_ref().and_then(MessageNote::to_stored))
-        .execute(&self.pool)
-        .await
-        .map_err(|e| SessionStorageError::StorageError(e.to_string()))?;
-
-        sqlx::query("UPDATE sessions SET updated_at = datetime('now') WHERE id = ?")
-            .bind(&session_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| SessionStorageError::StorageError(e.to_string()))?;
+        {
+            // Given back before the attachments, which take a connection of their own.
+            let mut conn = self.pool.acquire().await.map_err(storage_error)?;
+            insert_message(&mut conn, &session_id, &message).await?;
+        }
 
         // After the message row commits, so an attachment never references a missing message.
         self.persist_attachments(&message).await;
 
         Ok(message)
+    }
+
+    async fn find_send(
+        &self,
+        device_id: &str,
+        client_message_id: &str,
+    ) -> Result<Option<ChatSend>, SessionStorageError> {
+        let row = sqlx::query(
+            "SELECT session_id, message_id, run_id, batch_id FROM chat_sends \
+             WHERE device_id = ? AND client_message_id = ?",
+        )
+        .bind(device_id)
+        .bind(client_message_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(row.map(|row| ChatSend {
+            device_id: device_id.to_string(),
+            client_message_id: client_message_id.to_string(),
+            session_id: row.get("session_id"),
+            message_id: row.get("message_id"),
+            run_id: row.get("run_id"),
+            batch_id: row.get("batch_id"),
+        }))
+    }
+
+    async fn claim_send(&self, send: &ChatSend) -> Result<bool, SessionStorageError> {
+        let mut conn = self.pool.acquire().await.map_err(storage_error)?;
+        insert_send(&mut conn, send).await
+    }
+
+    async fn add_message_once(
+        &self,
+        session_id: String,
+        message: SessionMessage,
+        send: &ChatSend,
+    ) -> Result<bool, SessionStorageError> {
+        self.get_session(&session_id).await?; // guard: session must exist
+
+        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+        // The record first: its key is what lets exactly one of two sends, or a stop, through.
+        if !insert_send(&mut tx, send).await? {
+            tx.rollback().await.map_err(storage_error)?;
+            return Ok(false);
+        }
+        insert_message(&mut tx, &session_id, &message).await?;
+        tx.commit().await.map_err(storage_error)?;
+
+        // After the commit, as in `add_message`.
+        self.persist_attachments(&message).await;
+        Ok(true)
+    }
+
+    async fn forget_send(
+        &self,
+        device_id: &str,
+        client_message_id: &str,
+    ) -> Result<(), SessionStorageError> {
+        sqlx::query("DELETE FROM chat_sends WHERE device_id = ? AND client_message_id = ?")
+            .bind(device_id)
+            .bind(client_message_id)
+            .execute(&self.pool)
+            .await
+            .map_err(storage_error)?;
+        Ok(())
+    }
+
+    async fn end_send(&self, send: &ChatSend) -> Result<(), SessionStorageError> {
+        sqlx::query(
+            "UPDATE chat_sends SET ended_at = datetime('now') \
+             WHERE device_id = ? AND client_message_id = ? AND run_id = ?",
+        )
+        .bind(&send.device_id)
+        .bind(&send.client_message_id)
+        .bind(&send.run_id)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(())
+    }
+
+    async fn cut_sends(&self) -> Result<Vec<CutSend>, SessionStorageError> {
+        let rows = sqlx::query(
+            "SELECT m.session_id, m.id, m.note_json, c.run_id FROM chat_sends c \
+             JOIN session_messages m ON m.id = c.message_id \
+             WHERE c.ended_at IS NULL \
+             ORDER BY m.rowid",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(rows
+            .iter()
+            .filter(|row| {
+                let note: Option<String> = row.get("note_json");
+                !MessageNote::from_stored(note.as_deref()).is_some_and(|n| n.interrupted)
+            })
+            .map(|row| CutSend {
+                session_id: row.get("session_id"),
+                message_id: row.get("id"),
+                run_id: row.get("run_id"),
+            })
+            .collect())
     }
 
     async fn cut_turns(
@@ -742,6 +936,7 @@ impl SessionStorage for SqliteSessionStorage {
                AND m.rowid = (SELECT MAX(x.rowid) FROM session_messages x \
                               WHERE x.session_id = m.session_id) \
                AND NOT EXISTS (SELECT 1 FROM message_attachments a WHERE a.message_id = m.id) \
+               AND NOT EXISTS (SELECT 1 FROM chat_sends c WHERE c.message_id = m.id) \
              ORDER BY m.rowid",
         )
         .bind(since.format("%Y-%m-%d %H:%M:%S").to_string())
@@ -1345,6 +1540,22 @@ impl SessionStorage for SqliteSessionStorage {
         Ok(out)
     }
 
+    async fn delete_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<(), SessionStorageError> {
+        self.remove_message(session_id, message_id, false).await
+    }
+
+    async fn take_back_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<(), SessionStorageError> {
+        self.remove_message(session_id, message_id, true).await
+    }
+
     async fn delete_messages_from(
         &self,
         session_id: &str,
@@ -1773,6 +1984,215 @@ mod tests {
                 .is_empty(),
             "an old one is left alone"
         );
+    }
+
+    fn sent(device: &str, id: &str, row: Option<&str>) -> ChatSend {
+        ChatSend {
+            device_id: device.into(),
+            client_message_id: id.into(),
+            session_id: row.map(|_| "s".into()),
+            message_id: row.map(Into::into),
+            run_id: row.map(|_| "run".into()),
+            batch_id: None,
+        }
+    }
+
+    fn row(id: &str) -> SessionMessage {
+        SessionMessage::new(
+            id.into(),
+            "s".into(),
+            ChatMessage::user("Is the gate shut?"),
+        )
+    }
+
+    #[tokio::test]
+    async fn one_id_from_one_device_stores_one_message() {
+        let (s, _tmp) = make_storage().await;
+        s.create_session("s".to_string()).await.unwrap();
+        let first = sent("phone", "m", Some("r1"));
+        assert!(s
+            .add_message_once("s".into(), row("r1"), &first)
+            .await
+            .unwrap());
+
+        let again = sent("phone", "m", Some("r2"));
+        assert!(!s
+            .add_message_once("s".into(), row("r2"), &again)
+            .await
+            .unwrap());
+        assert!(!s.claim_send(&sent("phone", "m", None)).await.unwrap());
+        assert_eq!(s.get_messages("s").await.unwrap().len(), 1);
+        assert_eq!(s.find_send("phone", "m").await.unwrap(), Some(first));
+
+        let other = sent("tablet", "m", Some("r3"));
+        assert_eq!(s.find_send("tablet", "m").await.unwrap(), None);
+        assert!(s
+            .add_message_once("s".into(), row("r3"), &other)
+            .await
+            .unwrap());
+        let since = chrono::Utc::now() - chrono::Duration::minutes(30);
+        let cut = s.cut_turns(since).await.unwrap();
+        assert!(
+            cut.is_empty(),
+            "one with an id is never answered again: {cut:?}"
+        );
+
+        s.forget_send("phone", "m").await.unwrap();
+        assert_eq!(s.find_send("phone", "m").await.unwrap(), None);
+        assert!(s.find_send("tablet", "m").await.unwrap().is_some());
+    }
+
+    /// Unlike a message with no id: with a picture, with others behind it, and days later.
+    #[tokio::test]
+    async fn a_message_whose_turn_never_ended_is_found_whatever_it_is() {
+        let (s, _tmp) = make_storage().await;
+        s.create_session("s".to_string()).await.unwrap();
+        let mut picture = row("picture");
+        picture.message.images = vec![ImageAttachment {
+            data: "aGk=".into(),
+            mime_type: "image/png".into(),
+        }];
+        for message in [picture, row("ended"), row("newest")] {
+            let id = message.id.clone();
+            let send = ChatSend {
+                run_id: Some(format!("run-{id}")),
+                ..sent("phone", &id, Some(&id))
+            };
+            assert!(s
+                .add_message_once("s".into(), message, &send)
+                .await
+                .unwrap());
+            if id == "ended" {
+                s.end_send(&send).await.unwrap();
+            }
+        }
+        // Stopped before it was saved: no turn of its own to be cut.
+        assert!(s.claim_send(&sent("phone", "stopped", None)).await.unwrap());
+        s.add_message("s".into(), row("unnamed")).await.unwrap();
+        sqlx::query("UPDATE session_messages SET created_at = datetime('now', '-3 days')")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(s.list_session_attachments("s").await.unwrap().len(), 1);
+
+        let ids = |cut: Vec<CutSend>| -> Vec<String> {
+            cut.into_iter().map(|cut| cut.message_id).collect()
+        };
+        assert_eq!(ids(s.cut_sends().await.unwrap()), ["picture", "newest"]);
+
+        let interrupted = MessageNote {
+            interrupted: true,
+            ..Default::default()
+        };
+        s.set_message_note("s", "picture", &interrupted)
+            .await
+            .unwrap();
+        assert_eq!(ids(s.cut_sends().await.unwrap()), ["newest"]);
+    }
+
+    /// A refused message gives its id back, and the next turn under it must not be called ended.
+    #[tokio::test]
+    async fn a_turn_ends_only_its_own_record() {
+        let (s, _tmp) = make_storage().await;
+        s.create_session("s".to_string()).await.unwrap();
+        let first = sent("phone", "m", Some("r1"));
+        let next = ChatSend {
+            run_id: Some("another-run".into()),
+            ..sent("phone", "m", Some("r2"))
+        };
+        for (id, send) in [("r1", &first), ("r2", &next)] {
+            assert!(s.add_message_once("s".into(), row(id), send).await.unwrap());
+            if id == "r1" {
+                s.take_back_message("s", "r1").await.unwrap();
+            }
+        }
+        s.end_send(&first).await.unwrap();
+        assert_eq!(s.cut_sends().await.unwrap().len(), 1);
+        s.end_send(&next).await.unwrap();
+        assert!(s.cut_sends().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_message_goes_and_those_behind_it_stay() {
+        let (s, _tmp) = make_storage().await;
+        s.create_session("s".to_string()).await.unwrap();
+        for id in ["stopped", "refused", "behind"] {
+            let mut message = row(id);
+            message.message.images = vec![ImageAttachment {
+                data: "aGk=".into(),
+                mime_type: "image/png".into(),
+            }];
+            let send = sent("phone", id, Some(id));
+            assert!(s
+                .add_message_once("s".into(), message, &send)
+                .await
+                .unwrap());
+        }
+
+        s.delete_message("s", "stopped").await.unwrap();
+        s.take_back_message("s", "refused").await.unwrap();
+
+        let left = s.get_messages("s").await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "behind");
+        assert_eq!(s.list_session_attachments("s").await.unwrap().len(), 1);
+        assert!(s.find_send("phone", "stopped").await.unwrap().is_some());
+        assert_eq!(s.find_send("phone", "refused").await.unwrap(), None);
+
+        // Nothing to take back: the record is all that says what became of it.
+        assert!(matches!(
+            s.take_back_message("s", "stopped").await,
+            Err(SessionStorageError::MessageNotFound(_))
+        ));
+        assert!(s.find_send("phone", "stopped").await.unwrap().is_some());
+    }
+
+    /// A record without its message would answer the resend that could still save the words.
+    #[tokio::test]
+    async fn a_message_that_could_not_be_stored_leaves_no_record() {
+        let (s, _tmp) = make_storage().await;
+        s.create_session("s".to_string()).await.unwrap();
+        s.add_message("s".into(), row("taken")).await.unwrap();
+
+        let send = sent("phone", "m", Some("taken"));
+        let failed = s.add_message_once("s".into(), row("taken"), &send).await;
+
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(s.find_send("phone", "m").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_record_outlives_its_conversation_member_and_device() {
+        let (s, _tmp) = make_storage().await;
+        insert_profile(&s, "jerry").await;
+        s.create_session("s".to_string()).await.unwrap();
+        s.set_session_identity("s", &who("jerry", IdentificationSource::PairedDevice))
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, name, device_type, created_at, is_online) \
+             VALUES ('phone', 'Phone', 'gotg', datetime('now'), 1)",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let send = sent("phone", "m", Some("r1"));
+        assert!(s
+            .add_message_once("s".into(), row("r1"), &send)
+            .await
+            .unwrap());
+
+        s.delete_session("s").await.unwrap();
+        for gone in [
+            "DELETE FROM profiles WHERE id = 'jerry'",
+            "DELETE FROM devices WHERE id = 'phone'",
+        ] {
+            let deleted = sqlx::query(gone).execute(&s.pool).await.unwrap();
+            assert_eq!(deleted.rows_affected(), 1, "{gone}");
+        }
+
+        assert_eq!(s.find_send("phone", "m").await.unwrap(), Some(send));
+        assert_eq!(s.messages_after("s", "r1").await.unwrap(), None);
     }
 
     #[tokio::test]

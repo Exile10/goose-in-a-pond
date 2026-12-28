@@ -5296,6 +5296,8 @@ async fn run_server(
         state.secret_repo.clone(),
         tunnel_certifier,
     ));
+    // Before any listener serves: a phone that asked first would find its cut message unmarked.
+    let cut_sends = pond_api::routes::mark_cut_sends(&state).await;
     let mut listeners = pond_server::listeners::compose(
         state.clone(),
         static_dir,
@@ -5498,11 +5500,13 @@ async fn run_server(
         }
     };
     pond_api::pairing_lock::spawn_request_watch(state.clone());
-    // A turn a stop cut off is answered again once the pond is up and its listeners serve.
+    // A turn a stop cut off is answered again once the pond is up and its listeners serve; one that
+    // must not be is only told of, by when phones have had time to come back.
     {
         let state = state.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            pond_api::routes::tell_of_cut_sends(&state, cut_sends).await;
             let since = chrono::Utc::now() - chrono::Duration::minutes(60);
             pond_api::routes::answer_cut_turns(state, since).await;
         });

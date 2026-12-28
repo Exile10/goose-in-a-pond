@@ -37,6 +37,8 @@ const CALLER_CHECKED: &[&str] = &[
     "POST /chat",
     "POST /chat/runs/{run_id}/cancel",
     "GET /chat/runs/{run_id}/events",
+    "DELETE /chat/sends/{client_message_id}",
+    "GET /chat/sends/{client_message_id}",
     "POST /chat/stream",
     "GET /connections",
     "POST /connections/bluetooth/connect",

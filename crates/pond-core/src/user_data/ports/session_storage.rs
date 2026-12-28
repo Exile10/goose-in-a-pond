@@ -1,8 +1,8 @@
 use crate::models::domain::message::ImageAttachment;
 use crate::user_data::domain::message_note::MessageNote;
 use crate::user_data::domain::session::{
-    CutTurn, ExtractionCursor, MessageAttachment, Session, SessionIdentity, SessionMessage,
-    SessionSurface,
+    ChatSend, CutSend, CutTurn, ExtractionCursor, MessageAttachment, Session, SessionIdentity,
+    SessionMessage, SessionSurface,
 };
 use chrono::{DateTime, Utc};
 use thiserror::Error;
@@ -20,6 +20,12 @@ pub enum SessionStorageError {
 
     #[error("General error: {0}")]
     General(String),
+}
+
+fn sends_unsupported() -> SessionStorageError {
+    SessionStorageError::General(
+        "message ids are not supported by this SessionStorage adapter".to_string(),
+    )
 }
 
 /// Driven port for persisting conversation sessions and their messages.
@@ -51,8 +57,57 @@ pub trait SessionStorage: Send + Sync {
         session_id: &str,
     ) -> Result<Vec<SessionMessage>, SessionStorageError>;
 
-    /// Conversations whose newest message is a person's, sent since `since`, with nothing
-    /// attached: the turns a stop cut off that can be answered again from their words alone.
+    // ── Messages sent under a phone's own id ────────────────────────────────
+    // The defaults refuse: an adapter that cannot keep the record would run a repeat twice.
+
+    /// The record of this device's message, if the pond has one.
+    async fn find_send(
+        &self,
+        _device_id: &str,
+        _client_message_id: &str,
+    ) -> Result<Option<ChatSend>, SessionStorageError> {
+        Err(sends_unsupported())
+    }
+
+    /// Records a message that stores no row. `false` when its id already has a record.
+    async fn claim_send(&self, _send: &ChatSend) -> Result<bool, SessionStorageError> {
+        Err(sends_unsupported())
+    }
+
+    /// [`add_message`](Self::add_message) and the record of its id, both or neither. `false`, with
+    /// nothing stored, when the id already has a record.
+    async fn add_message_once(
+        &self,
+        _session_id: String,
+        _message: SessionMessage,
+        _send: &ChatSend,
+    ) -> Result<bool, SessionStorageError> {
+        Err(sends_unsupported())
+    }
+
+    /// Drops the record, so the same id may be sent again.
+    async fn forget_send(
+        &self,
+        _device_id: &str,
+        _client_message_id: &str,
+    ) -> Result<(), SessionStorageError> {
+        Err(sends_unsupported())
+    }
+
+    /// Marks the turn `send` started as ended, however it ended. Only that run's record: the id may
+    /// have been given back and taken by another turn since.
+    async fn end_send(&self, _send: &ChatSend) -> Result<(), SessionStorageError> {
+        Err(sends_unsupported())
+    }
+
+    /// The recorded messages whose turns never ended, pictures or not and whatever follows them,
+    /// oldest first. One already marked interrupted is left out.
+    async fn cut_sends(&self) -> Result<Vec<CutSend>, SessionStorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Conversations whose newest message is a person's, sent since `since` under no id, with
+    /// nothing attached: the turns a stop cut off that can be answered again from their words alone.
     async fn cut_turns(&self, _since: DateTime<Utc>) -> Result<Vec<CutTurn>, SessionStorageError> {
         Ok(Vec::new())
     }
@@ -393,6 +448,30 @@ pub trait SessionStorage: Send + Sync {
     /// Same `updated_at` rule as [`set_extraction_cursor`](Self::set_extraction_cursor).
     async fn note_extraction_attempt(&self, _session_id: &str) -> Result<u32, SessionStorageError> {
         Ok(0)
+    }
+
+    /// Delete `message_id` alone, leaving what was said since. A record of its id stays, so a
+    /// repeat still finds it.
+    async fn delete_message(
+        &self,
+        _session_id: &str,
+        _message_id: &str,
+    ) -> Result<(), SessionStorageError> {
+        Err(SessionStorageError::General(
+            "deleting one message is not supported by this SessionStorage adapter".to_string(),
+        ))
+    }
+
+    /// [`delete_message`](Self::delete_message) and the record of its id, both or neither, as if it
+    /// was never sent.
+    async fn take_back_message(
+        &self,
+        _session_id: &str,
+        _message_id: &str,
+    ) -> Result<(), SessionStorageError> {
+        Err(SessionStorageError::General(
+            "taking a message back is not supported by this SessionStorage adapter".to_string(),
+        ))
     }
 
     /// Delete `message_id` and every later message (insertion order), for edit/refresh resubmits.

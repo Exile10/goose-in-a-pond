@@ -547,6 +547,11 @@ impl QuestionDesk {
         Ok(Ok(questions))
     }
 
+    /// The batch a turn of `session_id` waits on now, which a typed message would answer.
+    pub fn waiting_batch(&self, session_id: &str) -> Option<String> {
+        self.waiters.waiting_in(session_id).map(|(batch, _)| batch)
+    }
+
     /// A message typed in `session_id` while a turn there waits on a batch: it answers the
     /// batch's first open question as "Other", the rest are passed on, and the turn carries on.
     /// Returns the batch it answered, or `None` when no turn there is waiting.
@@ -815,6 +820,8 @@ mod tests {
             }
         });
         let batch = the_batch_in(&desk, "s1").await;
+        assert_eq!(desk.waiting_batch("s1"), Some(batch[0].batch_id.clone()));
+        assert_eq!(desk.waiting_batch("s2"), None);
         let answered = desk
             .typed_while_open("s1", "the week after next", Utc::now())
             .await
@@ -824,6 +831,7 @@ mod tests {
             asking.await.unwrap(),
             "Dates: Other: \"the week after next\""
         );
+        assert_eq!(desk.waiting_batch("s1"), None);
         let after = repo.in_batch("jerry", &batch[0].batch_id).await.unwrap();
         assert_eq!(after[1].state, QuestionState::Skipped);
     }

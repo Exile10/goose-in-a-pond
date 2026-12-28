@@ -6,7 +6,8 @@ use chrono::{DateTime, Utc};
 
 use crate::user_data::domain::question::{Question, QuestionPurpose};
 
-/// Every read and write is one member's, but for `expire_due`, which is the engine's.
+/// Every read and write is one member's, but for `expire_due`, which is the engine's, and
+/// `batch_unanswered`, which tells nothing of the questions.
 #[async_trait]
 pub trait QuestionRepository: Send + Sync {
     /// Stores the questions their member was never asked before, by key, and returns those.
@@ -19,6 +20,10 @@ pub trait QuestionRepository: Send + Sync {
 
     /// Every question of one batch, in any state, in the order it was asked.
     async fn in_batch(&self, profile_id: &str, batch_id: &str) -> Result<Vec<Question>>;
+
+    /// Whether none of the batch's questions was answered. True of a batch that was never stored,
+    /// as when a stop came between asking and storing.
+    async fn batch_unanswered(&self, batch_id: &str) -> Result<bool>;
 
     /// Every question one chat asked, in any state, oldest first.
     async fn for_session(&self, profile_id: &str, session_id: &str) -> Result<Vec<Question>>;

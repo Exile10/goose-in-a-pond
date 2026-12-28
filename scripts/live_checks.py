@@ -3132,6 +3132,86 @@ def section_vision_after_restart():
     expect("vision is still off after a restart", code, 200, body, ("off", lambda b: b.get("state") == "off"))
 
 
+_SENT_SESSION = "live-sent-once"
+_SENT_ID = "live-message-1"
+# The restart pass is another process, and only the phone that sent a message may ask about it.
+_SENT_TOKEN_FILE = os.path.join(DATA_DIR, ".live_sent_once_token")
+
+
+def _send_once(token):
+    return call(
+        "POST", "/api/v1/chat/stream",
+        {"session_id": _SENT_SESSION, "message": "Say hello", "resumable": True,
+         "client_message_id": _SENT_ID},
+        token=token, limit=30,
+    )
+
+
+def _check_sent_once(label, token):
+    """The message sent again starts nothing: a 409, and still one row of the person's."""
+    code, body = _send_once(token)
+    expect(
+        "%s is refused" % label, code, 409, body,
+        ("as already sent", lambda b: isinstance(b, dict) and b.get("code") == "already_sent"),
+        ("in its conversation", lambda b: isinstance(b, dict) and b.get("session_id") == _SENT_SESSION),
+    )
+    con = db()
+    try:
+        rows = con.execute(
+            "SELECT COUNT(*) FROM session_messages WHERE session_id = ? AND role = 'user'",
+            (_SENT_SESSION,),
+        ).fetchone()[0]
+    finally:
+        con.close()
+    check("%s leaves one message" % label, rows == 1, "%d rows" % rows)
+
+
+def section_sent_once():
+    """A message a phone sends under its own id starts one turn, however often it arrives."""
+    print("\n=== one turn per message id ===")
+    if not check("the owner's phone is paired", bool(OWNER_TOKEN)):
+        return
+    unknown = "/api/v1/chat/sends/" + _SENT_ID
+    code, body = call("GET", unknown, token=OWNER_TOKEN)
+    expect("an id never sent is unknown", code, 404, body,
+           ("by name", lambda b: isinstance(b, dict) and b.get("code") == "unknown_send"))
+    code, before = call("GET", "/api/v1/settings")
+    if not check("settings readable before the message", code == 200, str(code)):
+        return
+    # A pond with no conversation model takes no message. The file need not be here: the message is
+    # kept, and its turn then fails.
+    code, body = call(
+        "PUT", "/api/v1/settings",
+        {"chat_provider": "local", "chat_model": "Llama-3.2-3B-Instruct-Q4_K_M"},
+    )
+    expect("a local model is chosen for the message", code, 200, body)
+    code, body = _send_once(OWNER_TOKEN)
+    # Put back first: the pond then has no model again, and must still know the message.
+    call(
+        "PUT", "/api/v1/settings",
+        {"chat_provider": before.get("chat_provider", ""), "chat_model": before.get("chat_model", "mock")},
+    )
+    if not expect("the message is taken", code, 200, body,
+                  ("and said to be saved", lambda b: "message_saved" in str(b))):
+        return
+    _check_sent_once("the same message", OWNER_TOKEN)
+    with open(os.open(_SENT_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+        fh.write(OWNER_TOKEN)
+
+
+def section_sent_once_after_restart():
+    print("\n=== one turn per message id, after a restart ===")
+    if not check("the first pass sent a message", os.path.exists(_SENT_TOKEN_FILE)):
+        return
+    with open(_SENT_TOKEN_FILE) as fh:
+        token = fh.read()
+    code, body = call("GET", "/api/v1/chat/sends/" + _SENT_ID, token=token)
+    expect("the restarted Pond knows the message", code, 200, body,
+           ("its run is gone", lambda b: b.get("run_id") is None),
+           ("the message is not", lambda b: bool(b.get("user_message_id"))))
+    _check_sent_once("the same message after a restart", token)
+
+
 def section_check_ins():
     """Health check-ins are served, and only to a member's own phone.
 
@@ -3186,6 +3266,7 @@ def main():
         section_schedule_owners_after_restart()
         section_notification_history("the notice history after a restart", after_pairing=True)
         section_delivery_after_restart()
+        section_sent_once_after_restart()
     else:
         section_schema()
         jerry, liz = section_identity()
@@ -3218,6 +3299,7 @@ def main():
         section_notification_history()
         section_delivery_and_conversations()
         section_vision()
+        section_sent_once()
         # Last: it moves the chat model to a local one for a moment, and puts it back.
         section_picture_support()
 
