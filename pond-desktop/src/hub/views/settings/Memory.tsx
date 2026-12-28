@@ -6,6 +6,7 @@ import { Card, Row, Toggle } from "./controls";
 import { api } from "../../../api/PondApiClient";
 import type { MemoryFragment, MemorySegment } from "../../../api/types";
 import { segmentLabel } from "../../../memory/labels";
+import i18n from "../../../i18n";
 import { EmbedderStatus } from "../../../components/models/MemoryModels";
 import { useEmbedderHealth } from "../../../hooks/useEmbedderHealth";
 import { embedderLine, holderText } from "../../../sections/models/memoryEmbedder";
@@ -29,31 +30,6 @@ const SEG_COLOR: Record<MemorySegment, string> = {
   date:         "#B45309",
   instruction:  "#4F46E5",
 };
-
-// ─── Mock fallback (offline / first paint) ───────────────────
-const MOCK_MEMS: MemoryFragment[] = [
-  {
-    id: "mock-1",
-    content: "Prefers the house at 70° morning, 66° overnight.",
-    segment: "preference",
-    created_at: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(),
-    access_count: 0,
-  },
-  {
-    id: "mock-2",
-    content: "Is a software engineer; works from the office most weekdays.",
-    segment: "identity",
-    created_at: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString(),
-    access_count: 0,
-  },
-  {
-    id: "mock-3",
-    content: "Lactose intolerant — avoid dairy in recipe suggestions.",
-    segment: "preference",
-    created_at: new Date(Date.now() - 11 * 24 * 60 * 60 * 1000).toISOString(),
-    access_count: 0,
-  },
-];
 
 // ─── Helpers ─────────────────────────────────────────────────
 function formatDate(iso: string): string {
@@ -227,9 +203,10 @@ interface MemoryDetailProps {
 }
 
 export function MemoryDetail({ go }: MemoryDetailProps) {
-  const [mems, setMems] = useState<MemoryFragment[]>([]);
+  /** Null until the pond has answered once: a list never read is not an empty one. */
+  const [mems, setMems] = useState<MemoryFragment[] | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [showComposer, setShowComposer] = useState(false);
   const [compactionEnabled, setCompactionEnabled] = useState(false);
@@ -253,7 +230,7 @@ export function MemoryDetail({ go }: MemoryDetailProps) {
 
   const loadData = useCallback(async () => {
     setLoading(true);
-    setError(null);
+    setFailed(false);
     // Read apart from the list, so a list that fails to load cannot leave the switches on their defaults.
     void api
       .getSettings()
@@ -272,9 +249,8 @@ export function MemoryDetail({ go }: MemoryDetailProps) {
       );
       setMems(active);
     } catch (e) {
-      console.warn("[MemoryDetail] API offline — using mock fallback:", e);
-      setMems(MOCK_MEMS);
-      setError("Could not reach the server. Showing offline view.");
+      console.warn("[MemoryDetail] could not read the memories:", e);
+      setFailed(true);
     } finally {
       setLoading(false);
     }
@@ -290,13 +266,13 @@ export function MemoryDetail({ go }: MemoryDetailProps) {
   async function handleDelete(mem: MemoryFragment) {
     setDeleting(mem.id);
     // Optimistic removal
-    setMems((prev) => prev.filter((m) => m.id !== mem.id));
+    setMems((prev) => prev?.filter((m) => m.id !== mem.id) ?? null);
     try {
       await api.deleteMemory(mem.id);
       showFlash("Memory forgotten.");
     } catch (e) {
       // Rollback
-      setMems((prev) => [mem, ...prev]);
+      setMems((prev) => [mem, ...(prev ?? [])]);
       showFlash(`Failed to delete: ${String(e)}`, false);
     } finally {
       setDeleting(null);
@@ -347,13 +323,16 @@ export function MemoryDetail({ go }: MemoryDetailProps) {
     }
   }
 
-  const visibleMems = mems;
   const embedderSaid = embedderLine(embedder.health, { downloading: embedder.downloading });
 
   return (
     <DetailShell
       title="Memory"
-      subtitle={`${loading ? "…" : visibleMems.length} things Goose remembers about you. Stored on-device.`}
+      subtitle={
+        !loading && mems === null
+          ? i18n.t("unread.memoriesLine")
+          : `${loading ? "…" : mems?.length} things Goose remembers about you. Stored on-device.`
+      }
       accent="#0D9488"
       onBack={() => go("settings")}
       headRight={
@@ -402,9 +381,10 @@ export function MemoryDetail({ go }: MemoryDetailProps) {
         </div>
       )}
 
-      {/* Offline error banner */}
-      {error && (
+      {/* The memories could not be read */}
+      {failed && (
         <div
+          role="alert"
           style={{
             padding: "8px 12px",
             borderRadius: 6,
@@ -414,7 +394,7 @@ export function MemoryDetail({ go }: MemoryDetailProps) {
             border: "1px solid #fde68a",
           }}
         >
-          {error}
+          {i18n.t(mems === null ? "unread.memories" : "unread.memoriesAgain")}
         </div>
       )}
 
@@ -485,20 +465,20 @@ export function MemoryDetail({ go }: MemoryDetailProps) {
       </Card>
 
       {/* Memory list */}
-      <Card title="Remembered">
+      {(loading || mems) && <Card title="Remembered">
         <div className="memlist">
-          {loading ? (
+          {loading || !mems ? (
             <>
               <SkeletonRow />
               <SkeletonRow />
               <SkeletonRow />
             </>
-          ) : visibleMems.length === 0 ? (
+          ) : mems.length === 0 ? (
             <div className="memempty">
               Goose hasn't remembered anything yet — add a fact above.
             </div>
           ) : (
-            visibleMems.map((m) => {
+            mems.map((m) => {
               const dotColor = m.segment
                 ? SEG_COLOR[m.segment]
                 : "var(--color-text-tertiary)";
@@ -537,7 +517,7 @@ export function MemoryDetail({ go }: MemoryDetailProps) {
             })
           )}
         </div>
-      </Card>
+      </Card>}
     </DetailShell>
   );
 }

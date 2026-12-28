@@ -171,6 +171,23 @@ describe("Chat section", () => {
     expect(screen.queryByText("The doctor")).toBeNull();
   });
 
+  it("says a list that was never read could not be read, not that there are none", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(api.listSessions).mockRejectedValue(new Error("offline"));
+    render(<Chat />);
+    await screen.findByLabelText("Message input");
+    fireEvent.click(screen.getByRole("button", { name: "All conversations" }));
+
+    expect(await screen.findByText("Your conversations could not be read.")).toBeTruthy();
+    expect(screen.queryByText("No conversations yet.")).toBeNull();
+    expect(screen.queryByText("Nothing here yet.")).toBeNull();
+
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("No conversations yet.")).toBeTruthy();
+    vi.mocked(console.warn).mockRestore();
+  });
+
   it("keeps a half-open rename and the conversation once a visitor's dashboard is a member's", async () => {
     vi.mocked(api.deviceSelf).mockResolvedValueOnce({ device_id: "d1", profile: null, role: null });
     vi.mocked(api.listSessions).mockResolvedValue([{ id: "sess-1", title: "The doctor" }] as never);

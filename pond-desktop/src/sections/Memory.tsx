@@ -1095,6 +1095,8 @@ export function ExtractionBanner({ status }: { status: ExtractionStatus | null }
 export function Memory() {
   const confirm = useConfirm();
   const [items, setItems]           = useState<MemoryFragment[]>([]);
+  /** Whether the list was ever read: before that, no memories and none known look the same. */
+  const [listRead, setListRead]     = useState(false);
   const PAGE = 20;
   const [loading, setLoading]       = useState(true);
   const [error, setError]           = useState<string | null>(null);
@@ -1118,7 +1120,7 @@ export function Memory() {
     setError(null);
     api
       .listMemories(100)
-      .then(setItems)
+      .then((list) => { setItems(list); setListRead(true); })
       .catch((e) => setError(String(e)))
       .finally(() => setLoading(false));
   }
@@ -1333,9 +1335,11 @@ export function Memory() {
         title="Memory"
         action={
           <>
-            <Chip size="sm" variant="soft" className="mem-count-chip">
-              {loading ? "…" : visibleItems.length} memories
-            </Chip>
+            {(loading || listRead) && (
+              <Chip size="sm" variant="soft" className="mem-count-chip">
+                {loading ? "…" : visibleItems.length} memories
+              </Chip>
+            )}
             <span className="mem-header__sep" />
             <Button size="sm" variant="secondary" onPress={load} isDisabled={loading}>
               <RefreshCw size={14} strokeWidth={1.8} style={{ opacity: loading ? 0.4 : 1 }} />
@@ -1477,7 +1481,7 @@ export function Memory() {
       {/* Memory list card */}
       {loading ? (
         <SkeletonList rows={5} />
-      ) : visibleItems.length === 0 ? (
+      ) : !listRead ? null : visibleItems.length === 0 ? (
         <Card className="card">
           <CardContent>
             <div className="empty-state">

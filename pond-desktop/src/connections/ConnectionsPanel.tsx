@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { CalendarDays, Mail, Trash2, RefreshCw } from "lucide-react";
 import { api } from "../api/PondApiClient";
+import i18n from "../i18n";
 import type { ContextSource } from "../api/types";
 import {
   PROVIDERS,
@@ -26,7 +27,10 @@ interface Props {
 const NO_CONVERSATION = "context-setup";
 
 export function ConnectionsPanel({ sessionId }: Props) {
-  const [sources, setSources] = useState<ContextSource[]>([]);
+  /** Null until the pond has answered once: a list never read is not an empty one. */
+  const [sources, setSources] = useState<ContextSource[] | null>(null);
+  /** Why the last read failed. Apart from `error`, which a new action clears. */
+  const [readError, setReadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<ProviderOption>(PROVIDERS[0]);
   const [username, setUsername] = useState("");
@@ -46,9 +50,9 @@ export function ConnectionsPanel({ sessionId }: Props) {
       const result = await api.listContextSources(scopeId);
       // `request` returns undefined (cast to T) for an empty body.
       setSources((result?.sources ?? []).filter((s) => s.needs_credentials));
-      setError(null);
+      setReadError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not read your accounts.");
+      setReadError(e instanceof Error ? e.message : i18n.t("unread.accounts"));
     } finally {
       setLoading(false);
     }
@@ -182,9 +186,11 @@ export function ConnectionsPanel({ sessionId }: Props) {
         </p>
       </section>
 
+      {!loading && readError && <p className="connections-error" role="alert">{readError}</p>}
+
       {loading ? (
         <p className="connections-muted">Reading your accounts…</p>
-      ) : sources.length === 0 ? (
+      ) : !sources ? null : sources.length === 0 ? (
         <p className="connections-muted">No accounts connected yet.</p>
       ) : (
         <ul className="connections-list">

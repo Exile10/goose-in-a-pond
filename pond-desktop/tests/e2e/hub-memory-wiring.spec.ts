@@ -1,4 +1,4 @@
-/** Memory sub-screen wired to listMemories/deleteMemory, with an offline fallback. */
+/** Memory sub-screen wired to listMemories/deleteMemory, and says when they could not be read. */
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
 import { navigateTo } from "./helpers/nav";
@@ -88,7 +88,7 @@ async function setupMemoryRoutes(
     r.fulfill({ status: 200, headers: { "Content-Type": "text/event-stream" }, body: 'data: {"done":true}\n\n' }),
   );
   await page.route("**/api/v1/tts", (r) => r.fulfill({ status: 503, json: { error: "off" } }));
-  await page.route("**/api/v1/profiles", (r) => r.fulfill({ json: [] }));
+  await page.route("**/api/v1/profiles", (r) => r.fulfill({ json: { profiles: [] } }));
   await page.route("**/api/v1/extensions", (r) => r.fulfill({ json: { extensions: [] } }));
   await page.route("**/api/v1/extensions/**", (r) => r.fulfill({ json: { status: "ok" } }));
   await page.route("**/api/v1/marketplace", (r) => r.fulfill({ json: { extensions: [] } }));
@@ -201,14 +201,11 @@ test.describe("Hub — Memory sub-screen wiring", () => {
     expect(deletedId).toBe("mem-1");
   });
 
-  test("shows offline banner and mock fallback when API is unavailable", async ({ page }) => {
+  test("says the memories could not be read, and invents none, when the API is unavailable", async ({ page }) => {
     await setupMemoryRoutes(page, { memoriesStatus: 500 });
     await goToMemoryScreen(page);
 
-    await expect(
-      page.getByText(/could not reach the server/i),
-    ).toBeVisible({ timeout: 5_000 });
-
-    await expect(page.getByText("Remembered")).toBeVisible({ timeout: 3_000 });
+    await expect(page.getByText("What Goose remembers could not be read.")).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByText("Nothing", { exact: false })).toHaveCount(0);
   });
 });

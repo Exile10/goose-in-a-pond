@@ -6,6 +6,7 @@ import { api } from "../api/PondApiClient";
 import { ApiError } from "../api/types";
 import type { Device, HouseholdProfile, HouseholdRole } from "../api/types";
 import { MemberPicture, MemberPictureButtons } from "../household/MemberPicture";
+import i18n from "../i18n";
 import { PageHeader, Section, Row, EmptyState, ErrorBanner, SkeletonList, useDialogFocusTrap } from "../components/shared";
 
 // ─── Role display ───────────────────────────────────────────────
@@ -224,6 +225,7 @@ function DeviceAccessModal({ profile, onClose, onFlash }: DeviceAccessModalProps
   const [roomNames, setRoomNames] = useState<Map<string, string>>(new Map());
   const [allowed, setAllowed] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const titleId = useId();
   const dialogRef = useDialogFocusTrap<HTMLDivElement>(true, onClose);
 
@@ -242,7 +244,7 @@ function DeviceAccessModal({ profile, onClose, onFlash }: DeviceAccessModalProps
         setRoomNames(new Map(rooms.map((r) => [r.id, r.name])));
         setAllowed(new Set(access.device_ids));
       } catch (e) {
-        if (!cancelled) onFlash(friendlyError(e), false);
+        if (!cancelled) setLoadError(friendlyError(e));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -250,7 +252,7 @@ function DeviceAccessModal({ profile, onClose, onFlash }: DeviceAccessModalProps
     return () => {
       cancelled = true;
     };
-  }, [profile.id, onFlash]);
+  }, [profile.id]);
 
   async function toggle(device: Device, next: boolean) {
     setAllowed((prev) => {
@@ -299,6 +301,8 @@ function DeviceAccessModal({ profile, onClose, onFlash }: DeviceAccessModalProps
 
         {loading ? (
           <SkeletonList rows={3} />
+        ) : loadError ? (
+          <p className="inline-error" role="alert">{loadError}</p>
         ) : devices.length === 0 ? (
           <EmptyState icon={<Users size={20} />}>No devices registered yet.</EmptyState>
         ) : (
@@ -503,6 +507,8 @@ export function Household() {
       <p className="dev-header__sub">
         {loading
           ? "Loading members…"
+          : loadError
+          ? i18n.t("unread.membersLine")
           : `${profiles.length} member${profiles.length !== 1 ? "s" : ""} · ${ownerCount} owner${ownerCount !== 1 ? "s" : ""}. Who's here, and what they can do.`}
       </p>
 
