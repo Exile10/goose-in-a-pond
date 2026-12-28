@@ -375,7 +375,7 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | PATCH | /profiles/{id} | wizard | self or owner | Merge preference keys; an empty value removes its key. Answers with the keys sent |
 | GET | /profiles | token +onb | | All members |
 | GET | /profiles/{id} | token +onb | | One member |
-| DELETE | /profiles/{id} | token +onb | owner | Remove a member, report what went with them |
+| DELETE | /profiles/{id} | token +onb | owner | Remove a member and sign their phones and dashboards out; report what went with them |
 | PUT | /profiles/{id}/role | token +onb | owner | Set a member's role; `owner` hands the main member's seat on |
 | GET | /profiles/{id}/picture | token +onb | | The member's picture |
 | PUT | /profiles/{id}/picture | token +onb | member | Set the member's picture; the owner may set anyone's |
@@ -842,7 +842,10 @@ but loopback: `403 pairing_requires_lan` for a tailnet or unclassifiable peer, e
 
 ### Tokens
 
-- `POST /handshake/refresh` takes `{refresh_token}` and answers `HandshakeResponse` with a new pair.
+- `POST /handshake/refresh` takes `{refresh_token}` and answers `HandshakeResponse` with a new pair. The
+  same token may be sent again within two minutes if the answer was lost and neither new token has been
+  used. That replaces the new pair, whose refresh token is then accepted on the same terms, until the
+  newest pair is used. Any other used token gets `accepted: false` and `invalid_or_expired_refresh`.
 - `POST /handshake/revoke` revokes the bearer's session and refresh token, queues the device's
   remote-access revocation, and removes the device from the registry: `{"revoked": true}`.
   `401 authentication_required` or `invalid_token`; `503 revocation_unavailable` if the revocation
@@ -1435,7 +1438,7 @@ nothing.
 | `PATCH /profiles/{id}` | `{preferences: {key: value}}`, merged; an empty value removes its key | `{id, display_name, preferences, updated_at}`, `preferences` holding only the keys sent |
 | `GET /profiles` | | `{profiles: [...]}` |
 | `GET /profiles/{id}` | | the profile, or `404` |
-| `DELETE /profiles/{id}` | | `{profile_id, display_name, deleted: {memories, face_embeddings, uber_accounts, private_reminders}, released: {sessions}, cleared_primary_profile}`; `403` unless the caller is the owner; `409` for the owner, who hands the seat on first |
+| `DELETE /profiles/{id}` | | `{profile_id, display_name, deleted: {memories, face_embeddings, uber_accounts, private_reminders}, released: {sessions}, cleared_primary_profile, signed_out: {devices: [{id, name}]}, unlinked_devices}`. The phones and dashboards linked to the member are signed out and removed in the same step: their next request and refresh get `401` and a refusal, a stream they have open ends within five seconds, and pairing codes and requests made for the member stop working. `unlinked_devices` counts the signed-in phones and dashboards linked to nobody, which stay signed in, and is `null` when they could not be counted. `403` unless the caller is the owner; `409` for the owner, who hands the seat on first; `503 {"error": "revocation_unavailable"}`, with nothing deleted, when the end of their remote access could not be queued |
 | `PUT /profiles/{id}/role` | `{role, guest_until?}` | the profile; `403` unless the caller is the owner; `409` to give the owner any other role |
 | `GET /profiles/{id}/picture?v={picture}` | | a 512 px square `image/jpeg`; `404` when they have none |
 | `PUT /profiles/{id}/picture` | `{image}`, a JPEG, PNG or WebP of up to 4 MB in base64 | `{picture}`, the new version; `403` unless the caller is the member or the owner; `413` when too large; `422` when it cannot be read |

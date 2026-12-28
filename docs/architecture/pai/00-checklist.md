@@ -4421,7 +4421,7 @@ PAI milestone).**
 - **Open.** Eleven points needed a decision (4n). Six were closed on 2026-12-23 (4o), the guest's timer
   and the guest who could move a device into a room guests may use among them, and reading
   `GET /activity` on 2026-12-24 (4p). Four are open: rolling the model back, rewording a shared memory, a
-  removed member's phones, and recovering remote access. 4o adds what an unrecognised voice may set and change.
+  removed member's phones (closed 2026-12-28, 4q), and recovering remote access. 4o adds what an unrecognised voice may set and change.
 - **Verified on the Mac**: PAI-1 section 7.
 - **NOT VERIFIED on the Orin** with two linked phones and a guest. PAI-1 section 7 has the place for
   that result.
@@ -4487,3 +4487,23 @@ and decisions: [my-goose-hub.md, part 1c](../my-goose-hub.md).
 - **Checked on the Mac 2026-12-27**: the test suites of the eight crates it touches, the dashboard's, and
   `scripts/live-test.sh` with a guest's, a member's and an unlinked phone (471 checks). **NOT VERIFIED on the
   Orin** or with a real guest's phone.
+
+**2026-12-28 — PAI-1: removing a member signs their phones out (section 4q).**
+
+- **What is built.** `DELETE /profiles/{id}` revokes the sessions of the member's phones and dashboards and
+  removes the devices in the transaction that removes the member. Pairing codes and requests made for them
+  stop working, their open streams end within five seconds and their running turns are stopped. In a home of
+  two their phone used to become the owner's. A dashboard signed out this way signs back in linked to nobody
+  and says so.
+- **PAI-2.** Logged by kind, with ids and counts: `member_removed`, `member_signed_out`,
+  `member_removal_refused`, `member_removal_failed`, `remote_revocation_not_queued`,
+  `stream_ended_signed_out`, `pairing_device_not_written`, `pairing_claim_refused`. Remote access is queued to end first; if that fails, nothing is removed.
+- **PAI-7.** A turn a removed member's phone had running is stopped. Their schedules are as before.
+- **Closed the same day.** A pairing that landed during the removal could leave a phone signed in with no
+  device row. The code, the device and the tokens are now one transaction. A phone that never heard its
+  renewal may ask again within two minutes (`renewal_sent_again`) and is not signed out for it, nor is one
+  whose request arrived twice. A stolen used-up token works in that window too: accepted, and stated in
+  `docs/auth-network-posture.md`.
+- **Open.** A phone linked to nobody stays signed in, and the answer counts those.
+- **Owed.** Compiling and running the Rust tests, `scripts/live-test.sh`, and a run on the Orin with a real
+  phone. Only the dashboard's own tests have run.

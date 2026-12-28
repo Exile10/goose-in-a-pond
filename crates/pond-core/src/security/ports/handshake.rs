@@ -305,6 +305,13 @@ pub trait Handshake: Send + Sync {
     /// no FK cascades from `devices`, so an `Ok(0)` default would leave removed devices working.
     async fn revoke_device(&self, device_id: &str) -> Result<u64>;
 
+    /// Whether a device still holds a session that was not revoked, whichever token that is now: a
+    /// refresh replaces the token while the device's streams stay open. An adapter that keeps no
+    /// sessions says yes, so it ends nobody's stream.
+    async fn device_signed_in(&self, _device_id: &str) -> Result<bool> {
+        Ok(true)
+    }
+
     /// Revoke a session token (disconnect a client).
     async fn revoke_token(&self, token: &str) -> Result<()>;
 

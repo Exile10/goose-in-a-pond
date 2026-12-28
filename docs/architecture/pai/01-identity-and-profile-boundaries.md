@@ -526,7 +526,8 @@ one and `Guest` otherwise.
 - **P7 — LANDED 2026-08-04, narrower than designed.** `DELETE /profiles/{id}` now checks existence
   (it returned 204 for an id that never existed, which made "did I delete the right person"
   unanswerable), counts before deleting, and reports per category. Sessions are reported under
-  `released`, not `deleted` — a conversation is not solely the speaker's.
+  `released`, not `deleted` — a conversation is not solely the speaker's. **2026-12-28:** it also signs
+  the member's phones and dashboards out, and names them under `signed_out` (4q).
 
   **The design's "cascade drafts and schedules" cannot be built.** `drafts` has no owner column at
   all — it is keyed by `session_id` with no foreign key — and **there is no `schedules` table**; the
@@ -1186,7 +1187,8 @@ unlinked tablet, a conversation taken mid-turn included; `session_read_scope.rs`
 - Deleting a member does not sign their devices out. In a home that leaves with one member, their old
   phone counts as that member's, as any unlinked device in a home of one does.
 
-**2026-12-23:** all six still open. The last needs a decision (section 4n).
+**2026-12-23:** all six still open. The last needs a decision (section 4n). **2026-12-28:** the last is
+closed (4q).
 
 ## 4k. A phone knows its role (2026-12-23)
 
@@ -1293,7 +1295,7 @@ so; the other four are open.
   longer by a guest, who is not shown it (4p).
 - **Every paired device reads `GET /activity`**, a guest's included. **2026-12-24:** closed (4p).
 - **Removing a member does not sign their phones out.** `delete_profile` revokes no token; the phone
-  stays paired and linked to nobody.
+  stays paired and linked to nobody. **2026-12-28:** closed (4q).
 - **Recovering remote access checks no role.** `recovery::request` asks for the home network, a valid
   token and an enrollment to replace. The approval, at the pond or by the recovery PIN, is the only
   check on who it is.
@@ -1566,6 +1568,66 @@ Tests: `a_guest_reads_their_own_rows_and_none_the_household_shared` and
 
 ---
 
+## 4q. Removing a member signs their phones out (2026-12-28)
+
+### What the pond did
+
+`delete_profile` touched no device. The foreign key unlinked the member's phones and left their tokens
+good. In a home of two that gave access instead of taking it: with one member left, an unlinked device
+resolves to `ProfileScope::Household`, and so to `Role::Owner`.
+
+### What changed
+
+- **One transaction.** `ProfileRepository::delete` returns the devices it signed out. The SQLite adapter
+  takes the write lock, picks the member's paired clients (a phone, a dashboard, or anything that ever
+  held a session), revokes their tokens, consumes the unused pairing codes made for the member, deletes
+  their waiting and accepted pairing requests, and deletes the device rows, the picture and the member. A
+  refresh under way commits first and is revoked, or comes after and is refused. A lamp carrying a
+  member's id is only unlinked.
+- **Remote access first.** Each device's network revocation is queued before anything is deleted. If one
+  cannot be, the answer is `503 revocation_unavailable` and nothing has changed.
+- **Open streams.** Every stream asks every five seconds whether its device is still signed in
+  (`audience.rs :: while_signed_in`). Turns the devices had running are stopped.
+- **Pairing is one step too.** Using up the code, or collecting an accepted request, writing the device row
+  and issuing the tokens are one transaction (`complete_pairing`, `claim_request`). It comes before the
+  removal, which then signs the phone out, or after it and is refused. A device row that cannot be written
+  ends the pairing: no token is issued, and the code or request can be used again. Before this, a phone
+  that proved its code during the removal got live tokens and no device row, so nobody could see or remove
+  it, and in a home of two it counted as the owner's.
+- **Presence.** A phone that was home is announced as gone, once. An answer the phone gives after that, to a
+  question already asked, does not bring its member back (`PresenceTracker::begin_round`).
+- **Told.** The household's other phones get the notice a removed device already sent. The answer names
+  the devices under `signed_out`, and counts under `unlinked_devices` those linked to nobody.
+- **The dashboard.** One whose session was ended signs itself back in with the host credential, linked to
+  nobody, clears what the member had open, and says so in one line. It asks for a code bound to nobody:
+  without that, the pond would give a removed member's dashboard to the one member left. It does this only
+  when the pond refuses its current refresh token: its requests share one renewal, a session another tab
+  has stored is used instead, and a renewal that gets no answer is an error, tried again later.
+- **A lost renewal is not a sign-out.** A phone that never heard the answer to its renewal still holds the
+  refresh token it used up. The pond takes that token again within two minutes of the renewal, while
+  neither token of the newest pair it made has been used, and replaces that pair (`rotate_refresh`). The
+  replaced pair's refresh token stays good on the same terms, so a late copy of the request does not sign
+  out a phone that heard the first answer. After a removal, a sign-out or a new pairing all are refused.
+  What a stolen token can do in that window is in `docs/auth-network-posture.md`.
+
+### Tests
+
+`pond-infra/tests/removing_a_member_signs_out.rs`, `pond-api/tests/member_removal_signs_out.rs`, and the
+unit tests of `audience.rs`, `runs.rs`, `phone_presence.rs`, `sqlite_handshake.rs` and its
+`pairing_lock.rs`. In the dashboard,
+`PondApiClient.test.ts`, `AppContext.viewer.test.tsx` and `SignedOutNotice.test.tsx`.
+
+**Not proved.** The Rust tests were written without being compiled or run. Nothing here has run on the
+Orin or against a real phone.
+
+### Still open
+
+- A phone linked to nobody stays signed in, since the pond cannot know whose it is.
+- Whoever can use the pond's own computer account keeps the dashboard, whatever their membership.
+- `POST /handshake`, the host-only legacy pairing, still issues tokens without writing a device row.
+
+---
+
 ## 5. Invariants
 
 1. Profile context stays in `<system-context>` on the user message. Never the system prefix.
@@ -1628,8 +1690,8 @@ New tests, and what each would have to be broken for:
 | Where | Asserts |
 |---|---|
 | `ports/device_attribution.rs` | a blank profile id is refused by name rather than answered; a real one passes through unrewritten (trimming it would make the lookup disagree with the write) |
-| `sqlite_device_attribution.rs` | a device starts unattributed, can be claimed and released; a profile yields its devices *and their push tokens*; an unattributed device is in neither answer; deleting a member succeeds, releases the device, keeps the push token and leaves `pragma_foreign_key_check` empty; attributing an unregistered device, an unknown member, or a blank id all fail |
-| `sqlite_handshake.rs` | the whole rung through the real two-phase pair — a code issued for Liz produces a device that is Liz's and nobody else's; an ordinary code produces an unattributed device; **a pairing body carrying `profile_id: "jerry"` still pairs as Liz**; re-pairing with an ordinary code releases; deleting a member with an outstanding code succeeds and degrades the code |
+| `sqlite_device_attribution.rs` | a device starts unattributed, can be claimed and released; a profile yields its devices *and their push tokens*; an unattributed device is in neither answer; deleting a member's row succeeds, releases the device, keeps the push token and leaves `pragma_foreign_key_check` empty; attributing an unregistered device, an unknown member, or a blank id all fail |
+| `sqlite_handshake.rs` | the whole rung through the real two-phase pair — a code issued for Liz produces a device that is Liz's and nobody else's; an ordinary code produces an unattributed device; **a pairing body carrying `profile_id: "jerry"` still pairs as Liz**; re-pairing with an ordinary code releases. **2026-12-28:** a code made for a member who is then deleted pairs nobody (`tests/removing_a_member_signs_out.rs`) |
 | `tests/device_profile_rung_is_not_wired_yet.rs` | nothing in `main.rs` or `routes.rs` reaches the rung, and every `paired_device_profile` in `routes.rs` is still `None` |
 
 The handshake tests go through `init_handshake` + `verify_handshake` with a client-computed MAC

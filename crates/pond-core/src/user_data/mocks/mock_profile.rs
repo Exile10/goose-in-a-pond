@@ -1,6 +1,6 @@
 //! In-memory mock implementation of `ProfileRepository` for tests.
 
-use crate::user_data::domain::profile::{CreateProfileRequest, Profile, Role};
+use crate::user_data::domain::profile::{CreateProfileRequest, Profile, Role, SignedOutDevice};
 use crate::user_data::ports::profile::ProfileRepository;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -122,10 +122,11 @@ impl ProfileRepository for MockProfileRepository {
         Ok(())
     }
 
-    async fn delete(&self, profile_id: &str) -> Result<()> {
+    /// Knows no devices, so it signs none out.
+    async fn delete(&self, profile_id: &str) -> Result<Vec<SignedOutDevice>> {
         self.store.write().await.remove(profile_id);
         self.pictures.write().await.remove(profile_id);
-        Ok(())
+        Ok(Vec::new())
     }
 
     async fn picture(&self, profile_id: &str) -> Result<Option<Vec<u8>>> {

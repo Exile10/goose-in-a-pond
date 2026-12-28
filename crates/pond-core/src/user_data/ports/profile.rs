@@ -1,6 +1,6 @@
 //! Profile port — driven port for household member profile persistence.
 
-use crate::user_data::domain::profile::{CreateProfileRequest, Profile, Role};
+use crate::user_data::domain::profile::{CreateProfileRequest, Profile, Role, SignedOutDevice};
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -26,7 +26,10 @@ pub trait ProfileRepository: Send + Sync {
     /// Makes `profile_id` the only owner, every other owner a member, in one step: the owner is
     /// whoever holds the pairing lock's main member seat. Errs, changing nothing, for no such profile.
     async fn hand_ownership_to(&self, profile_id: &str) -> Result<()>;
-    async fn delete(&self, profile_id: &str) -> Result<()>;
+    /// Removes the member and, in the same step, signs out and removes the phones and dashboards
+    /// linked to them, which are returned. Pairing codes and requests made for them stop working.
+    /// Any other device of theirs is only unlinked. On an error nothing has changed.
+    async fn delete(&self, profile_id: &str) -> Result<Vec<SignedOutDevice>>;
 
     /// The member's picture as a JPEG; `None` when they have none.
     async fn picture(&self, profile_id: &str) -> Result<Option<Vec<u8>>>;

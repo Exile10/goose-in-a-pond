@@ -40,6 +40,7 @@ const BASE: AppState = {
   serverUrl: "http://127.0.0.1:4000",
   sessionToken: null,
   signInRequired: false,
+  signedOut: false,
   sessionId: null,
   needsOnboarding: false,
   voiceState: "idle",

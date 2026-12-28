@@ -74,6 +74,7 @@ beforeEach(() => {
   answers.set("streamNotifications", vi.fn(quiet));
   answers.set("streamScheduleEvents", vi.fn((signal: AbortSignal) => quiet(null, signal)));
   answers.set("onSignInRequired", vi.fn(() => () => {}));
+  answers.set("onSignedOut", vi.fn(() => () => {}));
   answer("getOnboardingStatus", { onboarded: true });
   answer("getSettings", { user_name: "", prompt_style: "balanced" });
   for (const route of ["listSessions", "listTools", "listRecipes", "listSchedules", "listDevices", "listRooms",

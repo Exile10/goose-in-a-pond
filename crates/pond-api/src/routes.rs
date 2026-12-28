@@ -11205,11 +11205,40 @@ fn merge_preferences(
     stored
 }
 
+/// Queues the end of remote access for each of `member`'s devices, before anything is deleted: the
+/// other way round, a failure would leave a removed member's phone able to reach the Pond from
+/// outside. The ids queued; an error means nothing may be deleted.
+async fn queue_members_revocation(
+    state: &Arc<AppState>,
+    remote: &dyn pond_core::security::ports::remote_access::RemoteRevocation,
+    member: &str,
+) -> anyhow::Result<Vec<String>> {
+    use pond_core::user_data::ports::device_commissioning::matter_node_id;
+
+    let mut queued = Vec::new();
+    for device in device_attribution(state)
+        .devices_for_profile(member)
+        .await?
+    {
+        // Matter devices never enroll.
+        if matter_node_id(&device).is_none() {
+            remote.queue(&device).await?;
+            queued.push(device);
+        }
+    }
+    Ok(queued)
+}
+
 /// `DELETE /api/v1/profiles/{id}` — owner-only, since it erases the member's data; the owner
-/// themselves is refused until they hand the main member's seat on.
+/// themselves is refused until they hand the main member's seat on. The phones and dashboards linked
+/// to the member are signed out with them. One linked to nobody is not, since the Pond cannot know
+/// whose it is; the answer counts those.
 async fn delete_profile(
     State(state): State<Arc<AppState>>,
     principal: Option<axum::Extension<pond_core::security::ports::policy::Principal>>,
+    remote: Option<
+        axum::Extension<Arc<dyn pond_core::security::ports::remote_access::RemoteRevocation>>,
+    >,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_household_role_manager(&state, principal.as_ref()).await?;
@@ -11273,6 +11302,25 @@ async fn delete_profile(
 
     // Held until the member is gone, so a sign-in finishing now cannot keep tokens for nobody.
     let _members = crate::uber_accounts::members_gate().await;
+    let queued = match &remote {
+        Some(axum::Extension(remote)) => {
+            queue_members_revocation(&state, remote.as_ref(), &id)
+                .await
+                .map_err(|error| {
+                    tracing::error!(
+                        kind = "member_removal_refused",
+                        profile_id = %id,
+                        %error,
+                        "could not queue the end of a member's remote access, so the member was not deleted"
+                    );
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": "revocation_unavailable"})),
+                    )
+                })?
+        }
+        None => Vec::new(),
+    };
     // The member's Uber sign-in is in the secret store, where nothing cascades. Forgetting it first
     // means a failure aborts with nothing deleted, never a deleted member whose tokens live on.
     let uber_accounts = crate::uber_accounts::forget_member(&state, &id)
@@ -11346,7 +11394,14 @@ async fn delete_profile(
         false
     };
 
-    state.profile_repo.delete(&id).await.map_err(|e| {
+    let phone_links = crate::phone_presence::links_of(&state.db.system, &id).await;
+    let signed_out = state.profile_repo.delete(&id).await.map_err(|e| {
+        tracing::error!(
+            kind = "member_removal_failed",
+            profile_id = %id,
+            error = %e,
+            "a member could not be deleted; their devices are still signed in"
+        );
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -11354,6 +11409,43 @@ async fn delete_profile(
     })?;
     // Their voice prints and wake takes went with them.
     crate::voice_match::household_changed(&state);
+    crate::phone_presence::forget_removed(state.event_bus.as_deref(), &phone_links);
+
+    // One linked to the member after the first look was signed out too, so it is queued now.
+    if let Some(axum::Extension(remote)) = &remote {
+        for device in signed_out.iter().filter(|d| !queued.contains(&d.id)) {
+            if let Err(error) = remote.queue(&device.id).await {
+                tracing::error!(
+                    kind = "remote_revocation_not_queued",
+                    device = %device.id,
+                    %error,
+                    "a removed member's device is signed out, but its remote access could not be queued to end"
+                );
+            }
+        }
+    }
+    let ids: Vec<String> = signed_out.iter().map(|d| d.id.clone()).collect();
+    let runs_stopped = state.runs.registry.cancel_for_devices(&ids);
+    let unlinked_devices = match device_attribution(&state).unlinked_clients().await {
+        Ok(count) => Some(count),
+        Err(error) => {
+            tracing::warn!(%error, "could not count the devices linked to nobody");
+            None
+        }
+    };
+    tracing::info!(
+        target: "giap::trace",
+        kind = "member_signed_out",
+        profile_id = %id,
+        devices = ids.len(),
+        runs_stopped,
+        unlinked_devices,
+        "a member was removed and their devices signed out"
+    );
+    let actor = proven_device(principal.as_ref());
+    for device in &signed_out {
+        announce_device_removed(&state, device.name.clone(), actor.id()).await;
+    }
 
     Ok(Json(json!({
         "profile_id":   id,
@@ -11369,6 +11461,9 @@ async fn delete_profile(
             "sessions": sessions,
         },
         "cleared_primary_profile": cleared_primary,
+        "signed_out": { "devices": signed_out },
+        // Null when they could not be counted.
+        "unlinked_devices": unlinked_devices,
     })))
 }
 

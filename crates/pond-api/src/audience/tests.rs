@@ -3,8 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::{enforced, route_name, HOUSEHOLD, MEMBERS, OWNER};
+use super::{ended_when_not, enforced, route_name, still_signed_in, HOUSEHOLD, MEMBERS, OWNER};
+use axum::body::Body;
 use axum::http::Method;
+use axum::response::Response;
+use futures::StreamExt;
+use std::time::Duration;
 
 /// The handler asks who is calling: it answers from that member's own rows, or checks a role, the
 /// host credential or an internal token itself.
@@ -578,4 +582,58 @@ fn a_head_request_is_the_get_it_answers_from() {
     assert_eq!(name, "GET /logs");
     assert!(enforced(&name).is_some());
     assert!(enforced(&route_name(&Method::GET, "/api/v1/health")).is_none());
+}
+
+/// A stream that says one thing and then stays open.
+fn open_stream() -> Response {
+    let said = futures::stream::iter([Ok::<_, std::io::Error>("hello")]);
+    Response::new(Body::from_stream(said.chain(futures::stream::pending())))
+}
+
+#[tokio::test]
+async fn a_stream_ends_once_its_check_says_no_and_not_before() {
+    let mut asked = 0;
+    let answer = ended_when_not(open_stream(), Duration::from_millis(5), move || {
+        asked += 1;
+        std::future::ready(asked < 4)
+    });
+    let read = axum::body::to_bytes(answer.into_body(), 1024);
+    let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+    let read = read.expect("the stream was left open").unwrap();
+    assert_eq!(&read[..], b"hello", "what came first is still delivered");
+
+    let answer = ended_when_not(open_stream(), Duration::from_millis(5), || {
+        std::future::ready(true)
+    });
+    let read = axum::body::to_bytes(answer.into_body(), 1024);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), read)
+            .await
+            .is_err(),
+        "a stream whose check says yes stays open"
+    );
+}
+
+#[tokio::test]
+async fn a_whole_answer_is_never_checked() {
+    let answer = ended_when_not(
+        Response::new(Body::from("done")),
+        Duration::ZERO,
+        || -> std::future::Ready<bool> { panic!("a whole answer was checked") },
+    );
+    let read = axum::body::to_bytes(answer.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&read[..], b"done");
+}
+
+#[tokio::test]
+async fn a_check_that_fails_keeps_the_stream() {
+    let pond = crate::test_support::app_state().await;
+    assert!(
+        !still_signed_in(&pond.state, "never-paired").await,
+        "a device with no session is signed out"
+    );
+    pond.state.db.system.close().await;
+    assert!(still_signed_in(&pond.state, "never-paired").await);
 }

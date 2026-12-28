@@ -310,7 +310,8 @@ route needs only a LAN peer and a token. An approved recovery the coordinator re
 
 Disabling stops the node and keeps the pairing. Sign-out (`POST /handshake/revoke`) and
 removal (`DELETE /devices/{id}`) queue the device's network revocation durably before
-revoking its sessions; the details are in
+revoking its sessions, and removing a member (`DELETE /profiles/{id}`) does the same for each
+of their devices; the details are in
 [auth-network-posture.md](auth-network-posture.md), as is the 30-day presence lapse.
 
 Files under `<data_dir>/embedded-network/` (`embedded_network/revocation.rs`):

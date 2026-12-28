@@ -119,6 +119,22 @@ Everything not listed needs a token and completed onboarding (`403 onboarding_re
   Only SHA-256 hashes of codes and tokens are stored. Session tokens live 24 h, refresh tokens
   30 days; `POST /handshake/refresh` rotates both and revokes the old pair. `HandshakeResponse`
   carries `session_token`, `refresh_token` and an absolute RFC 3339 `expires_at`.
+- **A lost renewal.** A refresh token used up by a renewal is accepted again within two minutes of it,
+  while neither token of the newest pair it made has been used, so a dropped answer does not sign a phone
+  out. That pair is revoked in the same transaction and another issued (`renewal_sent_again`). The replaced
+  pair's refresh token is good on the same terms, within the same two minutes: a late copy of the request
+  can replace a pair the phone did hear, and the phone then renews with the token it has. Once the newest
+  pair is used, every older token is refused. A token ended by a sign-out, a removal or a new pairing is
+  never accepted again.
+- **The risk that leaves, accepted for now.** A renewal carries only the refresh token, so the Pond cannot
+  tell the phone's second try from a thief's. Someone holding a stolen copy of a used-up token can, within
+  those two minutes and before the phone uses its new pair, exchange it for a session of that device. Once
+  they use it, the phone is refused and clears itself, and they can go on renewing until the device is
+  signed out, removed or paired again. A phone normally uses its new pair at once, so the window is usually
+  very short; when the answer really was lost it is the full two minutes. The same thief could have used
+  the token before the phone did, so this widens an existing exposure and adds no new kind. Closing it
+  needs a random value sent with each renewal and repeated only on a retry, stored hashed: a new column
+  and a phone change.
 - **The principal.** The device id comes only from `caller_for_token`, never from the request.
 
 ### Who may drive the wizard
@@ -146,6 +162,17 @@ record), if still unattributed, is attributed to `primary_profile_id`.
   refuses the delete. Matter devices never enroll and are not queued. `session_tokens.device_id`
   has no foreign key, so nothing cascades by itself. `revoke_device` deliberately has no default
   on the port: `Ok(0)` would read as "revoked nothing" and the row would go while access stayed.
+- `DELETE /profiles/{id}` signs the member's phones and dashboards out. It queues the tailnet
+  revocation of each first (`503 revocation_unavailable`, nothing deleted). Then one transaction
+  (`SqliteProfileRepository::delete`) revokes their sessions, retires the pairing codes and requests
+  made for the member, and drops the device rows and the member. A pairing is one transaction as well, so
+  one that overlaps the removal is refused or signed out, never left with tokens and no device row. Before 2026-12-28 those phones stayed
+  signed in, linked to nobody, and in a home left with one member that made them the owner's.
+- A token is checked when a request comes, so a stream could outlive it. `auth_middleware` now has
+  every open stream ask `Handshake::device_signed_in` every five seconds, and ends it
+  (`stream_ended_signed_out`) once its device has no unrevoked session. It asks about the device, not
+  the token, because a refresh replaces the token under an open stream. A check that fails is logged
+  and the stream goes on. A sign-out and a removed device end their streams the same way.
 - `GET /notifications/stream?device_id=` and `POST`/`DELETE /devices/{id}/push-token` require the
   target to be the caller's own device (`require_own_device`), else `403 device_mismatch` before
   any lookup. No IP binding: a session can roam and refresh remotely.

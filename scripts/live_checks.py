@@ -617,6 +617,9 @@ def section_whose_conversation(liz, liz_token):
         expect("whoever may read %s deletes it" % sid, code, 204, body)
     code, body = call("DELETE", "/api/v1/profiles/" + guest, token=OWNER_TOKEN)
     check("the guest is removed again", code in (200, 204), "HTTP %s: %s" % (code, body))
+    # 404 with the loopback bypass on: a dead token is then the pond's own screen, not a device.
+    code, body = call("GET", "/api/v1/devices/self", token=guest_phone)
+    check("and their phone is signed out", code in (401, 404), "HTTP %s: %s" % (code, body))
 
 
 # A 403 that names the owner as the one who can allow it.
@@ -1012,6 +1015,10 @@ def section_deletion(jerry, liz):
         (
             "removed her private reminder",
             body and body.get("deleted", {}).get("private_reminders") == 1,
+        ),
+        (
+            "signed her phone out",
+            body and len(body.get("signed_out", {}).get("devices", [])) >= 1,
         ),
     )
     if not ok:

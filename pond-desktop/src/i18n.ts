@@ -71,6 +71,8 @@ void i18n.use(initReactI18next).init({
     title: 'Sign in to this Pond',
     instructions: 'This browser has not been signed in. On the Pond, run this command and open the link it prints:',
     restart: 'The link stops working when the Pond restarts. Run the command again for a new one.',
+    signedOut: "This dashboard was signed out. It is now the Pond's own screen, linked to no one.",
+    dismissSignedOut: 'Dismiss',
     hostOnly: 'This browser is no longer signed in to the Pond, probably because it restarted. Run `pond-server dashboard` on the Pond and open the new link.',
     shellTitle: 'This app is not signed in to the Pond',
     shellMismatch: 'This app\'s sign-in does not match the Pond it is talking to. Restart the app, and if that does not help, check that it is pointed at the Pond you meant to use.',

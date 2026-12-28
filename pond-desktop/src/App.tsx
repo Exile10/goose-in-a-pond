@@ -5,6 +5,7 @@ import { GuiMode } from "./modes/GuiMode";
 import { VoiceMode } from "./modes/voice";
 import { OnboardingWizard } from "./components/onboarding";
 import { SignInRequired } from "./components/SignInRequired";
+import { SignedOutNotice } from "./components/SignedOutNotice";
 import { api } from "./api/PondApiClient";
 import { useViewerRestarts } from "./hooks/useViewer";
 import { useTheme } from "./hub/state/themeStore";
@@ -53,5 +54,10 @@ export function App() {
   }
 
   // Voice mode starts over for someone who may not have the last viewer's conversation.
-  return <InkScope>{mode === "voice" ? <VoiceMode key={restarts} /> : <GuiMode />}</InkScope>;
+  return (
+    <InkScope>
+      {mode === "voice" ? <VoiceMode key={restarts} /> : <GuiMode />}
+      <SignedOutNotice />
+    </InkScope>
+  );
 }

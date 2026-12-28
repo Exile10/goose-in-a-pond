@@ -66,6 +66,8 @@ export interface AppState {
   sessionToken: string | null;
   /** This browser tab lacks the host credential, so it cannot sign in or pair phones. */
   signInRequired: boolean;
+  /** The Pond ended this dashboard's session and it signed itself back in; shown until dismissed. */
+  signedOut: boolean;
   sessionId: string | null;
   needsOnboarding: boolean;
   voiceState: VoiceState;
@@ -106,6 +108,7 @@ export type AppAction =
   | { type: "SET_SERVER_URL"; payload: string }
   | { type: "SET_SESSION_TOKEN"; payload: string | null }
   | { type: "SET_SIGN_IN_REQUIRED"; payload: boolean }
+  | { type: "SET_SIGNED_OUT"; payload: boolean }
   | { type: "SET_SESSION_ID"; payload: string | null }
   | { type: "SET_VOICE_STATE"; payload: VoiceState }
   | { type: "SET_VOICE_ERROR"; payload: string | null }
@@ -186,6 +189,7 @@ export function buildInitialState(): AppState {
     serverUrl: storedUrl,
     sessionToken: storedToken,
     signInRequired: false,
+    signedOut: false,
     sessionId: null,
     needsOnboarding: false,
     voiceState: "idle",
@@ -244,6 +248,9 @@ export function reducer(state: AppState, action: AppAction): AppState {
 
     case "SET_SIGN_IN_REQUIRED":
       return { ...state, signInRequired: action.payload };
+
+    case "SET_SIGNED_OUT":
+      return { ...state, signedOut: action.payload };
 
     case "SET_SESSION_ID":
       return { ...state, sessionId: action.payload };

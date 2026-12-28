@@ -355,6 +355,21 @@ impl RunRegistry {
         inner.runs.get(&run_id).cloned()
     }
 
+    /// Stops the unfinished runs these devices started, and says how many. Only the token is fired:
+    /// aborting the task would lose what was already said.
+    pub fn cancel_for_devices(&self, devices: &[String]) -> usize {
+        let inner = self.inner.lock().expect("run registry poisoned");
+        let mut cancelled = 0;
+        for run in inner.runs.values() {
+            let theirs = matches!(&run.owner, RunOwner::Device(id) if devices.contains(id));
+            if theirs && !run.state().is_terminal() {
+                run.cancel.cancel();
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
     /// Evict finished runs past their retention. Returns how many went.
     pub fn sweep(&self) -> usize {
         let mut inner = self.inner.lock().expect("run registry poisoned");
@@ -713,6 +728,28 @@ mod tests {
             ))
             .unwrap_err();
         assert_eq!(err, RegistryFull::AtCap { active: 1, max: 1 });
+    }
+
+    #[test]
+    fn only_the_unfinished_runs_of_the_devices_named_are_stopped() {
+        let registry = RunRegistry::new(8, DEFAULT_RETENTION);
+        let of = |session: &str, owner: RunOwner| {
+            let run = RunHandle::new(session.to_string(), owner, RunPolicy::Detached);
+            registry.insert(run.clone()).unwrap();
+            run
+        };
+        let graces = of("grace-now", RunOwner::Device("phone-grace".into()));
+        let done = of("grace-before", RunOwner::Device("phone-grace".into()));
+        done.finish(RunState::Finished);
+        let jerrys = of("jerry-now", RunOwner::Device("phone-jerry".into()));
+        let nobodys = of("nobodys", RunOwner::Unattributed);
+
+        assert_eq!(registry.cancel_for_devices(&["phone-grace".into()]), 1);
+        assert!(graces.cancel.is_cancelled());
+        for untouched in [&done, &jerrys, &nobodys] {
+            assert!(!untouched.cancel.is_cancelled(), "{}", untouched.session_id);
+        }
+        assert_eq!(registry.cancel_for_devices(&[]), 0);
     }
 
     #[test]

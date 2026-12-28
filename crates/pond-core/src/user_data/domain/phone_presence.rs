@@ -7,7 +7,7 @@
 //! [`PresenceTracker`] turns the answers into edges: arrived on the first answer after an absence,
 //! departed once the phone has not answered for [`DEPART_AFTER_MINUTES`]. Nothing leaves the pond.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,8 @@ enum Belief {
 #[derive(Debug, Default)]
 pub struct PresenceTracker {
     beliefs: HashMap<String, Belief>,
+    /// Phones forgotten since the round began, whose answers may still be on their way.
+    forgotten: HashSet<String>,
 }
 
 impl PresenceTracker {
@@ -96,14 +98,24 @@ impl PresenceTracker {
         Self::default()
     }
 
+    /// Starts a round of probes. Call it before reading which phones to ask, so that a phone
+    /// forgotten after that reading is one this round no longer listens to.
+    pub fn begin_round(&mut self) {
+        self.forgotten.clear();
+    }
+
     /// One probe of `device_id`'s phone at `now`. `Some` only on an edge. A phone unanswered on
-    /// the pond's first look is taken as away without a departure: nobody was seen to leave.
+    /// the pond's first look is taken as away without a departure: nobody was seen to leave. A
+    /// phone forgotten since the round began is not believed: its member may be gone.
     pub fn observe(
         &mut self,
         device_id: &str,
         answered: bool,
         now: DateTime<Utc>,
     ) -> Option<PresenceTransition> {
+        if self.forgotten.contains(device_id) {
+            return None;
+        }
         let belief = self
             .beliefs
             .get(device_id)
@@ -135,9 +147,10 @@ impl PresenceTracker {
         }
     }
 
-    /// Forget a phone that was unlinked, so linking it again starts fresh.
+    /// Forget a phone that was unlinked, so linking it again starts fresh from the next round.
     pub fn forget(&mut self, device_id: &str) {
         self.beliefs.remove(device_id);
+        self.forgotten.insert(device_id.to_string());
     }
 }
 
@@ -238,9 +251,25 @@ mod tests {
         t.observe("p", true, at(0));
         t.forget("p");
         assert_eq!(t.status("p"), (false, None));
+        t.begin_round();
         assert_eq!(
             t.observe("p", true, at(1)),
             Some(PresenceTransition::Arrived)
+        );
+    }
+
+    #[test]
+    fn an_answer_that_comes_after_its_phone_was_forgotten_is_no_arrival() {
+        let mut t = PresenceTracker::new();
+        t.begin_round();
+        t.observe("p", true, at(0));
+        t.forget("p");
+        assert_eq!(t.observe("p", true, at(1)), None);
+        assert_eq!(t.status("p"), (false, None));
+        assert_eq!(
+            t.observe("q", true, at(1)),
+            Some(PresenceTransition::Arrived),
+            "the round still hears the others"
         );
     }
 }

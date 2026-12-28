@@ -318,6 +318,64 @@ fn announce(bus: &dyn EventBus, link: &PhoneLink, transition: PresenceTransition
     }));
 }
 
+/// Stops believing anything of `link`'s phone, and announces it gone if it was home: whoever follows
+/// arrivals would otherwise hold its member home for good. Announced with the tracker held, as
+/// [`hear`] does, so an arrival cannot be told after the departure that ends it.
+fn forget(bus: Option<&dyn EventBus>, link: &PhoneLink) {
+    let mut tracker = tracker();
+    let (was_home, _) = tracker.status(&link.device_id);
+    tracker.forget(&link.device_id);
+    if let (true, Some(bus)) = (was_home, bus) {
+        announce(bus, link, PresenceTransition::Departed);
+    }
+}
+
+/// Takes in whether `link`'s phone answered, and tells the pond if its member came home or left.
+/// Nothing comes of a phone forgotten while it was being asked.
+fn hear(bus: &dyn EventBus, link: &PhoneLink, answered: bool) {
+    let mut tracker = tracker();
+    let edge = tracker.observe(&link.device_id, answered, Utc::now());
+    tracing::debug!(device_id = %link.device_id, answered, "asked a linked phone");
+    let Some(transition) = edge else { return };
+    tracing::info!(
+        kind = "phone_presence_edge",
+        profile_id = %link.profile_id,
+        device_id = %link.device_id,
+        transition = transition.as_str(),
+        "a member's phone says they {}",
+        if answered { "came home" } else { "left" }
+    );
+    announce(bus, link, transition);
+}
+
+/// `member`'s linked phones, read before they are removed since the links go with them. Links that
+/// cannot be read are logged and answered as none: presence is no reason to keep a member.
+pub(crate) async fn links_of(pool: &Pool<Sqlite>, member: &str) -> Vec<PhoneLink> {
+    match links(pool).links().await {
+        Ok(all) => all
+            .into_iter()
+            .filter(|link| link.profile_id == member)
+            .collect(),
+        Err(error) => {
+            tracing::warn!(kind = "phone_presence_failed", %error, profile_id = member, "could not read the linked phones of a member being removed");
+            Vec::new()
+        }
+    }
+}
+
+/// Forgets the phones of a member who was removed.
+pub(crate) fn forget_removed(bus: Option<&dyn EventBus>, links: &[PhoneLink]) {
+    for link in links {
+        forget(bus, link);
+        tracing::info!(
+            kind = "phone_presence_unlinked",
+            device_id = %link.device_id,
+            profile_id = %link.profile_id,
+            "a removed member's phone is no longer used for presence"
+        );
+    }
+}
+
 /// The links to ask this round, a guest's left out and what was believed of it forgotten. One that
 /// was home is announced as gone, or whoever follows arrivals would hold them home for good. `held`
 /// is the guests' phones of the last round, so each change is logged once.
@@ -333,11 +391,7 @@ async fn links_to_ask(
         .into_iter()
         .partition(|link| guests.contains(&link.device_id));
     for link in &guests_links {
-        let (was_home, _) = tracker().status(&link.device_id);
-        tracker().forget(&link.device_id);
-        if was_home {
-            announce(bus, link, PresenceTransition::Departed);
-        }
+        forget(Some(bus), link);
     }
     for device_id in guests.difference(held) {
         tracing::info!(
@@ -383,6 +437,7 @@ pub fn spawn(pool: Pool<Sqlite>, bus: Arc<dyn EventBus>) {
         let mut held = HashSet::new();
         loop {
             interval.tick().await;
+            tracker().begin_round();
             let linked = match links_to_ask(&store, bus.as_ref(), &mut held).await {
                 Ok(linked) => linked,
                 Err(error) => {
@@ -392,18 +447,7 @@ pub fn spawn(pool: Pool<Sqlite>, bus: Arc<dyn EventBus>) {
             };
             for link in linked {
                 let answered = answers(&link.bluetooth_address).await;
-                let edge = tracker().observe(&link.device_id, answered, Utc::now());
-                tracing::debug!(device_id = %link.device_id, answered, "asked a linked phone");
-                let Some(transition) = edge else { continue };
-                tracing::info!(
-                    kind = "phone_presence_edge",
-                    profile_id = %link.profile_id,
-                    device_id = %link.device_id,
-                    transition = transition.as_str(),
-                    "a member's phone says they {}",
-                    if answered { "came home" } else { "left" }
-                );
-                announce(bus.as_ref(), &link, transition);
+                hear(bus.as_ref(), &link, answered);
             }
         }
     });
@@ -537,6 +581,84 @@ mod tests {
         let jerrys = phone(pool, "gives-jerry", "jerry", ADDRESS).await;
         store_link(pool, &jerrys).await.unwrap();
         assert_eq!(linked(pool).await, ["gives-jerry"]);
+    }
+
+    #[tokio::test]
+    async fn a_removed_members_phone_departs_once_and_only_if_it_was_home() {
+        let pond = home().await;
+        let pool = &pond.state.db.system;
+        for (id, member, address) in [
+            ("gone-home", "ada", ADDRESS),
+            ("gone-away", "ada", "AA:BB:CC:00:04:ED"),
+            ("gone-other", "jerry", "AA:BB:CC:00:04:EE"),
+        ] {
+            let link = phone(pool, id, member, address).await;
+            links(pool).link(&link).await.unwrap();
+        }
+        tracker().observe("gone-home", true, Utc::now());
+        tracker().observe("gone-other", true, Utc::now());
+
+        let theirs = links_of(pool, "ada").await;
+        assert_eq!(theirs.len(), 2);
+        pond.state.profile_repo.delete("ada").await.unwrap();
+        assert_eq!(linked(pool).await, ["gone-other"]);
+
+        let bus = InProcessEventBus::new();
+        let mut heard = bus.subscribe();
+        forget_removed(Some(&bus), &theirs);
+        forget_removed(Some(&bus), &theirs);
+        let Some(Some(BusEvent::Presence(left))) = heard.next().now_or_never() else {
+            panic!("the departure was not announced");
+        };
+        assert_eq!(
+            (left.session_id.as_str(), left.transition),
+            ("phone:gone-home", PresenceTransition::Departed)
+        );
+        assert!(heard.next().now_or_never().is_none(), "told once");
+        assert!(tracker().status("gone-other").0);
+    }
+
+    /// The probe loop read Grace's link, and she was removed while her phone was being asked.
+    #[tokio::test]
+    async fn an_answer_after_the_removal_does_not_bring_the_member_home() {
+        let pond = home().await;
+        let pool = &pond.state.db.system;
+        sqlx::query(
+            "INSERT INTO profiles (id, display_name, avatar_emoji, role) \
+             VALUES ('grace', 'Grace', '', 'member')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let link = phone(pool, "asked-grace", "grace", ADDRESS).await;
+        links(pool).link(&link).await.unwrap();
+        let bus = InProcessEventBus::new();
+        let mut heard = bus.subscribe();
+        hear(&bus, &link, true);
+
+        let asked = links_to_ask(&links(pool), &bus, &mut HashSet::new())
+            .await
+            .unwrap();
+        let theirs = links_of(pool, "grace").await;
+        pond.state.profile_repo.delete("grace").await.unwrap();
+        forget_removed(Some(&bus), &theirs);
+        for link in &asked {
+            hear(&bus, link, true);
+        }
+
+        let mut told = Vec::new();
+        while let Some(Some(BusEvent::Presence(edge))) = heard.next().now_or_never() {
+            told.push((edge.profile_id, edge.transition));
+        }
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            told,
+            [
+                ("grace".to_string(), PresenceTransition::Arrived),
+                ("grace".to_string(), PresenceTransition::Departed),
+            ]
+        );
+        assert_eq!(tracker().status("asked-grace"), (false, None));
     }
 
     #[tokio::test]

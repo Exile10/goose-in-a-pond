@@ -21,7 +21,7 @@
 //! There, and only there, a paired phone may resume with `credential: "device"`: the password is
 //! its newest refresh hash, and a confirmed run rotates that session as `refresh` does.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::{DateTime, Duration, Utc};
@@ -29,7 +29,7 @@ use hmac::{Hmac, Mac};
 use once_cell::sync::Lazy;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
-use sqlx::{Pool, Sqlite};
+use sqlx::{Pool, Sqlite, SqliteConnection};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -62,6 +62,11 @@ const REFRESH_TTL_DAYS: i64 = 30;
 /// A token's `last_seen_at` is written at most this often, since every request validates one.
 /// Its readers compare days, or show it to a person.
 const LAST_SEEN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a renewed refresh token may be sent again by a phone that never heard the answer.
+const LOST_ANSWER_MIN: i64 = 2;
+/// How long a token's use is remembered here. Longer than [`LOST_ANSWER_MIN`], so a use whose
+/// `last_seen_at` write is late or failed still counts as one.
+const TOKEN_USE_KEPT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// CPace confirmation attempts one pairing code allows; the attempt that spends it retires the
 /// code. Bounds online guessing at 10 in 10^6 per code, whatever addresses an attacker holds.
@@ -101,7 +106,7 @@ pub struct SqliteHandshakeAdapter {
     last_seen: Mutex<LastSeenWrites>,
 }
 
-/// When each token's `last_seen_at` was last written, by token hash. Holds one interval's worth.
+/// When each token's `last_seen_at` was last written, by token hash, for [`TOKEN_USE_KEPT`].
 #[derive(Default)]
 struct LastSeenWrites(HashMap<String, Instant>);
 
@@ -110,12 +115,21 @@ impl LastSeenWrites {
     /// a write that failed, so a full disk is not asked and logged again on every request.
     fn claim(&mut self, token_hash: &str, now: Instant) -> bool {
         self.0
-            .retain(|_, at| now.saturating_duration_since(*at) < LAST_SEEN_INTERVAL);
-        if self.0.contains_key(token_hash) {
+            .retain(|_, at| now.saturating_duration_since(*at) < TOKEN_USE_KEPT);
+        let recent = self
+            .0
+            .get(token_hash)
+            .is_some_and(|at| now.saturating_duration_since(*at) < LAST_SEEN_INTERVAL);
+        if recent {
             return false;
         }
         self.0.insert(token_hash.to_string(), now);
         true
+    }
+
+    /// Whether the token was used within [`TOKEN_USE_KEPT`], as far as this process saw.
+    fn used(&self, token_hash: &str) -> bool {
+        self.0.contains_key(token_hash)
     }
 }
 
@@ -324,34 +338,53 @@ impl SqliteHandshakeAdapter {
         device_id: &str,
     ) -> Result<(String, String, DateTime<Utc>)> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let result = self
-            .issue_session_pair_in(&mut tx, client_id, client_type, device_id)
-            .await?;
+        let result =
+            Self::issue_session_pair_in(&mut tx, client_id, client_type, device_id).await?;
         tx.commit().await?;
         Ok(result)
     }
 
+    /// [`issue_session_pair`](Self::issue_session_pair) inside a pairing's own transaction.
     async fn issue_session_pair_in(
-        &self,
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        conn: &mut SqliteConnection,
         client_id: &str,
         client_type: &str,
         device_id: &str,
+    ) -> Result<(String, String, DateTime<Utc>)> {
+        let now = Self::now();
+        // Never the instant the new pair is made: that is how a renewal is told from a pairing.
+        let ended = (now - Duration::microseconds(1)).to_rfc3339();
+        Self::end_sessions_in(conn, device_id, &ended).await?;
+        Self::mint_pair_in(conn, client_id, client_type, device_id, &now.to_rfc3339()).await
+    }
+
+    /// Revoke every live session of `device_id`, as of `at`.
+    async fn end_sessions_in(conn: &mut SqliteConnection, device_id: &str, at: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE session_tokens SET revoked_at = ?
+             WHERE device_id = ? AND revoked_at IS NULL",
+        )
+        .bind(at)
+        .bind(device_id)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Write a new pair as made at `created_at`. Its `last_seen_at` starts equal to that, and
+    /// moves on the session's first use.
+    async fn mint_pair_in(
+        conn: &mut SqliteConnection,
+        client_id: &str,
+        client_type: &str,
+        device_id: &str,
+        created_at: &str,
     ) -> Result<(String, String, DateTime<Utc>)> {
         let session_token = Self::random_token();
         let refresh_token = Self::random_token();
         let now = Self::now();
         let expires = now + Duration::hours(SESSION_TTL_HOURS);
         let refresh_expires = now + Duration::days(REFRESH_TTL_DAYS);
-
-        sqlx::query(
-            "UPDATE session_tokens SET revoked_at = ?
-             WHERE device_id = ? AND revoked_at IS NULL",
-        )
-        .bind(now.to_rfc3339())
-        .bind(device_id)
-        .execute(&mut **tx)
-        .await?;
 
         sqlx::query(
             "INSERT INTO session_tokens (token_hash, refresh_hash, device_id, client_id,
@@ -363,11 +396,11 @@ impl SqliteHandshakeAdapter {
         .bind(device_id)
         .bind(client_id)
         .bind(client_type)
-        .bind(now.to_rfc3339())
+        .bind(created_at)
         .bind(expires.to_rfc3339())
         .bind(refresh_expires.to_rfc3339())
-        .bind(now.to_rfc3339())
-        .execute(&mut **tx)
+        .bind(created_at)
+        .execute(&mut *conn)
         .await?;
 
         Ok((session_token, refresh_token, expires))
@@ -457,16 +490,17 @@ impl SqliteHandshakeAdapter {
         }
     }
 
-    /// Write or refresh the device row a pairing registers. Logged, not fatal: the proof was
-    /// valid, but the attribution rides on this statement.
-    async fn register_device(
-        &self,
+    /// Write or refresh the device row a pairing registers, in the transaction that issues its
+    /// tokens. A failure ends the pairing: tokens without a row are a phone nobody can see or
+    /// remove, and in a home left with one member it would count as theirs.
+    async fn register_device_in(
+        conn: &mut SqliteConnection,
         device_id: &str,
         device_name: &str,
         client_type: &str,
         profile_id: Option<&str>,
         at: &str,
-    ) {
+    ) -> Result<()> {
         // On conflict the new attribution wins, so an ordinary code releases an old one:
         // `device_id` is self-reported, and inheriting the owner would allow impersonation.
         let registered = sqlx::query(
@@ -486,15 +520,18 @@ impl SqliteHandshakeAdapter {
         .bind(at)
         .bind(at)
         .bind(profile_id)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await;
         if let Err(e) = &registered {
             tracing::warn!(
+                kind = "pairing_device_not_written",
                 error = %e,
                 device = %device_id,
-                "device row not written during pairing; the device is unattributed"
+                "pairing refused: the device row could not be written, so no token was issued"
             );
         }
+        registered.context("writing the device row of a pairing")?;
+        Ok(())
     }
 
     fn device_name_for(client_id: &str, device_name: Option<String>) -> String {
@@ -504,9 +541,9 @@ impl SqliteHandshakeAdapter {
 
     /// The household's only member, if it has exactly one. A failed read narrows to nobody: a
     /// wrong owner would ride on every turn.
-    async fn sole_household_member(&self) -> Option<String> {
+    async fn sole_household_member(conn: &mut SqliteConnection) -> Option<String> {
         match sqlx::query_scalar::<_, String>("SELECT id FROM profiles")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *conn)
             .await
         {
             Ok(ids) => sole_member(&ids),
@@ -526,13 +563,21 @@ impl SqliteHandshakeAdapter {
         device_name: Option<String>,
     ) -> Result<(String, String, DateTime<Utc>)> {
         let at = Self::now().to_rfc3339();
-        let owner = self.sole_household_member().await;
         let device_name = Self::device_name_for(client_id, device_name);
-        self.register_device(client_id, &device_name, client_type, owner.as_deref(), &at)
-            .await;
-        let (session, refresh, expires) = self
-            .issue_session_pair(client_id, client_type, client_id)
-            .await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let owner = Self::sole_household_member(&mut tx).await;
+        Self::register_device_in(
+            &mut tx,
+            client_id,
+            &device_name,
+            client_type,
+            owner.as_deref(),
+            &at,
+        )
+        .await?;
+        let (session, refresh, expires) =
+            Self::issue_session_pair_in(&mut tx, client_id, client_type, client_id).await?;
+        tx.commit().await?;
         tracing::info!(
             client_id = %client_id,
             device = %device_name,
@@ -656,34 +701,83 @@ impl SqliteHandshakeAdapter {
     }
 
     /// Revoke this refresh row and mint the next pair for the same device and client, in one
-    /// transaction. `None` when the row is revoked, expired or unknown.
+    /// transaction. `None` when the row is expired or unknown, or revoked, unless a renewal used it
+    /// up and its answer was lost (see [`renewal_unheard`](Self::renewal_unheard)): then the pair
+    /// nobody has used is revoked and another issued in its place.
     async fn rotate_refresh(
         &self,
         refresh_hash: &str,
     ) -> Result<Option<(String, String, DateTime<Utc>)>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let now = Utc::now().to_rfc3339();
-        let row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT client_id, client_type, device_id FROM session_tokens
-             WHERE refresh_hash = ? AND revoked_at IS NULL AND refresh_expires_at > ?",
+        let now = Self::now();
+        let at = now.to_rfc3339();
+        let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT client_id, client_type, device_id, revoked_at FROM session_tokens
+             WHERE refresh_hash = ? AND refresh_expires_at > ?",
         )
         .bind(refresh_hash)
-        .bind(&now)
+        .bind(&at)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((client_id, client_type, device_id)) = row else {
+        let Some((client_id, client_type, device_id, used_up_at)) = row else {
             return Ok(None);
         };
-        sqlx::query("UPDATE session_tokens SET revoked_at = ? WHERE refresh_hash = ?")
-            .bind(&now)
-            .bind(refresh_hash)
-            .execute(&mut *tx)
-            .await?;
-        let pair = self
-            .issue_session_pair_in(&mut tx, &client_id, &client_type, &device_id)
-            .await?;
+        if let Some(used_up_at) = used_up_at.as_deref() {
+            if !self
+                .renewal_unheard(&mut tx, &device_id, used_up_at, now)
+                .await?
+            {
+                return Ok(None);
+            }
+        }
+        // A pair sent again keeps the first renewal's instant, so a second lost answer can be made
+        // good too, and the two minutes still run from that renewal. The pair it replaces ends at
+        // that instant as well: when a late copy of the request replaced a pair the phone did hear,
+        // that pair's refresh token is then still good for the new one.
+        let made_at = used_up_at.as_deref().unwrap_or(&at);
+        Self::end_sessions_in(&mut tx, &device_id, made_at).await?;
+        let pair =
+            Self::mint_pair_in(&mut tx, &client_id, &client_type, &device_id, made_at).await?;
         tx.commit().await?;
+        if used_up_at.is_some() {
+            tracing::info!(
+                kind = "renewal_sent_again",
+                client_id = %client_id,
+                device = %device_id,
+                "a device sent a used-up renewal again; the unused pair was revoked and another issued"
+            );
+        }
         Ok(Some(pair))
+    }
+
+    /// Whether the refresh token of `device_id` revoked at `used_up_at` was used up, or replaced, by
+    /// a renewal whose answer seems lost: no more than [`LOST_ANSWER_MIN`] ago, with the newest pair
+    /// it made still live and never used. Only a renewal makes a pair at the instant it revokes one.
+    async fn renewal_unheard(
+        &self,
+        conn: &mut SqliteConnection,
+        device_id: &str,
+        used_up_at: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let used_up = DateTime::parse_from_rfc3339(used_up_at)
+            .context("reading when a session was revoked")?
+            .with_timezone(&Utc);
+        let age = now - used_up;
+        if age < Duration::zero() || age > Duration::minutes(LOST_ANSWER_MIN) {
+            return Ok(false);
+        }
+        // Using the pair's refresh token revokes it; using its session moves `last_seen_at`.
+        let unheard: Option<String> = sqlx::query_scalar(
+            "SELECT token_hash FROM session_tokens
+             WHERE device_id = ? AND created_at = ? AND last_seen_at = created_at
+               AND revoked_at IS NULL",
+        )
+        .bind(device_id)
+        .bind(used_up_at)
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(unheard.is_some_and(|token_hash| !lock_last_seen(&self.last_seen).used(&token_hash)))
     }
 
     /// An accepted CPace answer. Channel keys exist only for a setup-channel run, and only now,
@@ -710,7 +804,14 @@ impl SqliteHandshakeAdapter {
         (response, keys)
     }
 
-    /// Consume the code, register the device and mint tokens, once a proof has verified.
+    /// Forget a code that can pair nobody any more: its plaintext and its count of attempts.
+    async fn forget_code(&self, code_hash: &str) {
+        ISSUED_CODE_CACHE.write().await.remove(code_hash);
+        self.pake_state().attempts.remove(code_hash);
+    }
+
+    /// Consume the code, register the device and mint tokens in one transaction, once a proof has
+    /// verified. An error leaves the code unused and nobody paired.
     /// `None` when the code was consumed by another pairing, retired or expired first. Only the code attributes the
     /// device; nothing the client sent is consulted (see `issue_pairing_code_for`).
     async fn complete_pairing(
@@ -722,19 +823,23 @@ impl SqliteHandshakeAdapter {
         method: &'static str,
     ) -> Result<Option<CompletedPairing>> {
         let at = Self::now().to_rfc3339();
-        let code_profile: Option<String> =
-            sqlx::query_scalar("SELECT profile_id FROM pairing_codes WHERE code_hash = ?")
-                .bind(code_hash)
-                .fetch_optional(&self.pool)
-                .await?
-                .flatten();
-        let test: bool =
-            sqlx::query_scalar::<_, i64>("SELECT is_test FROM pairing_codes WHERE code_hash = ?")
-                .bind(code_hash)
-                .fetch_optional(&self.pool)
-                .await?
-                .is_some_and(|flag| flag != 0);
+        // Read ahead of the transaction, which must not wait for a second connection. A member
+        // removed in between has used up their codes, so the update below finds none.
+        let (code_profile, test, approved): (Option<String>, bool, bool) = sqlx::query_as(
+            "SELECT profile_id, is_test, approved FROM pairing_codes WHERE code_hash = ?",
+        )
+        .bind(code_hash)
+        .fetch_optional(&self.pool)
+        .await?
+        .unwrap_or_default();
+        // A phone's code pairing is the one path a stranger in the room can take, so it is the
+        // one the lock holds. The host's own approved or test code, the dashboard and the setup
+        // card are already somebody with the pond in their hands.
+        let locked = method == "cpace" && !approved && !test && self.lock_state().await?.enforced();
 
+        // The code, the device and its tokens are one step: a removal of the code's member comes
+        // before all of it, and nobody is paired, or after, and signs the phone out.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let consumed = sqlx::query(
             "UPDATE pairing_codes SET consumed_at = ?
              WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?",
@@ -742,11 +847,11 @@ impl SqliteHandshakeAdapter {
         .bind(&at)
         .bind(code_hash)
         .bind(&at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        ISSUED_CODE_CACHE.write().await.remove(code_hash);
-        self.pake_state().attempts.remove(code_hash);
         if consumed.rows_affected() == 0 {
+            drop(tx);
+            self.forget_code(code_hash).await;
             tracing::warn!(
                 client_id = %client_id,
                 method,
@@ -757,16 +862,10 @@ impl SqliteHandshakeAdapter {
         let device_id = client_id.to_string();
         let device_name = Self::device_name_for(client_id, device_name);
 
-        // A phone's code pairing is the one path a stranger in the room can take, so it is the
-        // one the lock holds. The host's own approved or test code, the dashboard and the setup
-        // card are already somebody with the pond in their hands.
-        let approved: bool =
-            sqlx::query_scalar::<_, i64>("SELECT approved FROM pairing_codes WHERE code_hash = ?")
-                .bind(code_hash)
-                .fetch_optional(&self.pool)
-                .await?
-                .is_some_and(|flag| flag != 0);
-        if method == "cpace" && !approved && !test && self.lock_state().await?.enforced() {
+        if locked {
+            // No tokens here, so nothing to keep in step: the request is a row of its own.
+            tx.commit().await?;
+            self.forget_code(code_hash).await;
             let held = match self
                 .open_request(pairing_lock::Asking {
                     client_id,
@@ -795,28 +894,30 @@ impl SqliteHandshakeAdapter {
                 held: Some(held),
             }));
         }
-        self.latch_setup_claim(method, &device_id).await;
-
-        // Read before `register_device` writes the row, or every pairing looks like a return.
-        let returning = self.is_returning_device(&device_id, client_type).await;
-        self.register_device(
+        // Read before the row is written, or every pairing looks like a return.
+        let returning = Self::is_returning_device(&mut tx, &device_id, client_type).await;
+        Self::register_device_in(
+            &mut tx,
             &device_id,
             &device_name,
             client_type,
             code_profile.as_deref(),
             &at,
         )
-        .await;
+        .await?;
         // Set either way: a device a household code re-admits stops being a harness's.
         sqlx::query("UPDATE devices SET is_test = ? WHERE id = ?")
             .bind(i64::from(test))
             .bind(&device_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-
-        let (session, refresh, expires) = self
-            .issue_session_pair(client_id, client_type, &device_id)
-            .await?;
+        let (session, refresh, expires) =
+            Self::issue_session_pair_in(&mut tx, client_id, client_type, &device_id).await?;
+        // Before the commit, so a crash leaves a claimed pond, never a paired phone beside a live
+        // card. The claim is a file, so it does not wait for this transaction.
+        self.latch_setup_claim(method, &device_id).await;
+        tx.commit().await?;
+        self.forget_code(code_hash).await;
         tracing::info!(
             kind = "device_paired",
             client_id = %client_id,
@@ -839,10 +940,14 @@ impl SqliteHandshakeAdapter {
     /// Whether `device_id` already has a row of this `client_type`, so a pairing re-admits it
     /// rather than admitting a new device. A failed read counts as new: the cost is one extra
     /// notice, where the other answer could hide a device the household has not seen.
-    async fn is_returning_device(&self, device_id: &str, client_type: &str) -> bool {
+    async fn is_returning_device(
+        conn: &mut SqliteConnection,
+        device_id: &str,
+        client_type: &str,
+    ) -> bool {
         match sqlx::query_scalar::<_, String>("SELECT device_type FROM devices WHERE id = ?")
             .bind(device_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await
         {
             Ok(existing) => existing.as_deref() == Some(client_type),
@@ -1239,6 +1344,17 @@ impl Handshake for SqliteHandshakeAdapter {
         .execute(&self.pool)
         .await?;
         Ok(revoked.rows_affected())
+    }
+
+    async fn device_signed_in(&self, device_id: &str) -> Result<bool> {
+        let live: i64 = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM session_tokens \
+             WHERE device_id = ? AND revoked_at IS NULL)",
+        )
+        .bind(device_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(live != 0)
     }
 
     async fn revoke_token(&self, token: &str) -> Result<()> {
@@ -1740,7 +1856,9 @@ mod tests {
         assert!(writes.claim("b", start), "each token has its own interval");
         assert!(!writes.claim("a", start + LAST_SEEN_INTERVAL / 2));
         assert!(writes.claim("a", start + LAST_SEEN_INTERVAL));
-        assert_eq!(writes.0.len(), 1, "an expired claim is dropped");
+        assert!(writes.claim("a", start + TOKEN_USE_KEPT));
+        assert!(writes.used("a"));
+        assert!(!writes.used("b"), "an old use is dropped");
     }
 
     /// As `fresh`, plus the pool and two household members.
@@ -2231,6 +2349,10 @@ mod tests {
             .await
             .unwrap();
         assert!(rotated.accepted, "first refresh should rotate");
+        assert!(hs
+            .validate_token(&rotated.session_token.unwrap())
+            .await
+            .unwrap());
 
         let replay = hs
             .refresh(RefreshRequest {
@@ -2246,6 +2368,201 @@ mod tests {
             replay.rejection_reason.as_deref(),
             Some("invalid_or_expired_refresh")
         );
+    }
+
+    // ── A renewal whose answer was lost ───────────────────────────────────
+
+    async fn renew(hs: &SqliteHandshakeAdapter, refresh_token: &str) -> HandshakeResponse {
+        hs.refresh(RefreshRequest {
+            refresh_token: refresh_token.into(),
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A phone's refresh token, used up by a renewal, and the answer to that renewal.
+    async fn renewed(hs: &SqliteHandshakeAdapter, client_id: &str) -> (String, HandshakeResponse) {
+        let code = hs.issue_pairing_code().await.unwrap().code;
+        let old = pair(hs, &code, client_id).await.refresh_token.unwrap();
+        let answer = renew(hs, &old).await;
+        assert!(answer.accepted);
+        (old, answer)
+    }
+
+    fn assert_spent(answer: &HandshakeResponse) {
+        assert!(!answer.accepted);
+        assert_eq!(
+            answer.rejection_reason.as_deref(),
+            Some("invalid_or_expired_refresh")
+        );
+    }
+
+    /// Moves the one renewal in the database `secs` into the past.
+    async fn age_renewal(hs: &SqliteHandshakeAdapter, secs: i64) {
+        let then = (Utc::now() - Duration::seconds(secs)).to_rfc3339();
+        sqlx::query("UPDATE session_tokens SET revoked_at = ? WHERE revoked_at IS NOT NULL")
+            .bind(&then)
+            .execute(&hs.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE session_tokens SET created_at = ?, last_seen_at = ? WHERE revoked_at IS NULL",
+        )
+        .bind(&then)
+        .bind(&then)
+        .execute(&hs.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_renewal_nobody_heard_is_made_good_as_often_as_it_is_lost() {
+        let hs = fresh().await;
+        let (old, lost) = renewed(&hs, "phone-ada").await;
+
+        let lost_again = renew(&hs, &old).await;
+        assert!(lost_again.accepted, "{:?}", lost_again.rejection_reason);
+        let heard = renew(&hs, &old).await;
+        assert!(heard.accepted, "{:?}", heard.rejection_reason);
+
+        assert_eq!(active_sessions(&hs.pool, "phone-ada").await, 1);
+        assert!(hs
+            .validate_token(&heard.session_token.unwrap())
+            .await
+            .unwrap());
+        for unheard in [lost, lost_again] {
+            assert!(!hs
+                .validate_token(&unheard.session_token.unwrap())
+                .await
+                .unwrap());
+            assert_spent(&renew(&hs, &unheard.refresh_token.unwrap()).await);
+        }
+        assert_spent(&renew(&hs, &old).await);
+        assert!(renew(&hs, &heard.refresh_token.unwrap()).await.accepted);
+    }
+
+    /// Both copies of one request waited for the lock, and the phone heard the first answer.
+    #[tokio::test]
+    async fn a_late_copy_of_a_renewal_does_not_sign_out_the_phone_that_heard_the_first() {
+        let hs = fresh().await;
+        let (old, heard) = renewed(&hs, "phone-ada").await;
+        let late = renew(&hs, &old).await;
+        assert!(late.accepted, "{:?}", late.rejection_reason);
+
+        assert!(!hs
+            .validate_token(&heard.session_token.unwrap())
+            .await
+            .unwrap());
+        let heard_refresh = heard.refresh_token.unwrap();
+        let back = renew(&hs, &heard_refresh).await;
+        assert!(back.accepted, "{:?}", back.rejection_reason);
+        let session = back.session_token.unwrap();
+        assert!(hs.validate_token(&session).await.unwrap());
+
+        for older in [old, heard_refresh, late.refresh_token.unwrap()] {
+            assert_spent(&renew(&hs, &older).await);
+        }
+        assert!(hs.validate_token(&session).await.unwrap());
+        assert_eq!(active_sessions(&hs.pool, "phone-ada").await, 1);
+    }
+
+    /// A replaced pair ends at the first renewal's instant, so it gains no time of its own.
+    #[tokio::test]
+    async fn a_replaced_pair_is_good_for_two_minutes_from_the_first_renewal() {
+        let hs = fresh().await;
+        let (old, heard) = renewed(&hs, "phone-ada").await;
+        age_renewal(&hs, 100).await;
+        assert!(renew(&hs, &old).await.accepted);
+        let instants: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT revoked_at) FROM session_tokens WHERE revoked_at IS NOT NULL",
+        )
+        .fetch_one(&hs.pool)
+        .await
+        .unwrap();
+        assert_eq!(instants, 1);
+
+        age_renewal(&hs, 121).await;
+        assert_spent(&renew(&hs, &heard.refresh_token.unwrap()).await);
+    }
+
+    #[tokio::test]
+    async fn a_used_up_refresh_token_is_spent_once_its_new_session_was_used() {
+        let hs = fresh().await;
+        let (old, answer) = renewed(&hs, "phone-ada").await;
+        let session = answer.session_token.unwrap();
+        assert!(hs.validate_token(&session).await.unwrap());
+        assert_spent(&renew(&hs, &old).await);
+        assert!(hs.validate_token(&session).await.unwrap());
+    }
+
+    /// The use is on the row as well, so a restarted pond still knows of it.
+    #[tokio::test]
+    async fn a_use_recorded_before_a_restart_still_spends_the_old_token() {
+        let hs = fresh().await;
+        let (old, _) = renewed(&hs, "phone-ada").await;
+        set_last_seen(&hs, &Utc::now().to_rfc3339()).await;
+        assert_spent(&renew(&hs, &old).await);
+    }
+
+    #[tokio::test]
+    async fn a_used_up_refresh_token_is_spent_once_its_new_one_was_used() {
+        let hs = fresh().await;
+        let (old, answer) = renewed(&hs, "phone-ada").await;
+        let next = renew(&hs, &answer.refresh_token.unwrap()).await;
+        assert!(next.accepted);
+        assert_spent(&renew(&hs, &old).await);
+        assert!(hs
+            .validate_token(&next.session_token.unwrap())
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_lost_renewal_is_made_good_for_two_minutes_and_no_longer() {
+        for (secs, made_good) in [(110, true), (121, false)] {
+            let hs = fresh().await;
+            let (old, _) = renewed(&hs, "phone-ada").await;
+            age_renewal(&hs, secs).await;
+            assert_eq!(renew(&hs, &old).await.accepted, made_good, "{secs} s");
+            assert_eq!(active_sessions(&hs.pool, "phone-ada").await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_ended_by_a_pairing_or_a_sign_out_is_not_a_lost_renewal() {
+        let hs = fresh().await;
+        let (_, answer) = renewed(&hs, "phone-ada").await;
+        let before = answer.refresh_token.unwrap();
+        let code = hs.issue_pairing_code().await.unwrap().code;
+        assert!(pair(&hs, &code, "phone-ada").await.accepted);
+        assert_spent(&renew(&hs, &before).await);
+
+        let (old, _) = renewed(&hs, "phone-grace").await;
+        hs.revoke_device("phone-grace").await.unwrap();
+        assert_spent(&renew(&hs, &old).await);
+        assert_eq!(active_sessions(&hs.pool, "phone-grace").await, 0);
+    }
+
+    /// The token is only ever good for the device it was issued to, and touches no other.
+    #[tokio::test]
+    async fn another_device_gains_nothing_from_a_used_up_token() {
+        let hs = fresh().await;
+        let (old, _) = renewed(&hs, "phone-ada").await;
+        let (_, brians) = renewed(&hs, "phone-brian").await;
+
+        let (as_brian, _) = resume(&hs, &old, "phone-brian").await;
+        assert_eq!(
+            as_brian.response.rejection_reason.as_deref(),
+            Some("invalid_confirmation")
+        );
+
+        let session = renew(&hs, &old).await.session_token.unwrap();
+        let caller = hs.caller_for_token(&session).await.unwrap().unwrap();
+        assert_eq!(caller.device_id, "phone-ada");
+        assert!(hs
+            .validate_token(&brians.session_token.unwrap())
+            .await
+            .unwrap());
     }
 
     // ── Device-to-profile rung ────────────────────────────────────────────
@@ -2354,26 +2671,6 @@ mod tests {
             None,
             "an unattributed re-pair must not inherit the previous member"
         );
-    }
-
-    #[tokio::test]
-    async fn deleting_a_member_releases_their_outstanding_pairing_code() {
-        let (hs, pool) = fresh_with_household().await;
-        let pc = hs.issue_pairing_code_for(Some("liz")).await.unwrap();
-
-        sqlx::query("DELETE FROM profiles WHERE id = 'liz'")
-            .execute(&pool)
-            .await
-            .expect("deleting a member with an outstanding code must succeed");
-
-        assert_eq!(
-            hs.current_pairing_code().await.unwrap().unwrap().profile_id,
-            None,
-            "the code survives the member, unattributed"
-        );
-        assert!(pair(&hs, &pc.code, "device-y").await.accepted);
-        let attribution = SqliteDeviceAttribution::new(pool);
-        assert_eq!(attribution.device_profile("device-y").await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -3823,6 +4120,12 @@ mod tests {
             })
             .await
             .unwrap();
+
+        // Heard by the phone, or the run would be the renewal's second try.
+        assert!(hs
+            .validate_token(rotated.session_token.as_deref().unwrap())
+            .await
+            .unwrap());
 
         let (_, request) = device_answer(&challenge, &token, "phone", &nonce);
         let verified = hs.verify_channel_pake(request).await.unwrap();

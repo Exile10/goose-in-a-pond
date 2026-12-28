@@ -3,7 +3,9 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use pond_core::user_data::domain::profile::{CreateProfileRequest, Profile, Role};
+use pond_core::mcp::ports::notification_recipients::PHONE_CLIENT_TYPE;
+use pond_core::user_data::domain::profile::{CreateProfileRequest, Profile, Role, SignedOutDevice};
+use pond_core::user_data::ports::device_registry::DESKTOP_DEVICE_TYPE;
 use pond_core::user_data::ports::profile::ProfileRepository;
 use serde_json;
 use sqlx::{Pool, Sqlite};
@@ -207,14 +209,84 @@ impl ProfileRepository for SqliteProfileRepository {
         Ok(())
     }
 
-    async fn delete(&self, profile_id: &str) -> Result<()> {
+    async fn delete(&self, profile_id: &str) -> Result<Vec<SignedOutDevice>> {
+        let now = Utc::now().to_rfc3339();
+        // Claimed up front, as a refresh claims it: one already under way commits first and its new
+        // token is revoked here, or it comes after and finds its session revoked.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // What can sign in, not all that carries the member's id: a lamp is only unlinked, by the
+        // foreign key.
+        let devices: Vec<(String, String)> = sqlx::query_as(
+            "SELECT d.id, d.name FROM devices d WHERE d.profile_id = ? \
+             AND (d.device_type IN (?, ?) \
+                  OR EXISTS (SELECT 1 FROM session_tokens t WHERE t.device_id = d.id)) \
+             ORDER BY d.created_at, d.id",
+        )
+        .bind(profile_id)
+        .bind(PHONE_CLIENT_TYPE)
+        .bind(DESKTOP_DEVICE_TYPE)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        // Consumed or gone, or the foreign key would leave them pairing a phone for nobody.
+        let codes = sqlx::query(
+            "UPDATE pairing_codes SET consumed_at = ? WHERE profile_id = ? AND consumed_at IS NULL",
+        )
+        .bind(&now)
+        .bind(profile_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let requests = sqlx::query(
+            "DELETE FROM pairing_requests \
+             WHERE profile_id = ? AND status IN ('pending', 'approved')",
+        )
+        .bind(profile_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+        for (id, _) in &devices {
+            // `session_tokens` has no foreign key to `devices`. Marked, not deleted, as
+            // `revoke_device` does.
+            sqlx::query(
+                "UPDATE session_tokens SET revoked_at = ? \
+                 WHERE device_id = ? AND revoked_at IS NULL",
+            )
+            .bind(&now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            // Its push token, presence link, admin key and waiting notices cascade.
+            sqlx::query("DELETE FROM devices WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
         // Explicit, since `PRAGMA foreign_keys` is per connection.
-        self.remove_picture(profile_id).await?;
+        sqlx::query("DELETE FROM profile_pictures WHERE profile_id = ?")
+            .bind(profile_id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM profiles WHERE id = ?")
             .bind(profile_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(())
+        tx.commit().await?;
+
+        tracing::info!(
+            kind = "member_removed",
+            profile_id,
+            devices = devices.len(),
+            pairing_codes = codes,
+            pairing_requests = requests,
+            "a member was removed, and the devices linked to them signed out"
+        );
+        Ok(devices
+            .into_iter()
+            .map(|(id, name)| SignedOutDevice { id, name })
+            .collect())
     }
 
     async fn picture(&self, profile_id: &str) -> Result<Option<Vec<u8>>> {

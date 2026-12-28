@@ -343,15 +343,22 @@ impl SqliteHandshakeAdapter {
             "approved" => {}
             _ => return Ok(PairingClaim::Gone),
         }
-        // Taken once: the row leaves `approved` before anything is minted, so two claims at
-        // once cannot both be paired.
+        // Taken once, in the transaction that pairs the phone: two claims at once cannot both be
+        // paired, a member removed first has taken the request with them, and a claim that fails
+        // leaves the request to be collected again.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let taken = sqlx::query(
             "UPDATE pairing_requests SET status = 'claimed' WHERE id = ? AND status = 'approved'",
         )
         .bind(request_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         if taken.rows_affected() == 0 {
+            tracing::warn!(
+                kind = "pairing_claim_refused",
+                request_id,
+                "a pairing request was collected or removed first; nothing was issued"
+            );
             return Ok(PairingClaim::Gone);
         }
         let client_id: String = row.get("client_id");
@@ -359,17 +366,18 @@ impl SqliteHandshakeAdapter {
         let device_name: String = row.get("device_name");
         let profile_id: Option<String> = row.get("profile_id");
         let at = Self::now().to_rfc3339();
-        self.register_device(
+        Self::register_device_in(
+            &mut tx,
             &client_id,
             &device_name,
             &client_type,
             profile_id.as_deref(),
             &at,
         )
-        .await;
-        let (session, refresh, expires) = self
-            .issue_session_pair(&client_id, &client_type, &client_id)
-            .await?;
+        .await?;
+        let (session, refresh, expires) =
+            Self::issue_session_pair_in(&mut tx, &client_id, &client_type, &client_id).await?;
+        tx.commit().await?;
         tracing::info!(
             kind = "device_paired",
             client_id = %client_id,
@@ -416,6 +424,9 @@ mod tests {
 
     use super::*;
     use crate::db::Database;
+    use crate::sqlite_profile::SqliteProfileRepository;
+    use pond_core::security::ports::handshake::Handshake;
+    use pond_core::user_data::ports::profile::ProfileRepository;
 
     const PIN: &str = "246810";
 
@@ -512,5 +523,79 @@ mod tests {
             (0, false),
             "the right PIN clears the count and the wait its own try set"
         );
+    }
+
+    /// Grace's phone, let in and not yet back for its tokens.
+    async fn let_in(handshake: &SqliteHandshakeAdapter, client_id: &str) -> PendingPairing {
+        sqlx::query("INSERT INTO profiles (id, display_name) VALUES ('grace', 'Grace')")
+            .execute(&handshake.pool)
+            .await
+            .unwrap();
+        let asked = handshake
+            .open_request(Asking {
+                client_id,
+                client_type: PHONE_CLIENT_TYPE,
+                device_name: "Grace's phone",
+                profile_id: Some("grace"),
+            })
+            .await
+            .unwrap()
+            .expect("there is room for a request");
+        assert!(handshake
+            .decide_request(&asked.request_id, true, None, None)
+            .await
+            .unwrap());
+        asked
+    }
+
+    #[tokio::test]
+    async fn a_claim_whose_device_cannot_be_written_issues_nothing_and_can_be_made_again() {
+        let (handshake, _dir) = with_pin().await;
+        let asked = let_in(&handshake, "phone-grace").await;
+        let claim = || handshake.claim_request(&asked.request_id, &asked.claim_secret);
+        sqlx::query(
+            "CREATE TRIGGER refuse_device BEFORE INSERT ON devices \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&handshake.pool)
+        .await
+        .unwrap();
+        assert!(claim().await.is_err());
+        assert!(!handshake.device_signed_in("phone-grace").await.unwrap());
+
+        sqlx::query("DROP TRIGGER refuse_device")
+            .execute(&handshake.pool)
+            .await
+            .unwrap();
+        assert!(matches!(claim().await.unwrap(), PairingClaim::Paired(_)));
+        assert!(handshake.device_signed_in("phone-grace").await.unwrap());
+        assert!(matches!(claim().await.unwrap(), PairingClaim::Gone));
+    }
+
+    /// Whichever comes first, a removed member's phone is left with no session and no device row.
+    #[tokio::test]
+    async fn a_claim_racing_the_removal_of_its_member_leaves_no_session() {
+        let (handshake, _dir) = with_pin().await;
+        let profiles = SqliteProfileRepository::new(handshake.pool.clone());
+        for round in 0..10 {
+            let phone = format!("phone-grace-{round}");
+            let asked = let_in(&handshake, &phone).await;
+            let (claimed, removed) = tokio::join!(
+                handshake.claim_request(&asked.request_id, &asked.claim_secret),
+                profiles.delete("grace"),
+            );
+            removed.unwrap();
+            claimed.unwrap();
+            assert!(
+                !handshake.device_signed_in(&phone).await.unwrap(),
+                "round {round}: the claim outlived the removal"
+            );
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE id = ?")
+                .bind(&phone)
+                .fetch_one(&handshake.pool)
+                .await
+                .unwrap();
+            assert_eq!(rows, 0, "round {round}");
+        }
     }
 }

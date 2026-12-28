@@ -218,9 +218,9 @@ async fn the_phone_that_claimed_the_pond_may_not_change_it_once_a_guests() {
     );
     pond.state.profile_repo.delete(&ada.id).await.unwrap();
     assert_eq!(
-        join(&pond.lan, &phone, r#"{"ssid": "Cafe"}"#).await,
-        refused,
-        "nor once that guest is removed"
+        join(&pond.lan, &phone, r#"{"ssid": "Cafe"}"#).await.0,
+        StatusCode::UNAUTHORIZED,
+        "removing that guest signs the phone out"
     );
     assert_eq!(pond.station.joins().len(), 1);
 }

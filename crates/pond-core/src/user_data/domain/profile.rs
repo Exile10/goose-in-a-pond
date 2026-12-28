@@ -133,6 +133,13 @@ impl ProfileScope {
     }
 }
 
+/// A phone or dashboard that lost its access because its member was removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SignedOutDevice {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateProfileRequest {
     pub display_name: String,

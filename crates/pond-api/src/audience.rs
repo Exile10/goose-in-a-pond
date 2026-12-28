@@ -1,6 +1,7 @@
 //! Who each route is for. Three audiences are enforced here, in front of the handlers; the test lists
 //! in `audience/tests.rs` name everyone else's, and fail for a route that is in none of them.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -123,8 +124,8 @@ const MEMBERS: &[&str] = &[
     "GET /vision/status",
 ];
 
-/// How often the caller of an open stream is looked at again, so that one made a guest, or
-/// unlinked, stops being shown the home without closing the app.
+/// How often the caller of an open stream is looked at again, so that one made a guest, unlinked or
+/// signed out stops being sent it without closing the app.
 const STREAM_RECHECK: Duration = Duration::from_secs(5);
 
 /// What decides whether a caller is in a route's audience.
@@ -205,21 +206,85 @@ pub(crate) async fn enforce(
     next.run(Request::from_parts(parts, body)).await
 }
 
-/// `answer`, ended early if it is a stream and its caller stops being one of the household. A whole
-/// answer has been given by the time anything could change.
+/// `answer`, ended early if it is a stream and its caller stops being one of the household.
 pub(crate) fn while_they_live_here(
     state: Arc<AppState>,
     caller: Caller,
     route: String,
     answer: Response,
 ) -> Response {
+    let caller = Arc::new((caller, route));
+    ended_when_not(answer, STREAM_RECHECK, move || {
+        let (state, caller) = (state.clone(), caller.clone());
+        async move {
+            let (caller, route) = &*caller;
+            let here = matches!(lives_here(&state, caller).await, Ok(true));
+            if !here {
+                tracing::warn!(
+                    target: "giap::trace",
+                    kind = "stream_ended_for_visitor",
+                    route,
+                    device = caller.device().unwrap_or("none"),
+                    "an open stream was ended: its caller is not known to live here now"
+                );
+            }
+            here
+        }
+    })
+}
+
+/// `answer`, ended early if it is a stream and `device` stops being signed in: its token was checked
+/// only when the request came.
+pub(crate) fn while_signed_in(state: Arc<AppState>, device: String, answer: Response) -> Response {
+    if device.is_empty() {
+        return answer;
+    }
+    ended_when_not(answer, STREAM_RECHECK, move || {
+        let (state, device) = (state.clone(), device.clone());
+        async move { still_signed_in(&state, &device).await }
+    })
+}
+
+/// Whether an open stream of `device`'s may go on. A check that fails ends nothing, or a busy disk
+/// would cut a reply.
+async fn still_signed_in(state: &AppState, device: &str) -> bool {
+    match state.handshake.device_signed_in(device).await {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::info!(
+                target: "giap::trace",
+                kind = "stream_ended_signed_out",
+                device,
+                "an open stream was ended: its device is no longer signed in"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(
+                kind = "stream_recheck_failed",
+                device,
+                %error,
+                "could not check whether an open stream's device is still signed in; it stays open"
+            );
+            true
+        }
+    }
+}
+
+/// `answer`, ended early if it is a stream and `still`, asked again after each `every`, says no. A
+/// whole answer has been given by the time anything could change.
+fn ended_when_not<F, Fut>(answer: Response, every: Duration, mut still: F) -> Response
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = bool> + Send + 'static,
+{
     if answer.body().size_hint().exact().is_some() {
         return answer;
     }
     let (parts, body) = answer.into_parts();
     let mut chunks = body.into_data_stream();
     let checked = async_stream::stream! {
-        let mut recheck = tokio::time::interval(STREAM_RECHECK);
+        let mut recheck = tokio::time::interval(every);
         recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The first tick is immediate, and the caller was only just checked.
         recheck.tick().await;
@@ -232,14 +297,7 @@ pub(crate) fn while_they_live_here(
                 Some(Some(chunk)) => yield chunk,
                 Some(None) => break,
                 None => {
-                    if !matches!(lives_here(&state, &caller).await, Ok(true)) {
-                        tracing::warn!(
-                            target: "giap::trace",
-                            kind = "stream_ended_for_visitor",
-                            route,
-                            device = caller.device().unwrap_or("none"),
-                            "an open stream was ended: its caller is not known to live here now"
-                        );
+                    if !still().await {
                         break;
                     }
                 }

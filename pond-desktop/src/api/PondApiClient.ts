@@ -274,7 +274,8 @@ export class PondApiClient {
   private token: string | null;
   private refreshToken: string | null = null;
   private tokenExpiresAt: number | null = null;
-  private refreshPromise: Promise<void> | null = null;
+  // In-flight renewal: a refresh token is good once, so everyone who needs one shares it.
+  private refreshPromise: Promise<boolean> | null = null;
   // In-flight re-auth after a 401, shared so a burst of 401s re-pairs once.
   private reauthPromise: Promise<string | null> | null = null;
   /**
@@ -284,6 +285,7 @@ export class PondApiClient {
    */
   private signInRefusal: ApiError | null = null;
   private signInListeners = new Set<(required: boolean) => void>();
+  private signedOutListeners = new Set<() => void>();
 
   private static readonly LS_SESSION = "giap-session-token";
   private static readonly LS_REFRESH = "giap-refresh-token";
@@ -342,6 +344,18 @@ export class PondApiClient {
     this.signInListeners.add(listener);
     return () => {
       this.signInListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Notified each time the Pond had ended this client's session, as when its member is removed, and
+   * the client signed itself back in, linked to nobody. Not after a refresh, nor when another tab's
+   * session is taken over. Returns the unsubscribe.
+   */
+  onSignedOut(listener: () => void): () => void {
+    this.signedOutListeners.add(listener);
+    return () => {
+      this.signedOutListeners.delete(listener);
     };
   }
 
@@ -455,28 +469,49 @@ export class PondApiClient {
     if (!this.token || !this.tokenExpiresAt) return;
     if (Date.now() < this.tokenExpiresAt - 60_000) return;
     if (!this.refreshToken) return;
+    // A refusal or a failure is left to the request, which goes out with the token held now.
+    await this.renew(this.refreshToken).catch(() => false);
+  }
+
+  /**
+   * Swaps `refreshToken` for a new session, joining a renewal already under way. False only when
+   * the Pond refused it and no newer session has taken its place; throws when there was no answer.
+   */
+  private renew(refreshToken: string): Promise<boolean> {
     if (this.refreshPromise) return this.refreshPromise;
-    // handshakeFetch is token-less, so this cannot recurse into ensureTokenFresh via request().
-    this.refreshPromise = this.handshakeFetch<HandshakeResponse>(
-      "POST",
-      "/api/v1/handshake/refresh",
-      {
-        refresh_token: this.refreshToken,
-      },
-    )
-      .then((res) => {
-        if (res.accepted && res.session_token) {
-          this.refreshToken = res.refresh_token ?? this.refreshToken;
-          this.setToken(res.session_token, res.expires_at ?? null); // persists all three
-        }
-      })
-      .catch(() => {
-        /* refresh failed — continue with current token */
-      })
-      .finally(() => {
-        this.refreshPromise = null;
+    this.refreshPromise = (async () => {
+      // handshakeFetch is token-less, so this cannot recurse into ensureTokenFresh via request().
+      const res = await this.handshakeFetch<HandshakeResponse>("POST", "/api/v1/handshake/refresh", {
+        refresh_token: refreshToken,
       });
+      if (res.accepted && res.session_token) {
+        // Another tab may have renewed it too and be using its session already. If this answer is the
+        // newer one, the stored session is still good for a renewal, as nobody has used this one.
+        if (this.adoptNewerThan(refreshToken)) return true;
+        this.refreshToken = res.refresh_token ?? refreshToken;
+        this.setToken(res.session_token, res.expires_at ?? null); // persists all three
+        return true;
+      }
+      return this.adoptNewerThan(refreshToken);
+    })().finally(() => {
+      this.refreshPromise = null;
+    });
     return this.refreshPromise;
+  }
+
+  /** Whether another tab used `refreshToken` first; the session it stored is then held here too. */
+  private adoptNewerThan(refreshToken: string): boolean {
+    try {
+      const stored = localStorage.getItem(PondApiClient.LS_REFRESH);
+      if (!stored || stored === refreshToken || !PondApiClient.storedSession()) return false;
+    } catch {
+      return false;
+    }
+    this.loadPersistedTokens();
+    console.info("[auth] another tab renewed the session first; using the one it stored", {
+      kind: "session_adopted",
+    });
+    return true;
   }
 
   // ── Internal helpers ───────────────────────────────────────
@@ -1395,24 +1430,15 @@ export class PondApiClient {
       .join("");
   }
 
-  /** Auto-pairs via the host-only pairing-code endpoint (loopback plus the host credential). */
-  async pair(clientId?: string): Promise<HandshakeResponse> {
+  /**
+   * Auto-pairs via the host-only pairing-code endpoint (loopback plus the host credential). With a
+   * `binding` it always mints its own code, since the current one may be somebody else's.
+   */
+  async pair(clientId?: string, binding?: PairingCodeBinding): Promise<HandshakeResponse> {
     clientId = clientId ?? this.clientId();
     // If the startup code (10 min) lapsed, mint one; both endpoints are host-only.
-    let pc = await this.handshakeFetch<PairingCodeResponse>(
-      "GET",
-      "/api/v1/handshake/pairing-code",
-      undefined,
-      true,
-    );
-    if (!pc.code) {
-      pc = await this.handshakeFetch<PairingCodeResponse>(
-        "POST",
-        "/api/v1/handshake/pairing-code",
-        undefined,
-        true,
-      );
-    }
+    let pc: PairingCodeResponse | null = binding ? null : await this.getPairingCode();
+    if (!pc?.code) pc = await this.issuePairingCode(binding);
     if (!pc.code) {
       throw new ApiError(
         409,
@@ -1466,7 +1492,7 @@ export class PondApiClient {
       this.forgetSession(rejected); // forces connect() past its "still-valid token" path
       if (this.signInRefusal) throw this.signInRefusal;
       try {
-        return await this.connect();
+        return await this.establish(this.clientId(), true);
       } catch (e) {
         if (isSignInRequired(e) && !isDesktopShell()) {
           this.signInRefusal = e as ApiError;
@@ -1484,8 +1510,17 @@ export class PondApiClient {
   }
 
   /** Valid stored token, else a refresh, else a fresh pair. Resolves to the session token or null. */
-  async connect(clientId?: string): Promise<string | null> {
-    clientId = clientId ?? this.clientId();
+  connect(clientId?: string): Promise<string | null> {
+    return this.establish(clientId ?? this.clientId(), false);
+  }
+
+  /**
+   * `connect`, told whether the Pond has just `rejected` the session held here. Throws, keeping the
+   * refresh token, when the renewal got no answer: whether the session was ended is then unknown,
+   * and pairing on a guess would lose this dashboard's member or give it somebody else's.
+   */
+  private async establish(clientId: string, rejected: boolean): Promise<string | null> {
+    let signedOut = rejected;
     if (
       this.token &&
       this.tokenExpiresAt &&
@@ -1495,25 +1530,22 @@ export class PondApiClient {
     }
     // A refresh token lasts 30 days and needs no pairing code.
     if (this.refreshToken) {
-      try {
-        const r = await this.handshakeFetch<HandshakeResponse>(
-          "POST",
-          "/api/v1/handshake/refresh",
-          {
-            refresh_token: this.refreshToken,
-          },
-        );
-        if (r.accepted && r.session_token) {
-          this.refreshToken = r.refresh_token ?? this.refreshToken;
-          this.setToken(r.session_token, r.expires_at ?? null);
-          return r.session_token;
-        }
-      } catch {
-        /* fall through to a fresh pair */
-      }
+      if (await this.renew(this.refreshToken)) return this.token;
+      signedOut = true;
     }
-    const res = await this.pair(clientId);
-    return res.accepted ? res.session_token : null;
+    if (!signedOut) {
+      const res = await this.pair(clientId);
+      return res.accepted ? res.session_token : null;
+    }
+    // Bound to nobody on purpose: in a home with one member left the Pond would otherwise make a
+    // removed member's dashboard that person's.
+    const res = await this.pair(clientId, { unattributed: true });
+    if (!res.accepted) return null;
+    console.info("[auth] the Pond had ended this session; signed in again, linked to nobody", {
+      kind: "signed_out_session_replaced",
+    });
+    this.signedOutListeners.forEach((l) => l());
+    return res.session_token;
   }
 
   // ── Pairing ───────────────────────────────────────────────

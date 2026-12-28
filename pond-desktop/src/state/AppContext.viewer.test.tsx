@@ -17,6 +17,7 @@ vi.mock("../api/PondApiClient", () => ({
     heartbeatSelf: vi.fn(),
     getSessionMessages: vi.fn(),
     onSignInRequired: () => () => {},
+    onSignedOut: vi.fn(() => () => {}),
   },
 }));
 vi.mock("../shell", () => ({ invoke: vi.fn(), listen: vi.fn(), isDesktopShell: () => false }));
@@ -38,7 +39,7 @@ async function* quiet(signal: AbortSignal): AsyncGenerator<never> {
   await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
 }
 
-function pondAnswers(role: "member" | "guest" | null, notices: string[], runs: string[] = []) {
+function pondAnswers(role: "owner" | "member" | "guest" | null, notices: string[], runs: string[] = []) {
   vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role });
   vi.mocked(api.notificationHistory).mockResolvedValue({ device_id: "d1", notifications: notices.map(notice) });
   vi.mocked(api.getAllRecentRuns).mockResolvedValue(
@@ -216,4 +217,22 @@ it("leaves it open for a visitor whose dashboard is linked to them", async () =>
   await act(async () => viewerMayHaveChanged());
   expect(getChatRun().messages).toHaveLength(1);
   expect(shown.sessionId).toBe("sess-1");
+});
+
+it("clears a removed member's conversation as soon as the dashboard is signed out, and says so once", async () => {
+  vi.mocked(api.deviceSelf).mockResolvedValue({
+    device_id: "d1", profile: { id: "grace", display_name: "Grace" }, role: "member",
+  });
+  await open();
+  await openConversation();
+
+  // One member is left, so a dashboard linked to nobody is the household's own.
+  pondAnswers("owner", []);
+  const signedOut = vi.mocked(api.onSignedOut).mock.lastCall![0];
+  await act(async () => signedOut());
+  expect(getChatRun()).toMatchObject({ messages: [], sessionId: undefined });
+  expect(shown).toMatchObject({ sessionId: null, transcript: [], signedOut: true });
+
+  act(() => dispatch({ type: "SET_SIGNED_OUT", payload: false }));
+  expect(shown.signedOut).toBe(false);
 });

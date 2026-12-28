@@ -793,7 +793,12 @@ pub async fn auth_middleware(
 
     let mut req = req;
     req.extensions_mut().insert(principal);
-    Ok(next.run(req).await)
+    let answer = next.run(req).await;
+    Ok(crate::audience::while_signed_in(
+        state,
+        principal_device,
+        answer,
+    ))
 }
 
 /// A failed look-up says nothing about the token. Answering 401 would make a paired phone renew

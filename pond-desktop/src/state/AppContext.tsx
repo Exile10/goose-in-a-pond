@@ -17,7 +17,13 @@ import {
   inferRecipe,
 } from "./liveFeeds";
 import type { ScheduleRunNotification } from "../api/types";
-import { isAnotherViewer, leavesTheirsBehind, untilRead, useViewer } from "../hooks/useViewer";
+import {
+  isAnotherViewer,
+  leavesTheirsBehind,
+  untilRead,
+  useViewer,
+  viewerMayHaveChanged,
+} from "../hooks/useViewer";
 import { markdownToPlainText } from "../lib/markdownBlocks";
 
 /** Survives one dropped beat inside the registry's 5-minute online window; stays clear of the per-IP budget. */
@@ -87,6 +93,17 @@ export function AppContextProvider({ children }: { children: ReactNode }) {
       api.onSignInRequired((required) =>
         dispatch({ type: "SET_SIGN_IN_REQUIRED", payload: required }),
       ),
+    [],
+  );
+
+  // Signed out and back in, this dashboard is linked to nobody: ask at once who it is, so what a
+  // removed member had open goes now and not at the next focus.
+  useEffect(
+    () =>
+      api.onSignedOut(() => {
+        dispatch({ type: "SET_SIGNED_OUT", payload: true });
+        viewerMayHaveChanged();
+      }),
     [],
   );
 

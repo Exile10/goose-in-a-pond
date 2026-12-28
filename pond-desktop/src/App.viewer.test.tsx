@@ -33,6 +33,7 @@ vi.mock("./api/PondApiClient", () => ({
     streamScheduleEvents: async function* () { await new Promise(() => {}); yield* []; },
     heartbeatSelf: vi.fn(async () => {}),
     onSignInRequired: () => () => {},
+    onSignedOut: () => () => {},
   },
 }));
 vi.mock("./hub/state/hubDataStore", () => ({ refreshHomeData: vi.fn() }));

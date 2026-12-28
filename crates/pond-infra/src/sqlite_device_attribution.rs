@@ -14,6 +14,21 @@ impl SqliteDeviceAttribution {
     pub fn new(pool: Pool<Sqlite>) -> Self {
         Self { pool }
     }
+
+    /// How many signed-in phones and dashboards are linked to nobody. Not on the port: only the
+    /// answer to a member's removal asks, since a phone of theirs may be among them.
+    pub async fn unlinked_clients(&self) -> Result<u64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM devices d WHERE d.profile_id IS NULL \
+             AND EXISTS (SELECT 1 FROM session_tokens t \
+                         WHERE t.device_id = d.id AND t.revoked_at IS NULL \
+                           AND t.refresh_expires_at > ?)",
+        )
+        .bind(chrono::Utc::now().to_rfc3339())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count.max(0) as u64)
+    }
 }
 
 #[async_trait]

@@ -1410,6 +1410,173 @@ describe("per-instance client id", () => {
   });
 });
 
+describe("a session the Pond has ended", () => {
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  let minted: unknown[];
+
+  /** `refresh`: what the Pond says to the refresh token. Only the session "fresh" is good. */
+  function pondThat(refresh: "refuses" | "renews"): void {
+    minted = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const fresh = { accepted: true, session_token: "fresh", refresh_token: "r2", expires_at: future };
+      if (url.includes("/handshake/refresh")) {
+        return okJson(refresh === "renews" ? fresh : { accepted: false, session_token: null });
+      }
+      if (url.includes("/handshake/pairing-code")) {
+        if (init?.method === "POST") minted.push(JSON.parse(String(init.body)));
+        return okJson({ code: "123456", expires_at: future });
+      }
+      if (url.includes("/handshake/init")) return okJson({ challenge: "ch", challenge_id: "cid" });
+      if (url.includes("/handshake/verify")) return okJson(fresh);
+      const auth = (init?.headers as Record<string, string> | undefined)?.["Authorization"];
+      return auth === "Bearer fresh" ? okJson([]) : errJson(401, "Invalid or expired token");
+    });
+  }
+
+  function hold(expires: number): { c: PondApiClient; told: ReturnType<typeof vi.fn> } {
+    localStorage.setItem("giap-session-token", "ended");
+    localStorage.setItem("giap-refresh-token", "r1");
+    localStorage.setItem("giap-token-expires-at", String(expires));
+    const c = client();
+    const told = vi.fn();
+    c.onSignedOut(told);
+    return { c, told };
+  }
+
+  beforeEach(() => vi.spyOn(console, "info").mockImplementation(() => {}));
+  afterEach(() => localStorage.clear());
+
+  it("is replaced by one linked to nobody, and told of once", async () => {
+    pondThat("refuses");
+    const { c, told } = hold(Date.now() + 3_600_000);
+    await Promise.all([c.listDevices(), c.listDevices()]);
+    await c.listDevices();
+    expect(told).toHaveBeenCalledTimes(1);
+    // Unbound, or the Pond would link it to the one member left.
+    expect(minted).toEqual([{ unattributed: true }]);
+  });
+
+  it("is told of when it had already lapsed by the time the dashboard was opened", async () => {
+    pondThat("refuses");
+    const { c, told } = hold(Date.now() - 1);
+    await expect(c.connect()).resolves.toBe("fresh");
+    expect(told).toHaveBeenCalledTimes(1);
+    expect(minted).toEqual([{ unattributed: true }]);
+  });
+
+  it("is not told of when a refresh renews it", async () => {
+    pondThat("renews");
+    const { c, told } = hold(Date.now() + 3_600_000);
+    await c.listDevices();
+    expect(told).not.toHaveBeenCalled();
+    expect(minted).toEqual([]);
+  });
+
+  it("is not told of when another tab has already replaced it", async () => {
+    pondThat("refuses");
+    const { c, told } = hold(Date.now() + 3_600_000);
+    localStorage.setItem("giap-session-token", "fresh");
+    await c.listDevices();
+    expect(told).not.toHaveBeenCalled();
+  });
+
+  /** The Pond takes "r1" once, as it does, and says so for the renewals it was sent. */
+  function pondThatTakesItOnce(): { renewals: number } {
+    pondThat("refuses");
+    const answer = fetchMock.getMockImplementation() as typeof fetch;
+    const seen = { renewals: 0 };
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (!url.includes("/handshake/refresh")) return answer(url, init);
+      seen.renewals += 1;
+      return seen.renewals === 1
+        ? okJson({ accepted: true, session_token: "fresh", refresh_token: "r2", expires_at: future })
+        : okJson({ accepted: false, session_token: null });
+    });
+    return seen;
+  }
+
+  const paired = () => fetchMock.mock.calls.some(([url]) => String(url).includes("/handshake/verify"));
+
+  it.each(["a request first", "connect first"])(
+    "is not told of when a request and connect renew it together, %s",
+    async (order) => {
+      const seen = pondThatTakesItOnce();
+      const { c, told } = hold(Date.now() - 1);
+      const calls = [() => c.listDevices(), () => c.connect()];
+      if (order === "connect first") calls.reverse();
+      await Promise.all(calls.map((call) => call()));
+      expect(seen.renewals).toBe(1);
+      expect(told).not.toHaveBeenCalled();
+      expect(paired()).toBe(false);
+      expect(localStorage.getItem("giap-session-token")).toBe("fresh");
+    },
+  );
+
+  it("keeps the session another tab renewed and used, though this one's renewal was taken too", async () => {
+    pondThat("refuses");
+    const answer = fetchMock.getMockImplementation() as typeof fetch;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (!url.includes("/handshake/refresh")) return answer(url, init);
+      localStorage.setItem("giap-session-token", "fresh");
+      localStorage.setItem("giap-refresh-token", "r3");
+      return okJson({ accepted: true, session_token: "ended", refresh_token: "r2", expires_at: future });
+    });
+    const { c, told } = hold(Date.now() - 1);
+    await c.listDevices();
+    expect(localStorage.getItem("giap-session-token")).toBe("fresh");
+    expect(told).not.toHaveBeenCalled();
+    expect(paired()).toBe(false);
+  });
+
+  it("is not told of when another tab renewed it while this one was asking", async () => {
+    pondThat("refuses");
+    const answer = fetchMock.getMockImplementation() as typeof fetch;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.includes("/handshake/refresh")) {
+        localStorage.setItem("giap-session-token", "fresh");
+        localStorage.setItem("giap-refresh-token", "r2");
+        localStorage.setItem("giap-token-expires-at", String(Date.now() + 3_600_000));
+      }
+      return answer(url, init);
+    });
+    const { c, told } = hold(Date.now() - 1);
+    await expect(c.connect()).resolves.toBe("fresh");
+    expect(told).not.toHaveBeenCalled();
+    expect(paired()).toBe(false);
+  });
+
+  it.each([
+    ["rejected", 3_600_000, (c: PondApiClient) => c.listDevices()],
+    ["lapsed", -1, (c: PondApiClient) => c.connect()],
+  ] as const)("is kept, not replaced, when a %s one gets no answer to its renewal", async (_, left, use) => {
+    pondThat("renews");
+    const answer = fetchMock.getMockImplementation() as typeof fetch;
+    let down = true;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
+      down && url.includes("/handshake/refresh") ? errJson(503, "busy") : answer(url, init),
+    );
+    const { c, told } = hold(Date.now() + left);
+    await expect(use(c)).rejects.toMatchObject({ status: 503 });
+    expect(paired()).toBe(false);
+
+    down = false;
+    await c.listDevices();
+    expect(localStorage.getItem("giap-session-token")).toBe("fresh");
+    expect(told).not.toHaveBeenCalled();
+    expect(paired()).toBe(false);
+  });
+
+  it("is not told of on a first pairing", async () => {
+    pondThat("refuses");
+    const c = client();
+    const told = vi.fn();
+    c.onSignedOut(told);
+    await c.connect();
+    expect(told).not.toHaveBeenCalled();
+    expect(minted).toEqual([]);
+  });
+});
+
 // The dashboard and the app pair with the same client_type, so the name is what tells them apart.
 describe("device name at pairing", () => {
   const future = new Date(Date.now() + 3_600_000).toISOString();
