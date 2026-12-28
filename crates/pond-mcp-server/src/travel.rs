@@ -636,7 +636,7 @@ impl TravelMcpServer {
     }
 
     async fn speaker(&self, meta: &RequestMetaObject) -> Result<String, &'static str> {
-        crate::session_meta::speaking_member(self.authority.get(), meta).await
+        crate::session_meta::speaking_member(self.authority.get(), None, meta).await
     }
 
     /// The body of `book_ride`, apart from the rmcp wrapper so tests can call it.

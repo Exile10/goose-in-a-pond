@@ -832,15 +832,6 @@ impl Runtime {
             .clone()
     }
 
-    /// Whether the host's clock is synchronised, as the helper last reported it; `None` where it
-    /// cannot tell.
-    pub fn clock_synchronized(&self) -> Option<bool> {
-        self.status
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clock_synchronized
-    }
-
     /// Current native addresses for certificate SAN renewal.
     pub fn addresses(&self) -> Vec<String> {
         self.status
@@ -1743,7 +1734,9 @@ async fn remote_configuration(
 /// Resolves a raw device id's role the same way `pond-api`'s `resolve_role_from_principal`
 /// does for a chat turn: attribution first, the sole-member household fallback otherwise.
 /// This module authenticates its own caller via `recovery::caller`, not `Principal`, so it has
-/// a device id directly rather than something to run `ProvenDevice` over.
+/// a device id directly rather than something to run `ProvenDevice` over. That is
+/// `Caller::device_id`, the id the phone paired with; `Caller::device` is its hash for the
+/// coordinator, which no member is ever linked to.
 async fn resolve_role_for_device(
     device_id: &str,
     profile_repo: &dyn ProfileRepository,
@@ -1784,18 +1777,23 @@ async fn register_phone(
 ) -> Result<Json<serde_json::Value>, Response> {
     pond_api::network::require_lan(Some(ConnectInfo(peer)))
         .map_err(|_| StatusCode::FORBIDDEN.into_response())?;
-    let device = recovery::caller(&headers, handshake.as_ref())
+    let caller = recovery::caller(&headers, handshake.as_ref())
         .await
-        .map_err(IntoResponse::into_response)?
-        .device;
+        .map_err(IntoResponse::into_response)?;
+    let device = caller.device;
 
-    let role =
-        resolve_role_for_device(&device, profile_repo.as_ref(), device_attribution.as_ref()).await;
+    let role = resolve_role_for_device(
+        &caller.device_id,
+        profile_repo.as_ref(),
+        device_attribution.as_ref(),
+    )
+    .await;
     if let pond_core::user_data::services::household_permission::PermissionDecision::Denied {
         reason,
         grantable_by,
     } = pond_core::user_data::services::household_permission::may_enroll_remote_access(role)
     {
+        tracing::info!(%device, ?role, reason, "remote access enrollment refused for the role");
         return Err((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({"error": reason, "who_can_grant": grantable_by.as_str()})),
@@ -3123,12 +3121,23 @@ mod tests {
         handshake: &Arc<dyn pond_core::security::ports::handshake::Handshake>,
         headers: &axum::http::HeaderMap,
     ) -> Result<Json<serde_json::Value>, StatusCode> {
+        enroll_phone_in(runtime, handshake, headers, no_profiles(), no_attribution()).await
+    }
+
+    /// The same, in a home with these members.
+    async fn enroll_phone_in(
+        runtime: &Arc<Runtime>,
+        handshake: &Arc<dyn pond_core::security::ports::handshake::Handshake>,
+        headers: &axum::http::HeaderMap,
+        profiles: Arc<dyn ProfileRepository>,
+        attribution: Arc<dyn DeviceAttribution>,
+    ) -> Result<Json<serde_json::Value>, StatusCode> {
         register_phone(
             State(runtime.clone()),
             ConnectInfo("127.0.0.1:5555".parse().unwrap()),
             axum::Extension(handshake.clone()),
-            axum::Extension(no_profiles()),
-            axum::Extension(no_attribution()),
+            axum::Extension(profiles),
+            axum::Extension(attribution),
             headers.clone(),
             Json(Registration {
                 auth_url: "https://coord.example/register/abcdefghijklmnop".into(),
@@ -3138,6 +3147,71 @@ mod tests {
         )
         .await
         .map_err(|refused| refused.status())
+    }
+
+    /// With several people at home the phone's own link decides, so it has to be looked up by the id
+    /// the phone paired with. The coordinator's hash of it is linked to nobody, which refused the owner.
+    #[tokio::test]
+    async fn in_a_home_of_several_the_owners_phone_enrolls_and_nobody_elses_does() {
+        use pond_core::user_data::domain::profile::CreateProfileRequest;
+        use pond_core::user_data::ports::device_registry::{DeviceRegistry, RegisterDeviceRequest};
+        use pond_infra::{
+            db::Database, sqlite_device_attribution::SqliteDeviceAttribution,
+            sqlite_device_registry::SqliteDeviceRegistry, sqlite_profile::SqliteProfileRepository,
+        };
+        let helper = FakeHelper::new();
+        let data = tempfile::tempdir().unwrap();
+        let (handshake, headers) = paired_phone(data.path()).await;
+        let runtime = helper.runtime(data.path());
+        enrolled(&runtime, true, &[]);
+        helper.answer("inspect", 3, r#"{"refused":"enrollment_missing"}"#);
+        helper.answer("enroll", 1, "");
+        let db = Database::init(data.path()).await.unwrap();
+        let profiles: Arc<dyn ProfileRepository> =
+            Arc::new(SqliteProfileRepository::new(db.system.clone()));
+        let attribution: Arc<dyn DeviceAttribution> =
+            Arc::new(SqliteDeviceAttribution::new(db.system.clone()));
+        // Pairing's route writes this row; the handshake alone does not.
+        SqliteDeviceRegistry::new(db.system.clone())
+            .register(RegisterDeviceRequest {
+                id: Some("phone000000000001".into()),
+                name: "Phone".into(),
+                device_type: "gotg".into(),
+                hostname: Default::default(),
+                capabilities: Default::default(),
+                room_id: Default::default(),
+            })
+            .await
+            .unwrap();
+        let mut members = Vec::new();
+        for name in ["Jerry", "Liz"] {
+            let request = CreateProfileRequest {
+                display_name: name.into(),
+                avatar_emoji: name[..1].into(),
+            };
+            members.push(profiles.create(request).await.unwrap().id);
+        }
+
+        // Past the role check, the helper's failure is a 503.
+        for (linked_to, expected) in [
+            (Some(&members[0]), StatusCode::SERVICE_UNAVAILABLE),
+            (Some(&members[1]), StatusCode::FORBIDDEN),
+            (None, StatusCode::FORBIDDEN),
+        ] {
+            attribution
+                .set_device_profile("phone000000000001", linked_to.map(String::as_str))
+                .await
+                .unwrap();
+            let answer = enroll_phone_in(
+                &runtime,
+                &handshake,
+                &headers,
+                profiles.clone(),
+                attribution.clone(),
+            )
+            .await;
+            assert_eq!(answer.unwrap_err(), expected, "linked to {linked_to:?}");
+        }
     }
 
     /// A removal while the helper is still enrolling the phone must find the record and queue the

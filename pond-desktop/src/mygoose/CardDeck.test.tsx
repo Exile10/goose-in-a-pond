@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ApiError, type IdeaCardSet } from "../api/types";
 import { ideaCard } from "./myGooseFixtures";
 
@@ -11,10 +11,12 @@ const api = vi.hoisted(() => ({
   saveIdeaCard: vi.fn(),
   unsaveIdeaCard: vi.fn(),
   dismissIdeaCard: vi.fn(),
+  deviceSelf: vi.fn(),
 }));
 
 vi.mock("../api/PondApiClient", () => ({ api }));
 
+import { __resetViewerForTests, readViewer } from "../hooks/useViewer";
 import { CardDeck } from "./CardDeck";
 
 const WALK = ideaCard();
@@ -33,6 +35,24 @@ afterEach(cleanup);
 beforeEach(() => {
   vi.clearAllMocks();
   api.listIdeaCards.mockResolvedValue(deck());
+});
+
+it("does not put a visitor's deck back when what they pressed ends after the member's was read", async () => {
+  __resetViewerForTests();
+  api.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: "guest" });
+  await readViewer();
+  api.listIdeaCards.mockResolvedValue(deck({ cards: [WALK] }));
+  let end: (card: unknown) => void = () => {};
+  api.saveIdeaCard.mockReturnValue(new Promise((resolve) => { end = resolve; }));
+  render(<CardDeck variant="classic" place="mygoose" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Save" }));
+
+  api.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: "member" });
+  api.listIdeaCards.mockResolvedValue(deck());
+  await act(readViewer);
+  await act(async () => end({ ...WALK, state: "saved" }));
+  expect(screen.getByText(ASK.title)).toBeTruthy();
+  expect(api.listIdeaCards).toHaveBeenCalledTimes(3);
 });
 
 describe("CardDeck", () => {

@@ -641,7 +641,12 @@ async fn a_fact_sheet_check_that_cannot_be_read_leaves_the_sheet_as_it_was() {
 #[tokio::test]
 async fn a_tick_opens_one_task_for_each_queued_job_and_never_a_second_for_a_deliverable() {
     let pond = pond().await;
-    let now = Utc::now();
+    // Noon, or the minute added below can pass 06:00 and queue the morning's set of ideas.
+    let now = Utc::now()
+        .date_naive()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_utc();
     let summit = pond.summit(now).await;
     pond.made_todays_cards(now).await;
 
@@ -1158,7 +1163,12 @@ async fn an_anchor_that_is_over_keeps_its_deliverables_and_loses_its_tasks() {
 #[tokio::test]
 async fn a_job_whose_task_was_stopped_is_closed_and_its_deliverable_released() {
     let pond = pond().await;
-    let now = Utc::now();
+    // Noon, or seven hours on passes 06:00 on some runs and the morning's set of ideas is queued too.
+    let now = Utc::now()
+        .date_naive()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_utc();
     let summit = pond.summit(now).await;
     tick(&pond.deps, now).await;
     let job = pond.dossier_job(&summit).await;
@@ -1258,4 +1268,40 @@ async fn with_helpers_off_the_slot_still_takes_an_engine_task_whose_next_run_nee
     );
     assert_eq!(pond.job(&job.id).await.state, JobState::Running);
     assert_eq!(pond.job(&job.id).await.started_at, Some(later));
+}
+
+#[tokio::test]
+async fn a_tick_prunes_settled_background_tasks_past_the_newest_few() {
+    use pond_core::user_data::domain::engine_job::KEPT_TASKS_PER_KIND;
+    use pond_core::user_data::services::engine::task::task_for_job;
+
+    let pond = pond().await;
+    let now = Utc::now();
+    pond.made_todays_cards(now).await;
+    let mut task_ids = Vec::new();
+    for days_ago in 1..=(KEPT_TASKS_PER_KIND as i64 + 2) {
+        let at = now - Duration::days(days_ago);
+        let mut job = EngineJob::new(JobKind::Cards, JobClass::Upkeep, Some(&pond.member), "", at);
+        let (task, _) = task_for_job(&job, "Write idea cards for this member.", &pond.member, at)
+            .expect("a cards job is a task");
+        pond.tasks.create_task(&task).await.unwrap();
+        job.start(Some(task.id()), at).unwrap();
+        job.settle(JobState::Passed, "made", at).unwrap();
+        pond.jobs.add(&job).await.unwrap();
+        task_ids.push(task.id().to_string());
+    }
+
+    let report = tick(&pond.deps, now).await;
+    // Today's set has no task, so the newest five with one are the five most recent days.
+    assert_eq!(report.tasks_pruned, 2, "{report:?}");
+    for (newest_first, id) in task_ids.iter().enumerate() {
+        let kept = pond.tasks.get_task(id).await.unwrap().is_some();
+        assert_eq!(
+            kept,
+            newest_first < KEPT_TASKS_PER_KIND,
+            "task {newest_first}"
+        );
+    }
+    let again = tick(&pond.deps, now + Duration::minutes(1)).await;
+    assert_eq!(again.tasks_pruned, 0, "a pruned task goes once");
 }

@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::models::domain::room_voice::{
-    RoomEvent, RoomInterrupts, RoomState, RoomStatus, RoomUnavailable, RoomWake,
+    LastHeard, RoomEvent, RoomInterrupts, RoomState, RoomStatus, RoomUnavailable, RoomWake,
 };
 use crate::models::domain::wake_detector::{WakeDetector, WakeDetectorReason};
 use crate::models::ports::room_voice::RoomVoiceControl;
@@ -17,6 +17,7 @@ pub struct MockRoomVoice {
     status: Mutex<RoomStatus>,
     events: broadcast::Sender<RoomEvent>,
     interrupts: AtomicUsize,
+    household_changes: AtomicUsize,
 }
 
 impl Default for MockRoomVoice {
@@ -39,6 +40,7 @@ impl Default for MockRoomVoice {
             }),
             events: broadcast::channel(64).0,
             interrupts: AtomicUsize::new(0),
+            household_changes: AtomicUsize::new(0),
         }
     }
 }
@@ -56,6 +58,15 @@ impl MockRoomVoice {
         mock
     }
 
+    /// The room last heard this member.
+    pub fn heard(self, who: LastHeard) -> Self {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_heard = Some(who);
+        self
+    }
+
     /// Delivered to every subscriber; returns how many there were.
     pub fn send(&self, event: WorkflowEvent) -> usize {
         self.events.send(RoomEvent::Loop(event)).unwrap_or(0)
@@ -67,6 +78,11 @@ impl MockRoomVoice {
 
     pub fn interrupts(&self) -> usize {
         self.interrupts.load(Ordering::SeqCst)
+    }
+
+    /// How often it was told that the household changed.
+    pub fn household_changes(&self) -> usize {
+        self.household_changes.load(Ordering::SeqCst)
     }
 }
 
@@ -92,6 +108,10 @@ impl RoomVoiceControl for MockRoomVoice {
 
     fn interrupt(&self) {
         self.interrupts.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn household_changed(&self) {
+        self.household_changes.fetch_add(1, Ordering::SeqCst);
     }
 
     fn subscribe(&self) -> broadcast::Receiver<RoomEvent> {

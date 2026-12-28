@@ -54,11 +54,14 @@ impl Database {
         "cards",
         "cart_items",
         "cart_prices",
+        "check_in_plans",
+        "check_ins",
         "connector_webhooks",
         "consolidation_runs",
         "context_items",
         "context_sources",
         "deliverables",
+        "device_link_requests",
         "devices",
         "dont_list",
         "drafts",
@@ -112,7 +115,9 @@ impl Database {
         // Its one row is seeded again below, so the old main member and recovery PIN go.
         "pairing_lock",
         "pairing_requests",
+        "phone_presence_links",
         "profile_interviews",
+        "profile_pictures",
         "profiles",
         // `0074_member_prompt_extras` let a row be one member's own (`profile_id` set), not just
         // the household's -- a factory reset must erase those, so the whole table goes with them

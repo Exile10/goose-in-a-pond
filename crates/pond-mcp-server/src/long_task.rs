@@ -16,7 +16,7 @@ use pond_core::shared::domain::orchestration::DelegationAuthority;
 use pond_core::shared::ports::long_task::{LongTaskOwnerFilter, LongTaskRepository};
 use pond_core::shared::services::child_sessions::{process_child_sessions, ChildSessionRegistry};
 use pond_core::shared::services::long_task_open::{open_task, OpeningBrief};
-use pond_core::shared::services::long_task_queue::{place_of, waiting_line};
+use pond_core::shared::services::long_task_queue::{place_of, reaches, waiting_line, Viewer};
 use pond_core::shared::services::long_task_roles::WORKER_ROLE;
 use pond_core::shared::services::long_task_runner::{answer_artifact, clip_brief};
 use pond_core::shared::services::step_bindings::{
@@ -363,10 +363,16 @@ fn task_id_of(mut params: TaskIdParams) -> Option<String> {
 }
 
 /// Whether `scope` reaches `task`, with every scoped read's shape: a member reaches their own
-/// tasks and unowned ones, the household all of them, a guest none.
-pub fn scope_reaches(scope: &ProfileScope, task: &LongTask) -> bool {
+/// tasks and, unless they are a visitor, unowned ones; the household all of them, a guest none.
+fn scope_reaches(scope: &ProfileScope, from_visitor: bool, task: &LongTask) -> bool {
     match scope {
-        ProfileScope::Owner(id) => task.owner_profile_id().is_none_or(|owner| owner == id),
+        ProfileScope::Owner(id) => reaches(
+            Viewer {
+                member: Some(id),
+                visitor: from_visitor,
+            },
+            task,
+        ),
         ProfileScope::Household => true,
         ProfileScope::Guest => false,
     }
@@ -554,7 +560,14 @@ impl TasksMcpServer {
             .await
             .map_err(store)?;
         let jobs = deps.open_engine_jobs().await;
-        let place = place_of(&run_order(&open, &jobs), task.id(), task.owner_profile_id());
+        let place = place_of(
+            &run_order(&open, &jobs),
+            task.id(),
+            Viewer {
+                member: task.owner_profile_id(),
+                visitor: authority.from_visitor(),
+            },
+        );
         tracing::info!(
             target: "giap::trace",
             kind = "long_task_started",
@@ -582,7 +595,7 @@ impl TasksMcpServer {
         params: TaskIdParams,
     ) -> Result<String, Refusal> {
         let (deps, authority) = self.caller(meta)?;
-        status_text(&deps, authority.profile_scope(), task_id_of(params)).await
+        status_text(&deps, &authority, task_id_of(params)).await
     }
 
     async fn run_cancel(
@@ -597,7 +610,7 @@ impl TasksMcpServer {
                     .to_string(),
             )
         })?;
-        let task = reached_task(&deps, authority.profile_scope(), &task_id).await?;
+        let task = reached_task(&deps, &authority, &task_id).await?;
         match deps
             .repo
             .set_task_state(task.id(), LongTaskState::Cancelled, Utc::now())
@@ -631,11 +644,11 @@ impl TasksMcpServer {
 /// What `task_status` answers: one task, or every task still running for this person.
 async fn status_text(
     deps: &LongTaskDeps,
-    scope: &ProfileScope,
+    turn: &DelegationAuthority,
     task_id: Option<String>,
 ) -> Result<String, Refusal> {
     if let Some(task_id) = task_id {
-        let task = reached_task(deps, scope, &task_id).await?;
+        let task = reached_task(deps, turn, &task_id).await?;
         let steps = deps.repo.list_steps(task.id()).await.map_err(store)?;
         let result = result_of(deps.repo.as_ref(), &task).await?;
         let mut said = task_summary_for_notice(&task, &steps, result.as_ref());
@@ -651,7 +664,7 @@ async fn status_text(
         }
         return Ok(said);
     }
-    let tasks = reached_tasks(deps, scope).await?;
+    let tasks = reached_tasks(deps, turn).await?;
     if tasks.is_empty() {
         return Ok(NO_TASKS_RUNNING.to_string());
     }
@@ -671,18 +684,18 @@ const NO_TASKS_RUNNING: &str = "There are no long tasks running for this person.
 /// `task_status`'s answer for a call that reached `check_task` instead: the prime often asks it
 /// about a task `task_start` began. `None` when the id is no long task of theirs, or none runs.
 pub(crate) async fn long_task_status_for(
-    scope: &ProfileScope,
+    turn: &DelegationAuthority,
     task_id: Option<&str>,
 ) -> Option<String> {
-    long_task_status_with(&installed_long_task_deps()?, scope, task_id).await
+    long_task_status_with(&installed_long_task_deps()?, turn, task_id).await
 }
 
 async fn long_task_status_with(
     deps: &LongTaskDeps,
-    scope: &ProfileScope,
+    turn: &DelegationAuthority,
     task_id: Option<&str>,
 ) -> Option<String> {
-    status_text(deps, scope, task_id.map(str::to_string))
+    status_text(deps, turn, task_id.map(str::to_string))
         .await
         .ok()
         .filter(|text| text != NO_TASKS_RUNNING)
@@ -690,7 +703,7 @@ async fn long_task_status_with(
 
 async fn reached_task(
     deps: &LongTaskDeps,
-    scope: &ProfileScope,
+    turn: &DelegationAuthority,
     task_id: &str,
 ) -> Result<LongTask, Refusal> {
     let Some(task) = deps.repo.get_task(task_id).await.map_err(store)? else {
@@ -698,7 +711,7 @@ async fn reached_task(
             trace: "no_such_task",
         });
     };
-    if !scope_reaches(scope, &task) {
+    if !scope_reaches(turn.profile_scope(), turn.from_visitor(), &task) {
         return Err(Refusal::UnknownTask {
             trace: "task_of_another_member",
         });
@@ -710,21 +723,23 @@ async fn reached_task(
 /// Goose makes unasked is read through the engine's own surfaces.
 async fn reached_tasks(
     deps: &LongTaskDeps,
-    scope: &ProfileScope,
+    turn: &DelegationAuthority,
 ) -> Result<Vec<LongTask>, Refusal> {
-    let mut tasks = match scope {
+    let mut tasks = match turn.profile_scope() {
         ProfileScope::Owner(id) => {
             let mut tasks = deps
                 .repo
                 .list_tasks(LongTaskOwnerFilter::Member(id), false)
                 .await
                 .map_err(store)?;
-            tasks.extend(
-                deps.repo
-                    .list_tasks(LongTaskOwnerFilter::Unowned, false)
-                    .await
-                    .map_err(store)?,
-            );
+            if !turn.from_visitor() {
+                tasks.extend(
+                    deps.repo
+                        .list_tasks(LongTaskOwnerFilter::Unowned, false)
+                        .await
+                        .map_err(store)?,
+                );
+            }
             tasks
         }
         ProfileScope::Household => deps
@@ -2049,28 +2064,33 @@ mod tests {
             .task(ProfileScope::Owner("jerry".into()), "his task")
             .await;
 
-        let one = long_task_status_with(&deps, &liz, Some(hers.id()))
+        let turn_of = |scope| DelegationAuthority::root("giap", scope, BTreeSet::new());
+        let hers_turn = turn_of(liz);
+
+        let one = long_task_status_with(&deps, &hers_turn, Some(hers.id()))
             .await
             .unwrap();
         assert!(one.contains("plan the school trip"), "{one}");
-        let listed = long_task_status_with(&deps, &liz, None).await.unwrap();
+        let listed = long_task_status_with(&deps, &hers_turn, None)
+            .await
+            .unwrap();
         assert!(
             listed.contains(hers.id()) && !listed.contains(his.id()),
             "{listed}"
         );
 
         assert_eq!(
-            long_task_status_with(&deps, &liz, Some(his.id())).await,
+            long_task_status_with(&deps, &hers_turn, Some(his.id())).await,
             None,
             "not hers"
         );
         assert_eq!(
-            long_task_status_with(&deps, &liz, Some("no-such-task")).await,
+            long_task_status_with(&deps, &hers_turn, Some("no-such-task")).await,
             None
         );
         let nobody = ProfileScope::Owner("ola".into());
         assert_eq!(
-            long_task_status_with(&deps, &nobody, None).await,
+            long_task_status_with(&deps, &turn_of(nobody), None).await,
             None,
             "with nothing running, check_task keeps its own refusal"
         );
@@ -2138,6 +2158,56 @@ mod tests {
         for task in [&hers, &his, &shared] {
             assert!(all.contains(task.id()), "{all}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_visitor_is_told_of_their_own_tasks_and_neither_of_nor_through_the_households() {
+        let pond = Pond::new();
+        let prime = pond.prime();
+        let ada = ProfileScope::Owner("ada".into());
+        let shared = pond
+            .task(ProfileScope::Household, "a surprise for the guest")
+            .await;
+        let theirs = pond.task(ada.clone(), "a train home").await;
+        let turn = DelegationAuthority::root("giap-ada", ada, BTreeSet::new()).with_visitor(true);
+        let _ada = pond
+            .authorities
+            .publish("engine-ada", turn.clone(), Default::default());
+        let meta = meta_for("engine-ada");
+        let by_id = || params(serde_json::json!({"task_id": shared.id()}));
+
+        let listed = prime
+            .run_status(&meta, TaskIdParams::default())
+            .await
+            .unwrap();
+        assert!(listed.contains(theirs.id()), "{listed}");
+        assert!(!listed.contains("surprise"), "{listed}");
+        for refused in [
+            prime.run_status(&meta, by_id()).await,
+            prime.run_cancel(&meta, by_id()).await,
+        ] {
+            assert_eq!(refused.unwrap_err().trace(), "task_of_another_member");
+        }
+        assert!(pond
+            .repo
+            .get_task(shared.id())
+            .await
+            .unwrap()
+            .is_some_and(|task| !task.state().is_terminal()));
+        assert_eq!(
+            long_task_status_with(&pond.deps(), &turn, Some(shared.id())).await,
+            None,
+            "nor through check_task"
+        );
+
+        let started = prime
+            .run_start(
+                &meta,
+                params(serde_json::json!({"goal": "a taxi to the station"})),
+            )
+            .await
+            .unwrap();
+        assert!(!started.contains("surprise"), "{started}");
     }
 
     #[tokio::test]
@@ -2301,15 +2371,21 @@ mod tests {
             .unwrap()
         };
         let liz = ProfileScope::Owner("liz".into());
-        assert!(scope_reaches(&liz, &owned(Some("liz"))));
-        assert!(scope_reaches(&liz, &owned(None)));
-        assert!(!scope_reaches(&liz, &owned(Some("jerry"))));
+        assert!(scope_reaches(&liz, false, &owned(Some("liz"))));
+        assert!(scope_reaches(&liz, false, &owned(None)));
+        assert!(!scope_reaches(&liz, false, &owned(Some("jerry"))));
         assert!(scope_reaches(
             &ProfileScope::Household,
+            false,
             &owned(Some("jerry"))
         ));
+        assert!(scope_reaches(&liz, true, &owned(Some("liz"))));
+        assert!(
+            !scope_reaches(&liz, true, &owned(None)),
+            "a visitor reached the household's"
+        );
         for task in [owned(Some("liz")), owned(None)] {
-            assert!(!scope_reaches(&ProfileScope::Guest, &task));
+            assert!(!scope_reaches(&ProfileScope::Guest, false, &task));
         }
     }
 

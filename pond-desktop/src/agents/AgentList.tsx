@@ -3,11 +3,14 @@ import { Bot, Plus } from "lucide-react";
 import "./agents.css";
 import type { AgentRecipe } from "../api/types";
 import { ErrorBanner, SkeletonList } from "../components/shared";
+import { keptLine, type Viewer } from "../hooks/useViewer";
 import { AgentCard } from "./AgentCard";
 import type { AgentEnvironment } from "./useAgentEnvironment";
 
 interface Props {
   agents: readonly AgentRecipe[];
+  /** The pond keeps other people's agents from a visitor, so the list says so and is never called empty. */
+  viewer: Viewer | null;
   loading: boolean;
   error: string | null;
   onRetry: () => void;
@@ -23,7 +26,8 @@ interface Props {
   toolbar?: ReactNode;
 }
 
-export function AgentList({ agents, loading, error, onRetry, env, variant, onNew, onEdit, onDelete, onToggle, headingRef, toolbar }: Props) {
+export function AgentList({ agents, viewer, loading, error, onRetry, env, variant, onNew, onEdit, onDelete, onToggle, headingRef, toolbar }: Props) {
+  const kept = keptLine(viewer, "agentsNotShown");
   return (
     <section className={`ag-list ag-list--${variant}`} aria-labelledby="ag-list-heading">
       <div className="ag-list__head">
@@ -40,9 +44,11 @@ export function AgentList({ agents, loading, error, onRetry, env, variant, onNew
 
       {error ? <ErrorBanner error={error} onRetry={onRetry} /> : null}
 
+      {kept && !loading && !error ? <p className="ag-hint">{kept}</p> : null}
+
       {loading ? (
         <SkeletonList rows={2} />
-      ) : agents.length === 0 && !error ? (
+      ) : agents.length === 0 && !error && !kept ? (
         <div className="empty-state">
           <Bot size={32} aria-hidden="true" />
           <span>No agents yet. Make one to hand a job to, such as a morning brief or a visitor greeter.</span>

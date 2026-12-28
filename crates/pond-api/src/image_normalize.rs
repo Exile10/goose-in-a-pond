@@ -153,7 +153,7 @@ fn relabel(img: &mut ImageAttachment, container: Container) {
     }
 }
 
-fn decode_limits() -> image::Limits {
+pub(crate) fn decode_limits() -> image::Limits {
     // `Limits` is non-exhaustive, so it is built from the default and narrowed.
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_EDGE_PX);

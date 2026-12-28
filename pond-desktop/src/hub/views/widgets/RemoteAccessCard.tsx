@@ -6,6 +6,7 @@
 import { useEffect, useState, type ReactElement } from "react";
 import { api } from "../../../api/PondApiClient";
 import type { GuiSection } from "../../../desktopState";
+import { useViewerTurn } from "../../../hooks/useViewer";
 import { HubIco } from "../../primitives/HubIco";
 import { HP_PATHS } from "../../primitives/icons";
 import { readReach, type Reach, type RemoteRead } from "../../state/remoteReach";
@@ -35,6 +36,7 @@ function routeLine(read: RemoteRead): string {
 export function RemoteAccessCard({ onNavigate }: RemoteAccessCardProps): ReactElement {
   const [read, setRead] = useState<RemoteRead | null>(null);
   const [pending, setPending] = useState<number | null>(null);
+  const turn = useViewerTurn();
 
   useEffect(() => {
     let cancelled = false;
@@ -59,7 +61,7 @@ export function RemoteAccessCard({ onNavigate }: RemoteAccessCardProps): ReactEl
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [turn]);
 
   const link = (
     <button type="button" className="rac__link" onClick={() => onNavigate("pairing")}>

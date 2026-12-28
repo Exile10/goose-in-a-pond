@@ -5,6 +5,8 @@ use crate::shared::domain::todo::{
     TodoSource, TodoState,
 };
 use crate::shared::mocks::mock_todo::MockTodoRepository;
+use crate::user_data::domain::profile::{CreateProfileRequest, Role};
+use crate::user_data::mocks::mock_profile::MockProfileRepository;
 use serde_json::Value;
 
 const NAIROBI: Tz = chrono_tz::Africa::Nairobi;
@@ -24,7 +26,12 @@ struct Rig {
 fn rig() -> Rig {
     let repo = Arc::new(MockTodoRepository::new());
     let notifier = Arc::new(MockMemberNotifier::new().with_devices("jerry", &["jerry-phone"]));
-    let engine = TodoHookEngine::new(repo.clone(), repo.clone(), notifier.clone());
+    let engine = TodoHookEngine::new(
+        repo.clone(),
+        repo.clone(),
+        notifier.clone(),
+        Arc::new(MockProfileRepository::new()),
+    );
     Rig {
         repo,
         notifier,
@@ -327,6 +334,83 @@ async fn a_stale_event_is_handled_without_firing() {
         .await
         .unwrap();
     assert_eq!((report.events, report.pushed), (1, 0));
+}
+
+/// What the hooks of a member with `role` push when the clock, their phone, a camera and a sensor
+/// all have something for them. The hooks are from when they lived here.
+async fn pushed_to(role: Role) -> Vec<String> {
+    let members = Arc::new(MockProfileRepository::new());
+    let ada = members
+        .create(CreateProfileRequest {
+            display_name: "Ada".into(),
+            avatar_emoji: String::new(),
+        })
+        .await
+        .unwrap()
+        .id;
+    members.set_role(&ada, role, None).await.unwrap();
+    let repo = Arc::new(MockTodoRepository::new());
+    let notifier = Arc::new(MockMemberNotifier::new().with_devices(&ada, &["ada-phone"]));
+    let engine = TodoHookEngine::new(repo.clone(), repo.clone(), notifier.clone(), members);
+    let now = utc("2026-11-09T15:00:00Z");
+    for (text, kind, spec) in [
+        (
+            "by the clock",
+            "time",
+            json!({"at": "2026-11-09T14:59:00Z"}),
+        ),
+        (
+            "at home",
+            "event",
+            json!({"source_id": "presence:home", "event": "arrive"}),
+        ),
+        (
+            "seen by a camera",
+            "event",
+            json!({"source_id": "camera:camera-1", "event": "person"}),
+        ),
+        (
+            "felt by the hall",
+            "event",
+            json!({"source_id": "sensor:hall-pir", "event": "motion"}),
+        ),
+    ] {
+        let mut kept = todo(TodoKind::Reminder, text, &[(kind, spec)]);
+        kept.id = text.into();
+        kept.owner = ada.clone();
+        repo.create(&kept).await.unwrap();
+    }
+    for (member, kind, id, event) in [
+        (Some(ada.as_str()), "presence", "home", "arrive"),
+        (None, "camera", "camera-1", "person"),
+        (None, "sensor", "hall-pir", "motion"),
+    ] {
+        repo.raise(&HookEvent::new(member, kind, id, event, json!({}), now))
+            .await
+            .unwrap();
+    }
+    assert_eq!(engine.pass(now, NAIROBI).await.unwrap().events, 3);
+    let mut titles: Vec<String> = notifier.sent().into_iter().map(|(_, n)| n.title).collect();
+    titles.sort();
+    titles
+}
+
+#[tokio::test]
+async fn a_member_made_a_guest_is_told_nothing_a_camera_or_a_sensor_saw() {
+    assert_eq!(
+        pushed_to(Role::Member).await,
+        [
+            "Reminder: at home",
+            "Reminder: by the clock",
+            "Reminder: felt by the hall",
+            "Reminder: seen by a camera",
+        ]
+    );
+    assert_eq!(
+        pushed_to(Role::Guest).await,
+        ["Reminder: at home", "Reminder: by the clock"],
+        "their own reminders keep working"
+    );
 }
 
 #[tokio::test]

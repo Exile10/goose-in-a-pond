@@ -10,8 +10,8 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use chrono::{DateTime, SecondsFormat, Utc};
 use pond_adapters_vision::{
-    annotate_jpeg, FrameAnnotation, KnownPerson, LiveCameraRegistry, SupervisorStatus,
-    VisionBusConfig, VisionState, LIVE_FRAME_WINDOW,
+    annotate_jpeg, ear_status, hides_a_login, redact_source, FrameAnnotation, KnownPerson,
+    LiveCameraRegistry, SupervisorStatus, VisionBusConfig, VisionState, LIVE_FRAME_WINDOW,
 };
 use pond_core::models::domain::acceleration::{self, onnx_device, OnnxDevice};
 use pond_core::shared::ports::event_bus::BusEvent;
@@ -465,6 +465,46 @@ pub(crate) struct VisionConfigUpdateRequest {
     face_on_motion: Option<bool>,
     #[serde(alias = "vision_event_types")]
     enabled_event_types: Option<Vec<String>>,
+    vision_listen_for_deliveries: Option<bool>,
+    vision_audio_url: Option<String>,
+    vision_extra_cameras: Option<Vec<ExtraCameraUpdate>>,
+}
+
+/// An extra camera as `GET /vision/config` shows it, which leaves its audio address out.
+#[derive(serde::Deserialize)]
+struct ExtraCameraUpdate {
+    id: String,
+    url: String,
+    /// Absent keeps the one stored; empty clears it.
+    audio_url: Option<String>,
+    #[serde(default)]
+    listen_for_deliveries: bool,
+}
+
+impl ExtraCameraUpdate {
+    /// Its audio address left out is that of the camera with its `id`, or, once renamed, its `url`.
+    fn over(self, stored: &[vision_policy::CameraSource]) -> vision_policy::CameraSource {
+        let (id, url) = (self.id.trim(), self.url.trim());
+        let known = stored
+            .iter()
+            .find(|camera| camera.id.eq_ignore_ascii_case(id))
+            .or_else(|| stored.iter().find(|camera| camera.url == url))
+            .or_else(|| {
+                stored
+                    .iter()
+                    .find(|camera| redact_source(&camera.url) == url)
+            });
+        let audio_url = self
+            .audio_url
+            .or_else(|| known.map(|camera| camera.audio_url.clone()))
+            .unwrap_or_default();
+        vision_policy::CameraSource {
+            id: self.id,
+            url: self.url,
+            audio_url,
+            listen_for_deliveries: self.listen_for_deliveries,
+        }
+    }
 }
 
 impl VisionConfigUpdateRequest {
@@ -510,6 +550,21 @@ impl VisionConfigUpdateRequest {
             s.vision_event_types = v;
             mark("vision_event_types");
         }
+        if let Some(v) = self.vision_listen_for_deliveries {
+            s.vision_listen_for_deliveries = v;
+            mark("vision_listen_for_deliveries");
+        }
+        if let Some(v) = self.vision_audio_url {
+            s.vision_audio_url = v.trim().to_string();
+            mark("vision_audio_url");
+        }
+        if let Some(v) = self.vision_extra_cameras {
+            s.vision_extra_cameras = v
+                .into_iter()
+                .map(|camera| camera.over(&s.vision_extra_cameras))
+                .collect();
+            mark("vision_extra_cameras");
+        }
         vision_policy::normalize_settings(s);
         touched
     }
@@ -520,6 +575,71 @@ pub(crate) async fn get_vision_config(
 ) -> Result<Json<Value>, Refusal> {
     let settings = load_settings(&state).await?;
     Ok(Json(vision_config_json(&settings)))
+}
+
+/// Every address `settings` holds a camera or its microphone at, with the setting it is in and, for
+/// an extra camera, its id and which of its two addresses it is.
+type Address<'a> = (&'static str, Option<(String, &'static str)>, &'a mut String);
+
+fn addresses(settings: &mut Settings) -> Vec<Address<'_>> {
+    let mut all = vec![
+        ("vision_camera_url", None, &mut settings.vision_camera_url),
+        ("vision_audio_url", None, &mut settings.vision_audio_url),
+    ];
+    for camera in &mut settings.vision_extra_cameras {
+        for (which, address) in [
+            ("url", &mut camera.url),
+            ("audio_url", &mut camera.audio_url),
+        ] {
+            let of = Some((camera.id.clone(), which));
+            all.push(("vision_extra_cameras", of, address));
+        }
+    }
+    all
+}
+
+/// Takes the login out of every camera's address, for a caller who may not have it.
+pub(crate) fn hide_camera_logins(settings: &mut Settings) {
+    for (_, _, address) in addresses(settings) {
+        *address = redact_source(address);
+    }
+}
+
+/// Keeps each camera's login when a form sends back the address it was shown without one: its own
+/// camera's, or the only login shown so when the camera was renamed. An address edited while its
+/// login was hidden is refused, since saving the stars would lose the login.
+pub(crate) fn keep_camera_logins(sent: &mut Settings, stored: &Settings) -> Result<(), Refusal> {
+    let mut stored = stored.clone();
+    let stored = addresses(&mut stored);
+    for (key, camera, address) in addresses(sent) {
+        if !hides_a_login(address) || stored.iter().any(|(_, _, known)| *known == address) {
+            continue;
+        }
+        let shown_so: Vec<_> = stored
+            .iter()
+            .filter(|(at, _, known)| *at == key && redact_source(known) == *address)
+            .collect();
+        let own = shown_so.iter().find(|(_, of, _)| *of == camera);
+        let only = shown_so
+            .first()
+            .filter(|first| shown_so.iter().all(|(_, _, known)| *known == first.2));
+        let Some((_, _, known)) = own.or(only) else {
+            tracing::info!(
+                kind = "camera_address_refused",
+                setting = key,
+                "a camera address was sent with its login still hidden"
+            );
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": "Enter the camera's full address, with its login instead of ***",
+                    "field": key,
+                })),
+            ));
+        };
+        *address = known.to_string();
+    }
+    Ok(())
 }
 
 fn vision_config_json(settings: &Settings) -> Value {
@@ -534,6 +654,22 @@ fn vision_config_json(settings: &Settings) -> Value {
         "vision_face_recognition_enabled": bus.face_detection_enabled,
         "vision_face_on_motion": bus.face_on_motion,
         "vision_event_types": bus.enabled_event_types,
+        "vision_listen_for_deliveries": settings.vision_listen_for_deliveries,
+        // Whether one is set, never the address: an RTSP URL carries the camera's password.
+        "vision_audio_url_set": !settings.vision_audio_url.trim().is_empty(),
+        // Addresses with any password taken out; an audio address only as whether one is set.
+        "vision_extra_cameras": settings
+            .vision_extra_cameras
+            .iter()
+            .map(|c| json!({
+                "id": c.id,
+                "url": redact_source(&c.url),
+                "audio_url_set": !c.audio_url.trim().is_empty(),
+                "listen_for_deliveries": c.listen_for_deliveries,
+                "live": registry().is_live(&c.id),
+            }))
+            .collect::<Vec<_>>(),
+        "ears": ear_status(),
         "min_event_interval_secs": bus.min_event_interval_secs,
         "classifier_confidence_threshold": bus.classifier_confidence_threshold,
         "face_detection_enabled": bus.face_detection_enabled,
@@ -556,8 +692,10 @@ pub(crate) async fn update_vision_config(
         )
     })?;
 
-    let mut settings = load_settings(&state).await?;
+    let stored = load_settings(&state).await?;
+    let mut settings = stored.clone();
     let touched = req.apply(&mut settings);
+    keep_camera_logins(&mut settings, &stored)?;
     if !touched.is_empty() {
         state
             .settings_repo
@@ -740,6 +878,7 @@ pub(crate) struct RegisterFromCameraRequest {
 /// people at the angle and in the light recognition will.
 pub(crate) async fn register_face_from_camera(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     body: Result<Json<RegisterFromCameraRequest>, JsonRejection>,
 ) -> Result<Json<Value>, Refusal> {
     let Json(req) = body.map_err(|e| {
@@ -749,6 +888,7 @@ pub(crate) async fn register_face_from_camera(
         )
     })?;
     let settings = require_camera_consent(&state).await?;
+    crate::member_access::require_manages(&state, &caller, &req.profile_id).await?;
     let face = crate::routes::face_service(&state)?;
 
     match state.profile_repo.get(&req.profile_id).await {

@@ -102,7 +102,10 @@ answer could start.
 After a reply that ends with a question, the loop listens again without the wake word (a follow-up
 turn). If nothing is heard within 10 s it goes back to waiting for the wake word. After any other
 reply it waits for the wake word straight away: a room keeps talking after a reply, and that talk is
-not for the pond. Each decision is a `voice_follow_up` trace line.
+not for the pond. When the chat model hears the recordings, a follow-up it may not have understood, or
+three in a row that led to no tool call, also bring the wake word back
+([the rule](../voice-pipeline-efficiency.md#when-the-chat-model-hears-the-room)). Each decision is a
+`voice_follow_up` trace line.
 
 Control phrases are matched against the whole utterance (`pond_voice::control::classify`):
 "bye", "goodbye", "dismissed", "go to sleep", "that's all", "never mind", "stop", "stop listening"

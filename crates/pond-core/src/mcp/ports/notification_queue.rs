@@ -6,7 +6,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::mcp::domain::notice_delivery::{DeliveryTotals, UnfetchedNotice};
+use crate::mcp::domain::notice_delivery::{DeliveryTotals, HeldNotice, UnfetchedNotice};
+use crate::mcp::domain::notification_history::NoticeReach;
 use crate::mcp::ports::notification::Notification;
 
 #[async_trait]
@@ -14,8 +15,18 @@ pub trait NotificationQueueRepository: Send + Sync {
     /// Persist a targeted notification as undelivered.
     async fn enqueue(&self, notification: Notification) -> Result<()>;
 
-    /// Undelivered notifications for a device, oldest first.
-    async fn list_undelivered(&self, device_id: &str) -> Result<Vec<Notification>>;
+    /// Undelivered notifications a device may read at `reach`, oldest first.
+    async fn list_undelivered(
+        &self,
+        device_id: &str,
+        reach: NoticeReach,
+    ) -> Result<Vec<Notification>>;
+
+    /// Whether this copy was addressed to `device_id` or its member, rather than being its copy of
+    /// a household notice. A queue that cannot tell answers `false`, which shows a guest less.
+    async fn is_addressed_to(&self, _id: &str, _device_id: &str) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Mark the given notification ids as delivered (stamps `delivered_at`).
     async fn mark_delivered(&self, ids: &[String]) -> Result<()>;
@@ -35,8 +46,9 @@ pub trait NotificationQueueRepository: Send + Sync {
         self.enqueue(notification).await
     }
 
-    /// Remove and return every held notification, oldest first.
-    async fn take_held(&self) -> Result<Vec<Notification>> {
+    /// Remove every held notification and return, oldest first, those their phone may still read:
+    /// a household notice held for a phone that is a guest's or nobody's by now is dropped.
+    async fn take_held(&self) -> Result<Vec<HeldNotice>> {
         Ok(Vec::new())
     }
 
@@ -66,7 +78,8 @@ pub trait NotificationQueueRepository: Send + Sync {
         Ok(())
     }
 
-    /// Copies queued for phones since `since` that no phone has fetched, oldest first.
+    /// Copies queued for phones since `since` that no phone has fetched, oldest first, without
+    /// those their phone may not read, which nobody would come for.
     async fn list_unfetched(&self, _since: DateTime<Utc>) -> Result<Vec<UnfetchedNotice>> {
         Ok(Vec::new())
     }

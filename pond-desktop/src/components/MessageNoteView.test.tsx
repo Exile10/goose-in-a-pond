@@ -4,7 +4,8 @@ import { api } from "../api/PondApiClient";
 import { ApiError } from "../api/types";
 import type { MessageNote } from "../api/types";
 import * as store from "../state/chatRunStore";
-import { NoteFromLine, ReceiptChips, SuggestionOffer } from "./MessageNoteView";
+import "../i18n";
+import { HeardLine, InterruptedLine, NoteFromLine, ReceiptChips, SuggestionOffer, VoiceNoteText } from "./MessageNoteView";
 
 vi.mock("../api/PondApiClient", () => ({ api: { answerOffer: vi.fn() } }));
 vi.mock("../state/chatRunStore", () => ({ openSession: vi.fn(), patchMessage: vi.fn(), sendTurn: vi.fn() }));
@@ -31,6 +32,28 @@ describe("the note views", () => {
     expect(screen.getByText("Set: call Sam")).toBeTruthy();
     expect(screen.getByText("Not set: 10 minutes")).toBeTruthy();
     expect(screen.getByText("No time was given")).toBeTruthy();
+  });
+
+  it("says a turn was interrupted, and whether Goose had answered", () => {
+    const { container, rerender } = render(<InterruptedLine note={{ interrupted: true }} answered />);
+    expect(container.textContent).toBe("Interrupted");
+    rerender(<InterruptedLine note={{ interrupted: true }} answered={false} />);
+    expect(container.textContent).toBe("Interrupted before Goose answered");
+    rerender(<InterruptedLine note={{}} answered />);
+    expect(container.innerHTML).toBe("");
+  });
+
+  it("shows what Goose made of a voice note, and nothing under one without words", () => {
+    const { container } = render(<HeardLine note={{ heard: { text: "how far is Ndenderu" } }} />);
+    expect(container.textContent).toBe("Goose heard: \u201Chow far is Ndenderu\u201D");
+    cleanup();
+    expect(render(<HeardLine note={{}} />).container.innerHTML).toBe("");
+  });
+
+  it("names a voice note, after what was typed with it", () => {
+    expect(render(<VoiceNoteText text="[Voice note]" />).container.textContent?.trim()).toBe("Voice note");
+    cleanup();
+    expect(render(<VoiceNoteText text={"About the roof\n[Voice note]"} />).container.textContent).toBe("About the roof Voice note");
   });
 
   it("shows nothing without a note", () => {

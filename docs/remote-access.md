@@ -265,7 +265,7 @@ take a valid bearer, a 4 KiB body and 20 requests a minute:
 | Route | Purpose |
 |---|---|
 | `GET /api/v1/remote-access/configuration` | `{enabled, controlUrl, state, lapsesAt, enableFrom}`; while off, `enableFrom` names where the household can turn it on (`["dashboard"]`), so the app can explain it once the phone is away |
-| `POST /api/v1/remote-access/enrollment` | enroll this phone's node (LAN peer only) |
+| `POST /api/v1/remote-access/enrollment` | enroll this phone's node (LAN peer only; the phone must be linked to the owner, unless one person lives there. `403` with `who_can_grant` otherwise) |
 | `POST /api/v1/remote-access/recovery`, `GET/POST/DELETE .../recovery/{id}` | request, poll, execute and cancel a recovery (LAN peer only) |
 
 `register_phone` records the device in `enrolled.json` before asking the helper, then
@@ -412,9 +412,9 @@ registered:
 | `going_down` | at the start of the graceful stop, waited on for at most 8 s | `reason`: `restart`, `update` or `shutdown` |
 
 Every report also carries the kernel boot id (`/proc/sys/kernel/random/boot_id`), the host's
-monotonic uptime, a per-process `run` id with a `sequence` counting attempts from one, the helper's
-`clockSynchronized`, and `network`: failed attempts before this one, process seconds and the node
-state. Nothing in it comes from the Pond's wall clock.
+monotonic uptime, a per-process `run` id with a `sequence` counting attempts from one,
+`clockSynchronized` (the kernel's answer, read by the Pond itself), and `network`: failed attempts
+before this one, process seconds and the node state. Nothing in it comes from the Pond's wall clock.
 
 *Unclean shutdown.* `<data_dir>/.pond_running` is written at start with the boot id and removed at
 the very end of the graceful stop (`pond-infra/src/host_run.rs`). Finding it at start means the

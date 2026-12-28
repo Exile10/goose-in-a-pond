@@ -12,7 +12,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Egress-gated, egress-traced send; this crate's own client can't use `traced_get`.
+/// Egress-gated, egress-traced send; this crate's own client can't use `traced_get`. Its URLs hold
+/// where the household is, so no error of this crate's carries one.
 pub(crate) async fn traced_send(
     builder: reqwest::RequestBuilder,
     url: &str,
@@ -25,7 +26,7 @@ pub(crate) async fn traced_send(
     let latency_ms = start.elapsed().as_millis() as u64;
     let status = result.as_ref().ok().map(|r| r.status().as_u16());
     pond_core::shared::services::egress::record_egress(url, "GET", status, latency_ms);
-    Ok(result?)
+    Ok(result.map_err(reqwest::Error::without_url)?)
 }
 
 // ── Current weather ──────────────────────────────────────────────────────────

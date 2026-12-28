@@ -208,40 +208,64 @@ pub async fn recover(
         Ok(checked) => checked,
         Err(error) => return failed("recover", error),
     };
-    match checked {
-        PinCheck::Accepted => {
-            tracing::warn!(
-                target: "giap::trace",
-                kind = "pairing_recovered_with_pin",
-                request = %body.request_id,
-                "a phone let itself in with the recovery PIN"
-            );
-            claim(
-                State(state),
-                Ok(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))),
-                Json(ClaimBody {
-                    request_id: body.request_id,
-                    claim_secret: body.claim_secret,
-                }),
-            )
-            .await
-        }
+    if let Some(refusal) = pin_refusal(checked, "pairing") {
+        return refusal;
+    }
+    tracing::warn!(
+        target: "giap::trace",
+        kind = "pairing_recovered_with_pin",
+        request = %body.request_id,
+        "a phone let itself in with the recovery PIN"
+    );
+    claim(
+        State(state),
+        Ok(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))),
+        Json(ClaimBody {
+            request_id: body.request_id,
+            claim_secret: body.claim_secret,
+        }),
+    )
+    .await
+}
+
+/// The answer to a recovery PIN that was not taken, or `None` for one that was. One shape for
+/// everything the PIN opens, since all of it spends the same tries; `used_for` is for the log.
+pub(crate) fn pin_refusal(checked: PinCheck, used_for: &'static str) -> Option<Response> {
+    let (reason, response) = match checked {
+        PinCheck::Accepted => return None,
         PinCheck::Wrong { tries_left } => (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "wrong_pin", "tries_left": tries_left})),
-        )
-            .into_response(),
+            "wrong_pin",
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "wrong_pin", "tries_left": tries_left})),
+            )
+                .into_response(),
+        ),
         PinCheck::LockedFor(wait) => {
             let secs = wait.num_seconds().max(1);
             (
-                StatusCode::TOO_MANY_REQUESTS,
-                [(axum::http::header::RETRY_AFTER, secs.to_string())],
-                Json(json!({"error": "pin_cooling", "retry_after_secs": secs})),
+                "pin_cooling",
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(axum::http::header::RETRY_AFTER, secs.to_string())],
+                    Json(json!({"error": "pin_cooling", "retry_after_secs": secs})),
+                )
+                    .into_response(),
             )
-                .into_response()
         }
-        PinCheck::NoPin => refuse(StatusCode::CONFLICT, "no_recovery_pin"),
-    }
+        PinCheck::NoPin => (
+            "no_recovery_pin",
+            refuse(StatusCode::CONFLICT, "no_recovery_pin"),
+        ),
+    };
+    tracing::info!(
+        target: "giap::trace",
+        kind = "recovery_pin_refused",
+        reason,
+        used_for,
+        "a recovery PIN was not taken"
+    );
+    Some(response)
 }
 
 /// `GET /pairing/lock`: the lock as any paired member may see it, and whether the caller may
@@ -358,11 +382,16 @@ pub struct RecoverPinWithCardBody {
 }
 
 /// `POST /pairing/recovery-pin/recover`: reset a forgotten passcode using the giap.sh admin card.
+/// A guest's device is refused before the card is read, so it spends no try; everyone else who may
+/// offer it is in [`may_offer_the_card`](crate::pond_admin::may_offer_the_card).
 pub async fn recover_pin_with_admin_card(
     State(state): State<Arc<AppState>>,
     principal: Option<Extension<Principal>>,
     Json(body): Json<RecoverPinWithCardBody>,
 ) -> Response {
+    if let Err(refusal) = crate::pond_admin::may_offer_the_card(&state, principal.as_ref()).await {
+        return refusal;
+    }
     if !pin_is_acceptable(&body.pin) {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, "pin_invalid");
     }

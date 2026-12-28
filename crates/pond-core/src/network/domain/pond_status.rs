@@ -6,13 +6,18 @@
 //! clock and works out the rest. This module decides what is sent and when; the transport is the
 //! [`PondStatusReporter`](crate::network::ports::pond_status_reporter::PondStatusReporter) port.
 //!
-//! Nothing here reads the Pond's wall clock. A Jetson's clock restarts after a power cut at the
-//! last time it saved and lags until its time server answers, so every duration is either the
-//! coordinator's (from its receive times) or the host's monotonic uptime.
+//! No report and no duration comes from the Pond's wall clock. A Jetson's clock restarts after a
+//! power cut at the last time it saved and lags until its time server answers, so every duration is
+//! either the coordinator's (from its receive times) or the host's monotonic uptime. The clock says
+//! one thing only, and only once it is synchronised: when a power cut the coordinator did not time
+//! ended ([`HostReading::came_up_at`]).
 
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::shared::domain::reliability::CutTimes;
 
 /// How often a running Pond reports. The coordinator's `HeartbeatInterval`
 /// (`native/pondnet/enrollment/status.go`) must match: it calls a Pond unreachable after two
@@ -156,7 +161,7 @@ pub struct StatusReport {
     pub sequence: u64,
     /// The host's monotonic uptime; at least the process's own where the host's is unknown.
     pub uptime_seconds: u64,
-    /// Whether the host's clock was synchronised to a time source, where the helper can tell.
+    /// Whether the host's clock was synchronised to a time source, where the host can tell.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clock_synchronized: Option<bool>,
     /// What the Pond knows about its connection.
@@ -199,10 +204,29 @@ pub struct HostReading {
     pub uptime_seconds: Option<u64>,
     /// How long this Pond process has run.
     pub process_seconds: u64,
-    /// Whether the clock is synchronised, where the helper can tell.
+    /// Whether the clock is synchronised, where the host can tell. Read before `clock`, so a clock
+    /// that is put right between the two is never taken for a synchronised wrong one.
     pub clock_synchronized: Option<bool>,
+    /// The host's wall clock.
+    pub clock: DateTime<Utc>,
     /// The remote-access node's state.
     pub node_state: String,
+}
+
+impl HostReading {
+    /// How long the host has been up; at least the process's own run where the host's is unknown.
+    fn up_seconds(&self) -> u64 {
+        self.uptime_seconds.unwrap_or(0).max(self.process_seconds)
+    }
+
+    /// When the host came up, or `None` while its clock is not known to be right.
+    pub fn came_up_at(&self) -> Option<DateTime<Utc>> {
+        if self.clock_synchronized != Some(true) {
+            return None;
+        }
+        let up = TimeDelta::try_seconds(i64::try_from(self.up_seconds()).ok()?)?;
+        self.clock.checked_sub_signed(up)
+    }
 }
 
 /// The coordinator's answer to a report: what it now believes about the Pond.
@@ -214,6 +238,23 @@ pub struct CoordinatorView {
     /// The most recent outage that has ended, as the coordinator timed it.
     #[serde(default)]
     pub last_outage: Option<Outage>,
+}
+
+impl CoordinatorView {
+    /// The times of its most recent outage, when it calls that one a power loss.
+    pub fn power_cut(&self) -> Option<CutTimes> {
+        self.last_outage
+            .as_ref()
+            .filter(|outage| outage.cause == "power_loss")
+            .and_then(Outage::times)
+    }
+
+    /// Whether it calls its most recent outage a stop somebody meant.
+    pub fn was_planned(&self) -> bool {
+        self.last_outage
+            .as_ref()
+            .is_some_and(|outage| outage.cause == "planned")
+    }
 }
 
 /// One outage as the coordinator timed it, in its own Unix seconds.
@@ -229,10 +270,13 @@ pub struct Outage {
 }
 
 impl Outage {
-    /// How long it lasted, or `None` for a span that makes no sense.
-    pub fn duration(&self) -> Option<Duration> {
+    /// When it ended and how long it lasted, or `None` for a span that makes no sense.
+    pub fn times(&self) -> Option<CutTimes> {
         let seconds = self.ended_at.checked_sub(self.started_at)?;
-        (seconds >= 0).then(|| Duration::from_secs(seconds as u64))
+        Some(CutTimes {
+            ended_at: DateTime::from_timestamp(self.ended_at, 0)?,
+            lasted: Duration::from_secs(u64::try_from(seconds).ok()?),
+        })
     }
 }
 
@@ -248,8 +292,8 @@ pub enum Due {
 /// The power-loss notice, once it is decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerNotice {
-    /// Announce that the Pond lost power, with how long it was off when that is known.
-    Announce { off_for: Option<Duration> },
+    /// Announce that the Pond lost power, with the coordinator's times when it gave them.
+    Announce { timed: Option<CutTimes> },
 }
 
 /// Which of the coordinator's network-loss outages the household has been told about this run.
@@ -263,9 +307,9 @@ pub struct InternetCuts {
 }
 
 impl InternetCuts {
-    /// How long the cut lasted, when `answer` reports a network loss this run has not seen and it
+    /// The cut's times, when `answer` reports a network loss this run has not seen and it
     /// was at least [`INTERNET_NOTICE_FLOOR`] long.
-    pub fn newly_ended(&mut self, answer: &CoordinatorView) -> Option<Duration> {
+    pub fn newly_ended(&mut self, answer: &CoordinatorView) -> Option<CutTimes> {
         let outage = answer.last_outage.as_ref();
         let key = outage.map(|o| (o.started_at, o.ended_at));
         let first = !std::mem::replace(&mut self.primed, true);
@@ -276,8 +320,8 @@ impl InternetCuts {
         self.known = key;
         outage
             .filter(|o| o.cause == "network_loss")
-            .and_then(Outage::duration)
-            .filter(|lasted| *lasted >= INTERNET_NOTICE_FLOOR)
+            .and_then(Outage::times)
+            .filter(|cut| cut.lasted >= INTERNET_NOTICE_FLOOR)
     }
 }
 
@@ -365,8 +409,8 @@ impl ReportSchedule {
     }
 
     /// Whether the power-loss notice is ready at `now`, given the coordinator's answer to the
-    /// `booted` report when it has arrived. Ready once: with the coordinator's duration when its
-    /// answer names a power loss; without one when it names something else, when there is no
+    /// `booted` report when it has arrived. Ready once: with the coordinator's times when its
+    /// answer names a power loss; without them when it names something else, when there is no
     /// coordinator to ask, or when [`NOTICE_WAIT`] has passed without an answer.
     pub fn power_notice(
         &mut self,
@@ -377,27 +421,18 @@ impl ReportSchedule {
         if self.notice_settled {
             return None;
         }
-        let off_for = match answer {
+        let timed = match answer {
             // It heard the stop announced: a restart killed before it wrote its marker.
-            Some(view)
-                if view
-                    .last_outage
-                    .as_ref()
-                    .is_some_and(|outage| outage.cause == "planned") =>
-            {
+            Some(view) if view.was_planned() => {
                 self.notice_settled = true;
                 return None;
             }
-            Some(view) => view
-                .last_outage
-                .as_ref()
-                .filter(|outage| outage.cause == "power_loss")
-                .and_then(Outage::duration),
+            Some(view) => view.power_cut(),
             None if !reporting || now.duration_since(self.started) >= NOTICE_WAIT => None,
             None => return None,
         };
         self.notice_settled = true;
-        Some(PowerNotice::Announce { off_for })
+        Some(PowerNotice::Announce { timed })
     }
 }
 
@@ -421,10 +456,7 @@ pub fn report(
         boot_id: reading.boot_id.clone(),
         run: run.to_string(),
         sequence,
-        uptime_seconds: reading
-            .uptime_seconds
-            .unwrap_or(0)
-            .max(reading.process_seconds),
+        uptime_seconds: reading.up_seconds(),
         clock_synchronized: reading.clock_synchronized,
         network: NetworkFacts {
             failed_attempts,
@@ -453,6 +485,7 @@ mod tests {
             uptime_seconds: Some(500),
             process_seconds: 40,
             clock_synchronized: Some(false),
+            clock: "2026-12-24T07:20:00Z".parse().unwrap(),
             node_state: "Running".into(),
         }
     }
@@ -490,6 +523,27 @@ mod tests {
         ] {
             assert_eq!(boot_id(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_host_says_when_it_came_up_only_by_a_synchronised_clock() {
+        let mut host = reading();
+        for unsure in [Some(false), None] {
+            host.clock_synchronized = unsure;
+            assert_eq!(host.came_up_at(), None);
+        }
+        host.clock_synchronized = Some(true);
+        assert_eq!(
+            host.came_up_at(),
+            Some(host.clock - Duration::from_secs(500)),
+            "when the host came up, not when it was asked"
+        );
+        host.uptime_seconds = None;
+        assert_eq!(
+            host.came_up_at(),
+            Some(host.clock - Duration::from_secs(40)),
+            "the process's own run where the host's uptime is unknown"
+        );
     }
 
     #[test]
@@ -576,7 +630,10 @@ mod tests {
         assert_eq!(
             schedule.power_notice(true, Some(&answer), start),
             Some(PowerNotice::Announce {
-                off_for: Some(Duration::from_secs(90 * 60))
+                timed: Some(CutTimes {
+                    ended_at: DateTime::from_timestamp(1_000 + 90 * 60, 0).unwrap(),
+                    lasted: Duration::from_secs(90 * 60),
+                })
             })
         );
         assert_eq!(
@@ -598,19 +655,19 @@ mod tests {
         );
         assert_eq!(
             waited.power_notice(true, None, start + NOTICE_WAIT),
-            Some(PowerNotice::Announce { off_for: None })
+            Some(PowerNotice::Announce { timed: None })
         );
 
         let mut no_coordinator = ReportSchedule::new(lost, start);
         assert_eq!(
             no_coordinator.power_notice(false, None, start),
-            Some(PowerNotice::Announce { off_for: None })
+            Some(PowerNotice::Announce { timed: None })
         );
 
         let mut disagrees = ReportSchedule::new(lost, start);
         assert_eq!(
             disagrees.power_notice(true, Some(&view("unknown", 1, 2)), start),
-            Some(PowerNotice::Announce { off_for: None }),
+            Some(PowerNotice::Announce { timed: None }),
             "the coordinator's duration is used only for the outage it calls a power loss"
         );
 
@@ -705,15 +762,18 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            back.last_outage.unwrap().duration(),
-            Some(Duration::from_secs(5400))
+            back.last_outage.unwrap().times(),
+            Some(CutTimes {
+                ended_at: DateTime::from_timestamp(5500, 0).unwrap(),
+                lasted: Duration::from_secs(5400),
+            })
         );
         let backwards = Outage {
             cause: "unknown".into(),
             started_at: 10,
             ended_at: 5,
         };
-        assert_eq!(backwards.duration(), None);
+        assert_eq!(backwards.times(), None);
     }
 
     fn answer(cause: &str, started_at: i64, ended_at: i64) -> CoordinatorView {
@@ -738,7 +798,10 @@ mod tests {
         assert_eq!(cuts.newly_ended(&answer("network_loss", 100, 4_000)), None);
         assert_eq!(
             cuts.newly_ended(&answer("network_loss", 10_000, 10_600)),
-            Some(Duration::from_secs(600))
+            Some(CutTimes {
+                ended_at: DateTime::from_timestamp(10_600, 0).unwrap(),
+                lasted: Duration::from_secs(600),
+            })
         );
         assert_eq!(
             cuts.newly_ended(&answer("network_loss", 10_000, 10_600)),

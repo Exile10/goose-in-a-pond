@@ -336,6 +336,13 @@ pub fn groups_denied_to_guests() -> &'static [&'static str] {
     ]
 }
 
+/// Groups a turn sent from a visitor's device is never given (`AgentRequest::from_visitor`): what
+/// the cameras see and when the house was empty are the household's. A guest with a profile is a
+/// known speaker, so [`groups_denied_to_guests`] does not reach their turns; this does.
+pub fn groups_denied_to_visitors() -> &'static [&'static str] {
+    &["giap-vision", "giap-sensors"]
+}
+
 /// Tools a long task's helper may hold from groups no subagent holds whole. Each reads the house
 /// and changes nothing: it shows no camera picture, sends nothing, and schedules or switches nothing.
 pub const HOUSEHOLD_READ_TOOLS: &[&str] = &[

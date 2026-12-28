@@ -16,6 +16,7 @@ import { SuggestionQueue } from "../primitives/SuggestionQueue";
 import { WeatherWidget } from "../primitives/WeatherWidget";
 import { HomeAlerts } from "./HomeAlerts";
 import { HomeComposer } from "./HomeComposer";
+import { useMainMember } from "../../household/memberPictures";
 import { HomeStatusBar } from "./HomeStatusBar";
 import { HomeControlsCard } from "./widgets/HomeControlsCard";
 import { MediaCard } from "./widgets/MediaCard";
@@ -23,8 +24,10 @@ import { RemoteAccessCard } from "./widgets/RemoteAccessCard";
 import { TonightCard } from "./widgets/TonightCard";
 import { WidgetTrack } from "./widgets/WidgetTrack";
 import { AddWidgetButton, WidgetFrame } from "./widgets/WidgetFrame";
+import { keptLine, useViewer } from "../../hooks/useViewer";
+import i18n from "../../i18n";
 import { useHomeData } from "../state/hubDataStore";
-import { homeLine } from "../state/homeLine";
+import { homeLine, toName } from "../state/homeLine";
 import { greetingForHour, useNow } from "../state/useNow";
 import {
   CARDS,
@@ -54,14 +57,18 @@ export interface DashboardGridProps {
   onTalk: () => void;
   /** The chat session the suggestions belong to. Null before one is opened. */
   sessionId: string | null;
+  /** The suggestion a notice asked for, to open first among those waiting. */
+  askedProposalId?: string | null;
   /** Asks the pond and goes where the answer appears; without it the offers fold away. */
   onAsk?: (prompt: string) => void;
   /** The density of the idea cards: the panel's touch sizes, or the desktop's. */
   variant?: Variant;
 }
 
-export function DashboardGrid({ onNavigate, onTalk, sessionId, onAsk, variant = "hub" }: DashboardGridProps): ReactElement {
+export function DashboardGrid({ onNavigate, onTalk, sessionId, askedProposalId, onAsk, variant = "hub" }: DashboardGridProps): ReactElement {
   const home = useHomeData();
+  const { member } = useMainMember();
+  const { viewer } = useViewer();
   const now = useNow();
   const layout = useDashboardLayout();
 
@@ -89,7 +96,7 @@ export function DashboardGrid({ onNavigate, onTalk, sessionId, onAsk, variant = 
   // homeLine falls back to the weather, which is zeroed when off (", 0° out."); greet instead.
   const quietLine =
     devices.length === 0 && !home.weatherEnabled
-      ? `${greetingForHour(now.getHours())}, ${home.user}.`
+      ? `${greetingForHour(now.getHours())}${toName(home.user)}.`
       : homeLine({ user: home.user, devices, weather: home.weather, now });
 
   function renderCard(card: PlacedCard): ReactNode {
@@ -166,6 +173,9 @@ export function DashboardGrid({ onNavigate, onTalk, sessionId, onAsk, variant = 
         temp={home.weatherEnabled ? home.weather.temp : null}
         hideTemp={weatherPlaced}
         userName={home.user}
+        nameKept={viewer ? keptLine(viewer, "nameNotShown") : i18n.t("viewer.checking")}
+        // A visitor is not this person, so their face would say someone else is signed in.
+        member={viewer && !viewer.visitor ? member : null}
         subtitle={quietLine}
       />
 
@@ -212,7 +222,7 @@ export function DashboardGrid({ onNavigate, onTalk, sessionId, onAsk, variant = 
             In flow under the column it is none of those things, at any height,
             and the failure mode it had is not expressible any more. */}
         <div className="dash__aside">
-          <SuggestionQueue sessionId={sessionId} onAsk={onAsk} />
+          <SuggestionQueue sessionId={sessionId} onAsk={onAsk} askedId={askedProposalId} />
           <div className="dash__dock">
             <button type="button" className="dash__voice" aria-label="Talk to Goose" onClick={onTalk}>
               {/* micEl, not HP_PATHS.mic: that entry is a compound sentinel

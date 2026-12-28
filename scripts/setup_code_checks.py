@@ -15,8 +15,9 @@
            names a documented state for each setup radio
   connections
            GET /connections and GET /setup/status answer the claimant's token with every documented
-           key, never a caller without one; the claimant may change the network. Nothing is scanned,
-           joined or forgotten: the scratch pond drives this host's real Wi-Fi
+           key, never a caller without one; once setup is over, only a member's phone may change the
+           network. Nothing is scanned, joined or forgotten: the scratch pond drives this host's
+           real Wi-Fi
   camera-stream
            the camera image and stream GETs take the claimant's token percent-encoded in `?token=`,
            as an `<img>` must send it; the camera catalog and the device list refuse it there and
@@ -230,8 +231,11 @@ def connections():
         check("ethernet is a list", isinstance(body.get("ethernet"), list), text[:300])
         check("bluetooth.state is a documented state",
               (body.get("bluetooth") or {}).get("state") in BLE_STATES, text[:300])
-        check("the claimant may change the network",
-              body.get("can_change") == {"allowed": True, "reason": None}, text[:300])
+        # Setup is over here and nobody is linked to this phone, so having claimed counts for nothing.
+        change = body.get("can_change") or {}
+        check("a claimant no member is linked to may not change the network once setup is over",
+              change.get("allowed") is False and "household member" in (change.get("reason") or ""),
+              json.dumps(change))
         print("        wifi %s, %d wired" % (state, len(body.get("ethernet") or [])))
     code, _, text, body = request("GET", "/setup/status", None, bearer)
     check("GET /setup/status answers the claimant's token", code == 200, "%s %s" % (code, text[:200]))

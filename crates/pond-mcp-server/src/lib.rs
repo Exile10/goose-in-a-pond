@@ -1,9 +1,11 @@
 // ── Modular MCP servers ─────────────────────────────────────────────────────
+mod asker;
 pub mod audio;
 pub mod context;
 pub mod device;
 pub mod device_control;
 pub mod dispatcher;
+mod guest_devices;
 pub mod interview;
 pub mod knowledge;
 pub mod long_task;
@@ -231,8 +233,8 @@ pub use knowledge::{clean_query_for_search, KnowledgeMcpServer};
 pub use memory::MemoryMcpServer;
 pub use orchestrator::OrchestratorMcpServer;
 pub use schedule::{
-    init_schedule_deps, spawn_schedule_server, try_upcoming_schedules_context,
-    upcoming_schedules_context, ScheduleMcpServer,
+    init_schedule_deps, install_scheduler, spawn_schedule_server, try_upcoming_schedules_context,
+    upcoming_schedules_context, ScheduleMcpServer, ScheduleReader,
 };
 pub use sensors::SensorsMcpServer;
 pub use system::SystemMcpServer;

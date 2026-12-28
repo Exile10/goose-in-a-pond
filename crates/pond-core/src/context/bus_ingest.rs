@@ -10,12 +10,7 @@ use crate::context::ingest::{IngestOutcome, IngestPipeline};
 use crate::context::ports::ContextRepository;
 use crate::context::producer::BusProducer;
 use crate::shared::ports::event_bus::BusEvent;
-use crate::user_data::domain::profile::ProfileScope;
 use crate::user_data::domain::settings::Settings;
-
-/// Scope for enumerating sources; each source supplies its own `profile_id` to its items.
-/// A constant, not an argument: a session's `Guest` scope would stop the pond recording.
-pub const INGEST_SCOPE: ProfileScope = ProfileScope::Household;
 
 /// What one bus event did.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -70,7 +65,7 @@ impl BusIngest {
 
         let sources = self
             .repo
-            .list_sources(&INGEST_SCOPE)
+            .sources_to_feed()
             .await
             .map_err(AbsorbError::SourcesUnreadable)?;
 
@@ -297,12 +292,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(repo.all_items().len(), 2);
-    }
-
-    /// A narrower scope silently empties the corpus; a wrong `Owner` misattributes.
-    #[test]
-    fn the_enumeration_scope_is_the_households() {
-        assert_eq!(INGEST_SCOPE, ProfileScope::Household);
-        assert_ne!(INGEST_SCOPE, ProfileScope::Guest);
     }
 }

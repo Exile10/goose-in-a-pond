@@ -53,6 +53,9 @@ struct PersistedTask {
     /// about twice.
     #[serde(default)]
     asked_through: Option<chrono::DateTime<Utc>>,
+    /// The member who made it; absent in files from before it was kept.
+    #[serde(default)]
+    made_by: Option<String>,
 }
 
 fn default_timezone() -> String {
@@ -514,6 +517,7 @@ impl CronSchedulerAdapter {
             last_run: entry.last_run,
             next_run,
             created_at: entry.persisted.created_at.unwrap_or_else(Utc::now),
+            made_by: entry.persisted.made_by.clone(),
         }
     }
 }
@@ -904,6 +908,7 @@ impl SchedulerPort for CronSchedulerAdapter {
             ask_if_missed: req.ask_if_missed,
             missed_run: None,
             asked_through: None,
+            made_by: req.made_by.clone(),
         };
 
         // Held from registration to insert, so an occurrence due at once finds its entry.
@@ -940,6 +945,7 @@ impl SchedulerPort for CronSchedulerAdapter {
             paused: false,
             currently_running: false,
             created_at: record.created_at.unwrap(),
+            made_by: req.made_by,
         };
 
         guard.insert(
@@ -1303,6 +1309,7 @@ mod tests {
             kind: TaskKind::AgentPrompt {
                 prompt: "Hello".to_string(),
             },
+            made_by: None,
         }
     }
 
@@ -2555,6 +2562,7 @@ mod tests {
                 actions,
                 cooldown_secs: 60,
             }),
+            made_by: None,
         }
     }
 
@@ -2600,7 +2608,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_routine_without_actions_or_with_the_assistant_is_refused() {
+    async fn a_routine_without_actions_with_the_assistant_or_with_a_blank_notice_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let sched = make_scheduler(tmp.path()).await;
         sched
@@ -2614,6 +2622,13 @@ mod tests {
                 lights_on(),
                 TriggerAction::AgentPrompt {
                     prompt: "say good morning".into(),
+                },
+            ],
+            vec![
+                lights_on(),
+                TriggerAction::Notify {
+                    title: String::new(),
+                    body: String::new(),
                 },
             ],
         ] {
@@ -2862,6 +2877,7 @@ mod tests {
                 ask_if_missed: false,
                 missed_run: None,
                 asked_through: None,
+                made_by: None,
             })
             .collect()
     }
@@ -3089,6 +3105,43 @@ mod tests {
             },
             ..create_req(id, "0 0 20 * * *")
         }
+    }
+
+    #[tokio::test]
+    async fn who_made_a_schedule_survives_a_restart_and_older_ones_have_nobody() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sched = make_scheduler(tmp.path()).await;
+        sched
+            .create_task(CreateScheduleRequest {
+                made_by: Some("grace".into()),
+                ..create_req("hers", "0 0 7 * * *")
+            })
+            .await
+            .unwrap();
+        sched
+            .create_task(create_req("old", "0 0 8 * * *"))
+            .await
+            .unwrap();
+        drop(sched);
+
+        // As a file from before the maker was kept: the field is not there at all.
+        let path = tmp.path().join("schedules.json");
+        let mut records: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for record in &mut records {
+            if record["id"] == "old" {
+                record.as_object_mut().unwrap().remove("made_by").unwrap();
+            }
+        }
+        std::fs::write(&path, serde_json::to_vec(&records).unwrap()).unwrap();
+
+        let tasks = make_scheduler(tmp.path()).await.list_tasks().await.unwrap();
+        let made_by = |id: &str| {
+            let task = tasks.iter().find(|t| t.id == id).expect("it was kept");
+            task.made_by.clone()
+        };
+        assert_eq!(made_by("hers").as_deref(), Some("grace"));
+        assert_eq!(made_by("old"), None);
     }
 
     #[tokio::test]

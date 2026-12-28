@@ -54,6 +54,33 @@ fn key_of(run: &NextRun<'_>) -> Option<String> {
 }
 
 #[test]
+fn a_guests_task_holds_no_camera_event_and_no_sensor_history() {
+    let worker = roles::worker_role().unwrap();
+    let tools_of = |for_a_guest: bool| {
+        let scope = ProfileScope::Owner("ada".to_string());
+        let request = crate::shared::domain::orchestration::TaskRequest {
+            role: worker.name().to_string(),
+            instructions: "say how the house was this week".to_string(),
+            inputs: serde_json::json!({}),
+            background: false,
+        };
+        let spec = long_task_authority("s1", scope, for_a_guest)
+            .delegate(&worker, request)
+            .unwrap();
+        [
+            "giap-sensors__list_sensors",
+            "giap-vision__get_recent_camera_events",
+            "giap-weather__get_current_weather",
+            "giap-device__list_registered_devices",
+        ]
+        .map(|tool| spec.grants_tool(tool))
+    };
+
+    assert_eq!(tools_of(false), [true, true, true, true]);
+    assert_eq!(tools_of(true), [false, false, true, true]);
+}
+
+#[test]
 fn a_new_task_is_planned_first() {
     let task = task_in(LongTaskState::Planning, None);
     assert_eq!(
@@ -239,13 +266,25 @@ fn a_worker_sees_its_inputs_and_its_dependencies_output_and_nothing_else() {
         summary("from-a", Some("a"), "Quotes"),
         summary("from-z", Some("z"), "Unrelated"),
     ];
-    let brief = worker_brief(&task, &b, &artifacts, &HashMap::new(), t(10));
+    let brief = worker_brief(&task, &b, &artifacts, &HashMap::new(), t(10), "UTC");
     assert!(brief.contains("compare the two quotes"));
     assert!(brief.contains("names the cheaper bus company"));
     assert!(brief.contains("given") && brief.contains("from-a"));
     assert!(
         !brief.contains("from-z"),
         "a step is shown only what it was given, or its window fills with other steps' work"
+    );
+}
+
+#[test]
+fn a_run_is_told_the_time_on_the_homes_clock() {
+    let task = task_in(LongTaskState::Running, None);
+    let b = step("b", 0, &[], StepState::Running, 1);
+    let late: DateTime<Utc> = "2026-12-22T23:08:00Z".parse().unwrap();
+    let brief = worker_brief(&task, &b, &[], &HashMap::new(), late, "Africa/Nairobi");
+    assert!(
+        brief.starts_with("Today is Wednesday 23 December 2026. The time at home is 02:08.\n"),
+        "a run repeats this to the person: {brief}"
     );
 }
 
@@ -264,6 +303,7 @@ fn the_planner_is_told_what_failed_and_why() {
         &PlanReason::Blocked(Vec::new()),
         None,
         t(10),
+        "UTC",
     );
     assert!(brief.contains("a done"));
     assert!(brief.contains("the page would not load"));
@@ -283,9 +323,10 @@ fn only_a_research_task_is_briefed_to_search_and_cite() {
             &PlanReason::Blocked(Vec::new()),
             None,
             t(10),
+            "UTC",
         )
     };
-    let work = |task: &LongTask| worker_brief(task, &step_b, &[], &HashMap::new(), t(10));
+    let work = |task: &LongTask| worker_brief(task, &step_b, &[], &HashMap::new(), t(10), "UTC");
 
     assert!(plan(&research).contains("This is research"));
     assert!(
@@ -312,9 +353,10 @@ fn the_brief_sizes_the_answer_by_the_members_choice_or_asks_the_planner_to() {
             .with_answer(answer)
     };
     let step_b = step("b", 0, &[], StepState::Pending, 0);
-    let plan =
-        |task: &LongTask| planner_brief(task, &[], &[], &[], &PlanReason::Fresh, None, t(10));
-    let work = |task: &LongTask| worker_brief(task, &step_b, &[], &HashMap::new(), t(10));
+    let plan = |task: &LongTask| {
+        planner_brief(task, &[], &[], &[], &PlanReason::Fresh, None, t(10), "UTC")
+    };
+    let work = |task: &LongTask| worker_brief(task, &step_b, &[], &HashMap::new(), t(10), "UTC");
 
     let short = research(AnswerShape::Short);
     assert!(plan(&short).contains("wants a short answer"));
@@ -465,7 +507,7 @@ fn small_inputs_are_put_in_the_brief_and_large_ones_stay_pull_only() {
         "from-a".to_string(),
         "Bus A: 1,200 KES. Bus B: 950 KES.".to_string(),
     )]);
-    let brief = worker_brief(&task, &b, &artifacts, &bodies, t(10));
+    let brief = worker_brief(&task, &b, &artifacts, &bodies, t(10), "UTC");
     assert!(brief.contains("already read for you"), "{brief}");
     assert!(brief.contains("Bus B: 950 KES."), "{brief}");
     let listed = brief.split("Other artifacts you may read:").nth(1).unwrap();
@@ -500,7 +542,8 @@ fn a_retry_sees_what_its_last_try_saved_and_gets_more_turns_after_running_out() 
         vec!["from-b-try-1".to_string()]
     );
     assert!(
-        worker_brief(&task, &retry, &artifacts, &HashMap::new(), t(10)).contains("from-b-try-1")
+        worker_brief(&task, &retry, &artifacts, &HashMap::new(), t(10), "UTC")
+            .contains("from-b-try-1")
     );
     assert!(
         !worker_brief(
@@ -508,7 +551,8 @@ fn a_retry_sees_what_its_last_try_saved_and_gets_more_turns_after_running_out() 
             &step("b", 1, &["a"], StepState::Pending, 0),
             &artifacts,
             &HashMap::new(),
-            t(10)
+            t(10),
+            "UTC",
         )
         .contains("from-b-try-1"),
         "a first try is not shown work it has not done"
@@ -625,6 +669,11 @@ fn the_brief_carries_what_was_said_before_the_ask_to_the_planner_and_every_step(
     );
     assert_eq!(conversation_brief(&[]), None);
     assert_eq!(conversation_brief(&[(Role::User, " ")]), None);
+    assert_eq!(
+        conversation_brief(&[(Role::User, "[spoken]"), (Role::User, "[Voice note]")]),
+        None,
+        "a recording says nothing a brief can carry"
+    );
 
     let long = "x".repeat(BRIEF_CHARS);
     let many = [(Role::User, "first, dropped"), (Role::User, long.as_str())];
@@ -636,7 +685,16 @@ fn the_brief_carries_what_was_said_before_the_ask_to_the_planner_and_every_step(
     assert!(kept.chars().count() <= BRIEF_CHARS + 40, "{}", kept.len());
 
     let task = task_in(LongTaskState::Running, None);
-    let plan = planner_brief(&task, &[], &[], &[], &PlanReason::Fresh, Some(&text), t(10));
+    let plan = planner_brief(
+        &task,
+        &[],
+        &[],
+        &[],
+        &PlanReason::Fresh,
+        Some(&text),
+        t(10),
+        "UTC",
+    );
     assert!(plan.contains("lactose intolerant"), "{plan}");
 
     let mut brief = summary("brief-1", None, BRIEF_TITLE);
@@ -653,7 +711,9 @@ fn the_brief_carries_what_was_said_before_the_ask_to_the_planner_and_every_step(
         "every step is given the brief"
     );
     let bodies = HashMap::from([("brief-1".to_string(), text.clone())]);
-    assert!(worker_brief(&task, &b, &artifacts, &bodies, t(10)).contains("lactose intolerant"));
+    assert!(
+        worker_brief(&task, &b, &artifacts, &bodies, t(10), "UTC").contains("lactose intolerant")
+    );
 
     assert_eq!(clip_brief("  "), None);
     assert_eq!(
@@ -936,8 +996,8 @@ fn a_step_answering_after_the_time_is_up_is_told_so_and_given_everything() {
         step("answer", 1, &[], StepState::Pending, 0),
     ];
     let artifacts = [summary("art-a", Some("a"), "Findings")];
-    let on_time = worker_brief(&task, &steps[1], &artifacts, &HashMap::new(), t(50));
-    let late = worker_brief(&task, &steps[1], &artifacts, &HashMap::new(), t(101));
+    let on_time = worker_brief(&task, &steps[1], &artifacts, &HashMap::new(), t(50), "UTC");
+    let late = worker_brief(&task, &steps[1], &artifacts, &HashMap::new(), t(101), "UTC");
     assert!(!on_time.contains("time is up"));
     assert!(late.contains("The task's time is up"), "{late}");
     assert!(late.contains("art-a"), "everything saved is given: {late}");
@@ -1001,7 +1061,7 @@ fn a_task_already_out_of_time_or_finished_keeps_its_deadline() {
 fn a_research_step_reads_deep_and_a_refused_read_costs_it_nothing() {
     let research = task_in(LongTaskState::Running, None).with_kind(LongTaskKind::Research);
     let step_b = step("b", 0, &[], StepState::Pending, 0);
-    let brief = worker_brief(&research, &step_b, &[], &HashMap::new(), t(10));
+    let brief = worker_brief(&research, &step_b, &[], &HashMap::new(), t(10), "UTC");
     assert!(brief.contains("Go deep"), "{brief}");
     assert!(brief.contains("costs nothing"), "{brief}");
     assert!(brief.contains("search_web passage quotes"), "{brief}");

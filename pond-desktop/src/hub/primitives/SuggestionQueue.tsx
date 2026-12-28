@@ -4,24 +4,41 @@
 // nothing (`decide` returns "executed": false), so the toast claims only that it was recorded.
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import i18n from "../../i18n";
 import { api } from "../../api/PondApiClient";
 import type { Proposal, ProposalDecision, Suggestion } from "../../api/types";
+import { useViewerTurn } from "../../hooks/useViewer";
 import { HubIco } from "./HubIco";
 import { HP_PATHS } from "./icons";
 import "./suggestion-queue.css";
 
 export interface SuggestionQueueProps {
-  /** Null before a chat session exists; proposals need one, suggestions don't. */
+  /** The open conversation, or null before one exists: what waits is listed and answered either way. */
   sessionId: string | null;
   /** Sends a prompt to chat. Without it the suggestions half stays folded. */
   onAsk?: (prompt: string) => void;
+  /** The proposal a notice asked for: open first, or said to be gone or unreadable. */
+  askedId?: string | null;
 }
+
+/** What came of looking for the proposal a notice asked for. */
+type Asked = "waiting" | "gone" | "unread" | "rereading";
 
 /** One notch per wheel gesture: below this a trackpad flings through the queue. */
 const WHEEL_THROTTLE_MS = 260;
 /** Below this a resting trackpad drifts the cursor on its own. */
 const WHEEL_DEADZONE_PX = 4;
 const TOAST_MS = 2600;
+/** What a person does to a page, after which it is not scrolled for them. */
+const TAKES_OVER = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+
+/**
+ * Stands in for the conversation while none is open. The Pond knows whose suggestions to list by the
+ * caller, not by this, but takes no answer without one. Random, so it never names a real session.
+ */
+function standInSession(): string {
+  return `dashboard-suggestions-${crypto.getRandomValues(new Uint32Array(1))[0].toString(36)}`;
+}
 
 /** Null for a malformed timestamp: falling back to now would date it to this render. */
 function timeOf(iso: string): string | null {
@@ -56,7 +73,9 @@ function useShortPanel(): boolean {
   return short;
 }
 
-export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): React.ReactElement {
+export function SuggestionQueue({ sessionId, onAsk, askedId = null }: SuggestionQueueProps): React.ReactElement {
+  const [standIn] = useState(standInSession);
+  const answersAs = sessionId ?? standIn;
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   // By id, not index, so answering a row above can't swap the open card. Null means the first.
@@ -64,6 +83,13 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
   const [listOpen, setListOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const turn = useViewerTurn();
+  /** The `turn` the proposals were last asked for in. */
+  const listedIn = useRef(turn);
+  const [asked, setAsked] = useState<Asked | null>(null);
+  /** Counts the tries at reading the proposals again. */
+  const [attempt, setAttempt] = useState(0);
+  const rootRef = useRef<HTMLDivElement>(null);
 
   const shortPanel = useShortPanel();
 
@@ -74,26 +100,34 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
 
   useEffect(() => {
     let cancelled = false;
-    setListOpen(false);
-    setError(null);
+    // Read again for another turn, it leaves open what is open.
+    const again = listedIn.current !== turn;
+    listedIn.current = turn;
+    if (!again) {
+      setListOpen(false);
+      setError(null);
+      // A second try keeps its line up until there is an answer.
+      setAsked((was) => (was === "rereading" ? was : null));
+    }
 
     async function load(): Promise<void> {
-      if (!sessionId) {
-        // Without a session the server can't tell whom a proposal is addressed to.
-        setProposals([]);
-        setActiveId(null);
-        return;
-      }
       try {
-        const list = await api.listProposals(sessionId);
+        const list = await api.listProposals(answersAs);
         if (cancelled) return;
         setProposals(list.proposals);
-        setActiveId(null);
+        const waiting = askedId !== null && list.proposals.some((p) => p.id === askedId);
+        setActiveId((was) => (again && list.proposals.some((p) => p.id === was) ? was : waiting ? askedId : null));
+        // It may have been answered, or have lapsed, since the notice was sent; answered here, it is not gone.
+        setAsked((was) => (askedId === null ? null : waiting || (again && was === "waiting") ? "waiting" : "gone"));
       } catch {
-        // No banner: an error would be the loudest thing on a screen meant to be quiet.
+        // No banner: an error would be the loudest thing on a screen meant to be quiet. Only
+        // somebody a notice sent here for one is told it could not be read.
         if (cancelled) return;
-        setProposals([]);
-        setActiveId(null);
+        if (!again) {
+          setProposals([]);
+          setActiveId(null);
+        }
+        setAsked((was) => (askedId === null ? null : again && was === "waiting" ? was : "unread"));
       }
     }
 
@@ -101,7 +135,32 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
     return () => {
       cancelled = true;
     };
-  }, [sessionId]);
+  }, [answersAs, askedId, attempt, turn]);
+
+  // Once drawn: until then the column may be closed (dashboard-grid.css). Home's cards above it arrive
+  // on their own and push it down, so it is brought back until the person does something.
+  useEffect(() => {
+    const root = rootRef.current;
+    if (asked === null || root === null) return;
+    const show = (): void => root.scrollIntoView?.({ block: "nearest" });
+    show();
+    const above = root.closest(".dash")?.querySelector(".dash__top-row");
+    if (!above || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(show);
+    observer.observe(above);
+    const leave = (): void => observer.disconnect();
+    for (const input of TAKES_OVER) window.addEventListener(input, leave, { once: true, passive: true });
+    return () => {
+      leave();
+      for (const input of TAKES_OVER) window.removeEventListener(input, leave);
+    };
+  }, [asked]);
+
+  function readAgain(): void {
+    if (asked !== "unread") return;
+    setAsked("rereading");
+    setAttempt((n) => n + 1);
+  }
 
   // Needs no session (null on a cold launch), but refetches when one narrows the audience to personal.
   useEffect(() => {
@@ -123,7 +182,7 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
     return () => {
       cancelled = true;
     };
-  }, [sessionId]);
+  }, [sessionId, turn]);
 
   // Cleared on unmount so a pending toast can't setState on a gone component.
   useEffect(() => {
@@ -177,7 +236,6 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
 
   const answer = useCallback(
     async (p: Proposal, decision: ProposalDecision) => {
-      if (!sessionId) return;
       const at = proposals.findIndex((x) => x.id === p.id);
       if (at < 0) return;
       const wasActive = at === activeIndex;
@@ -192,7 +250,7 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
       showToast(decision === "approve" ? "Approved — recorded" : "Dismissed");
 
       try {
-        await api.decideProposal(p.id, sessionId, decision);
+        await api.decideProposal(p.id, answersAs, decision);
       } catch {
         // Restore it: a failed decision must not look answered.
         setProposals((all) => {
@@ -205,7 +263,7 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
         setError("That didn't send. Try again.");
       }
     },
-    [proposals, activeIndex, sessionId, showToast],
+    [proposals, activeIndex, answersAs, showToast],
   );
 
   const askable = onAsk ? suggestions : [];
@@ -218,7 +276,25 @@ export function SuggestionQueue({ sessionId, onAsk }: SuggestionQueueProps): Rea
   const unshown = Math.max(0, askable.length - 1 - rows.length);
 
   return (
-    <div className="sq" data-hook="suggestion-queue" onWheel={onWheel}>
+    <div ref={rootRef} className="sq" data-hook="suggestion-queue" onWheel={onWheel}>
+      {/* `sq__asked` holds the column open on a wide window (dashboard-grid.css). */}
+      {asked === "gone" && (
+        <p className="sq__asked" role="status">
+          {i18n.t("notifications.proposalGone")}
+        </p>
+      )}
+      {(asked === "unread" || asked === "rereading") && (
+        <>
+          <p className="sq__asked" role="status">
+            {i18n.t(asked === "unread" ? "notifications.proposalUnread" : "notifications.proposalRereading")}
+          </p>
+          <div className="sq__actions">
+            <button type="button" className="sq__no" aria-disabled={asked === "rereading"} onClick={readAgain}>
+              {i18n.t("notifications.proposalRetry")}
+            </button>
+          </div>
+        </>
+      )}
       {/* The head. Above everything the column can be carrying, and drawn in
           every state except an open proposal -- a proposal is addressed to
           somebody and is allowed to take the column over. */}

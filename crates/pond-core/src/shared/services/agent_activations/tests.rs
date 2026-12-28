@@ -617,6 +617,7 @@ fn before_hooks_render_in_a_fixed_format_and_withhold_from_a_guest() {
                 since: "08:10".into(),
             },
         ],
+        presence_withheld: false,
     };
     let hooks = [BeforeHook::Today, BeforeHook::Weather, BeforeHook::Presence];
     assert_eq!(
@@ -638,6 +639,15 @@ fn before_hooks_render_in_a_fixed_format_and_withhold_from_a_guest() {
     assert_eq!(
         render_before_hooks(&[], &context, &ProfileScope::Household),
         ""
+    );
+    let visiting = BeforeHookContext {
+        presence_withheld: true,
+        ..BeforeHookContext::default()
+    };
+    let visiting = render_before_hooks(&hooks, &visiting, &ProfileScope::Owner("ada".into()));
+    assert!(
+        visiting.contains("Who is home: withheld, since this run is for a guest."),
+        "{visiting}"
     );
     let empty = render_before_hooks(
         &hooks,

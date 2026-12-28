@@ -11,6 +11,7 @@
 import { useEffect, useState, type ReactElement } from "react";
 import { api } from "../../api/PondApiClient";
 import type { Suggestion } from "../../api/types";
+import { useViewerTurn } from "../../hooks/useViewer";
 import "./suggestion-queue.css";
 
 export interface SuggestionChipsProps {
@@ -27,6 +28,7 @@ const CHIP_ROWS = 3;
 
 export function SuggestionChips({ sessionId, onAsk }: SuggestionChipsProps): ReactElement | null {
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
+  const turn = useViewerTurn();
 
   useEffect(() => {
     let cancelled = false;
@@ -45,7 +47,7 @@ export function SuggestionChips({ sessionId, onAsk }: SuggestionChipsProps): Rea
     return () => {
       cancelled = true;
     };
-  }, [sessionId]);
+  }, [sessionId, turn]);
 
   if (!onAsk || suggestions.length === 0) return null;
 

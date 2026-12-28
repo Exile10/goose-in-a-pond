@@ -1,6 +1,19 @@
-import type { ReliabilityReport } from "../api/types";
+import i18n from "../i18n";
+import type { PastOutage, ReliabilityReport } from "../api/types";
 
 export const RELIABILITY_DAYS = [7, 30] as const;
+export type ReliabilityDays = (typeof RELIABILITY_DAYS)[number];
+
+const DAY_MS = 24 * 60 * 60_000;
+
+/**
+ * The period whose report holds the cut a notice from `timestamp` tells of. The week stops a day
+ * short, since a cut ends before its notice: a quiet-hours summary comes the morning after it.
+ */
+export function daysReaching(timestamp: string, now: Date): ReliabilityDays {
+  const age = now.getTime() - Date.parse(timestamp);
+  return age < 6 * DAY_MS ? 7 : 30;
+}
 
 export function share(n: number, of: number): string {
   if (of <= 0) return `${n}`;
@@ -12,6 +25,27 @@ export interface ReliabilityLine {
   value: string;
   /** A line that names a failure is drawn heavier; no hue carries the meaning. */
   problem?: boolean;
+}
+
+/** A length of time as a person says it roughly, in the words of the Pond's own notice (`about`). */
+function roughly(secs: number): string {
+  const minutes = Math.round(secs / 60);
+  if (minutes < 1) return i18n.t("reliability.length.moment");
+  if (minutes < 90) return i18n.t("reliability.length.minutes", { count: minutes });
+  if (minutes < 36 * 60) return i18n.t("reliability.length.hours", { count: Math.round(minutes / 60) });
+  return i18n.t("reliability.length.days", { count: Math.round(minutes / (24 * 60)) });
+}
+
+/** One cut: what went, when it was back, and for how long it was gone. */
+export function outageLine(cut: PastOutage): ReliabilityLine {
+  const back = new Date(cut.ended_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  return {
+    label: i18n.t(`reliability.cut.${cut.kind}`),
+    value:
+      cut.lasted_secs === null
+        ? i18n.t("reliability.backUntimed", { back })
+        : i18n.t("reliability.back", { back, length: roughly(cut.lasted_secs) }),
+  };
 }
 
 /** The report in plain words, one line per fact a household would ask about. */

@@ -1,5 +1,6 @@
 //! `GET /me/hooks/sources`: what a hook may listen to on this Pond, from what it really has, so
-//! the phone's picker is data and a new connector needs no app release.
+//! the phone's picker is data and a new connector needs no app release. A guest is offered no
+//! camera and no sensor: what those see is the home's.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -14,10 +15,12 @@ use pond_core::shared::domain::todo::{HookCatalog, HookSource};
 use pond_core::shared::ports::todo::TodoRepository;
 use pond_core::shared::ports::web_watch::WebWatchRepository;
 use pond_core::user_data::domain::device::POWER_KEY;
+use pond_core::user_data::domain::profile::ProfileScope;
 use pond_core::user_data::domain::vision as vision_policy;
 use pond_infra::sqlite_web_watch::SqliteWebWatchRepository;
 
 use crate::me::{caller_member, server_error, Failure};
+use crate::member_access::is_a_guest;
 use crate::AppState;
 
 /// One part of the list that could not be read leaves the rest of it.
@@ -29,7 +32,10 @@ fn or_none<T>(part: &str, read: anyhow::Result<Vec<T>>) -> Vec<T> {
 }
 
 /// The member's places, and every source on this Pond a hook of theirs may name.
-pub(crate) async fn hook_sources(state: &AppState, member: &str) -> Result<HookCatalog, Failure> {
+pub(crate) async fn hook_sources(
+    state: &Arc<AppState>,
+    member: &str,
+) -> Result<HookCatalog, Failure> {
     let repo = super::repo(state);
     let places = repo.places(member).await.map_err(server_error)?;
     let mut sources = vec![HookSource::presence()];
@@ -67,6 +73,17 @@ pub(crate) async fn hook_sources(state: &AppState, member: &str) -> Result<HookC
     );
     sources.extend(or_none("cart", repo.cart_sources(member).await));
     sources.extend(or_none("connectors", repo.connector_sources(member).await));
+    if is_a_guest(state, &ProfileScope::Owner(member.to_string())).await {
+        let offered = sources.len();
+        sources.retain(|source| !source.kind.shows_the_home());
+        tracing::info!(
+            target: "giap::trace",
+            kind = "hook_sources_withheld",
+            member,
+            withheld = offered - sources.len(),
+            "a guest's hooks are offered no camera and no sensor"
+        );
+    }
     Ok(HookCatalog { places, sources })
 }
 

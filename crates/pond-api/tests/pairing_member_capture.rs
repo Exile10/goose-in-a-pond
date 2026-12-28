@@ -573,13 +573,65 @@ async fn a_phone_paired_with_a_members_code_reads_that_member_back() {
     );
     assert_eq!(body["profile"]["id"], liz, "body: {body}");
     assert_eq!(body["profile"]["display_name"], "Liz", "body: {body}");
-    // Only what a greeting needs: no preferences, no avatar.
+    // Only what a greeting needs: no preferences, no role.
     let profile = body["profile"].as_object().expect("profile is an object");
     assert_eq!(
         profile.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["display_name", "id"],
-        "`/devices/self` returns the member's id and name and nothing else; body: {body}"
+        ["display_name", "id", "picture"],
+        "`/devices/self` returns the member's id, name and picture and nothing else; body: {body}"
     );
+}
+
+/// The role an app goes by is the one the checks go by: the main member's seat, not the stored word.
+#[tokio::test]
+async fn a_phone_reads_the_role_its_requests_are_checked_against() {
+    use pond_core::user_data::domain::profile::Role;
+    let h = make_app().await;
+    let mut tokens = Vec::new();
+    for (name, stored) in [
+        ("Liz", Role::Owner),
+        ("Jerry", Role::Member),
+        ("Ada", Role::Guest),
+    ] {
+        let id = a_member(&h, name).await;
+        sqlx::query("UPDATE profiles SET role = ? WHERE id = ?")
+            .bind(stored.as_str())
+            .bind(&id)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        let (_, issued) = issue(&h.loopback, Some(&format!(r#"{{"profile_id":"{id}"}}"#))).await;
+        tokens.push(pair(&h, &code_of(&issued), &format!("{name}-phone")).await);
+    }
+    let (_, issued) = issue(&h.loopback, None).await;
+    tokens.push(pair(&h, &code_of(&issued), "kitchen-tablet").await);
+
+    let mut roles = Vec::new();
+    for token in &tokens {
+        let (status, body) = device_self(&h, Some(token)).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        roles.push(body["role"].clone());
+    }
+
+    assert_eq!(
+        roles,
+        ["owner".into(), "member".into(), "guest".into(), Value::Null]
+    );
+}
+
+/// The checks take a phone linked to nobody as the owner where one person lives, so it reads so.
+#[tokio::test]
+async fn an_unclaimed_phone_in_a_household_of_one_reads_as_the_owner() {
+    let h = make_app().await;
+    let (_, issued) = issue(&h.loopback, None).await;
+    let token = pair(&h, &code_of(&issued), "kitchen-tablet").await;
+    a_member(&h, "Liz").await;
+
+    let (status, body) = device_self(&h, Some(&token)).await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body["profile"].is_null(), "body: {body}");
+    assert_eq!(body["role"], "owner", "body: {body}");
 }
 
 /// NULL means unclaimed (pairing precedes identification): not an error, not everybody.

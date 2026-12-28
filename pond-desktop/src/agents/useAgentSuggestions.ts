@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/PondApiClient";
 import { ApiError, type AgentRecipe, type AgentSuggestion } from "../api/types";
+import { useViewerTurn } from "../hooks/useViewer";
 
 export type SuggestionWork = "enabling";
 
@@ -26,6 +27,7 @@ export function useAgentSuggestions(): AgentSuggestionsState {
   const [work, setWork] = useState<Record<string, SuggestionWork>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState<string | null>(null);
+  const turn = useViewerTurn();
 
   useEffect(() => {
     let live = true;
@@ -41,7 +43,7 @@ export function useAgentSuggestions(): AgentSuggestionsState {
     return () => {
       live = false;
     };
-  }, []);
+  }, [turn]);
 
   const clearError = useCallback((template: string) => {
     setErrors((all) => {

@@ -4,10 +4,12 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use pond_core::mcp::domain::notification_history::{HistoryAudience, HistoryEntry};
+use pond_core::mcp::domain::notification_history::{HistoryAudience, HistoryEntry, NoticeReach};
 use pond_core::mcp::ports::notification::Notification;
 use pond_core::mcp::ports::notification_history::NotificationHistory;
 use sqlx::{Pool, Row, Sqlite};
+
+use crate::notice_reach::is_no_household_copy;
 
 /// The household's notification history in `pond_system.db` (migration `0079`).
 pub struct SqliteNotificationHistory {
@@ -22,12 +24,21 @@ impl SqliteNotificationHistory {
 }
 
 /// [`HistoryAudience::admits`] as SQL over `notification_history h`; binds the device id twice.
-const VISIBLE_TO_DEVICE: &str = "( \
-        (h.audience = 'household' AND (h.except_device IS NULL OR h.except_device != ?)) \
-     OR (h.audience = 'devices' AND EXISTS ( \
-            SELECT 1 FROM notification_history_recipients x \
-            WHERE x.notification_id = h.id AND x.device_id = ?)) \
-    )";
+fn visible_to_device(reach: NoticeReach) -> String {
+    let (household, own) = match reach {
+        NoticeReach::Household => ("1".to_string(), "1".to_string()),
+        NoticeReach::OwnOnly => ("0".to_string(), is_no_household_copy("h.id", "x.device_id")),
+    };
+    format!(
+        "( \
+            ({household} AND h.audience = 'household' \
+                AND (h.except_device IS NULL OR h.except_device != ?)) \
+         OR (h.audience = 'devices' AND EXISTS ( \
+                SELECT 1 FROM notification_history_recipients x \
+                WHERE x.notification_id = h.id AND x.device_id = ? AND {own})) \
+        )"
+    )
+}
 
 #[async_trait]
 impl NotificationHistory for SqliteNotificationHistory {
@@ -77,13 +88,19 @@ impl NotificationHistory for SqliteNotificationHistory {
         Ok(())
     }
 
-    async fn list_for_device(&self, device_id: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
+    async fn list_for_device(
+        &self,
+        device_id: &str,
+        limit: usize,
+        reach: NoticeReach,
+    ) -> Result<Vec<HistoryEntry>> {
+        let visible = visible_to_device(reach);
         let sql = format!(
             "SELECT h.id, h.category, h.title, h.body, h.timestamp, h.data, \
                     EXISTS (SELECT 1 FROM notification_history_reads r \
                             WHERE r.notification_id = h.id AND r.device_id = ?) AS read \
              FROM notification_history h \
-             WHERE {VISIBLE_TO_DEVICE} \
+             WHERE {visible} \
              ORDER BY h.created_at DESC, h.rowid DESC \
              LIMIT ?"
         );
@@ -111,17 +128,18 @@ impl NotificationHistory for SqliteNotificationHistory {
             .collect())
     }
 
-    async fn mark_read(&self, device_id: &str, ids: &[String]) -> Result<u64> {
+    async fn mark_read(&self, device_id: &str, ids: &[String], reach: NoticeReach) -> Result<u64> {
         if ids.is_empty() {
             return Ok(0);
         }
+        let visible = visible_to_device(reach);
         // Parameterized `IN (?, ...)`, never interpolated ids; the visibility clause is the
         // ownership check.
         let placeholders = vec!["?"; ids.len()].join(",");
         let sql = format!(
             "INSERT OR IGNORE INTO notification_history_reads (notification_id, device_id) \
              SELECT h.id, ? FROM notification_history h \
-             WHERE h.id IN ({placeholders}) AND {VISIBLE_TO_DEVICE}"
+             WHERE h.id IN ({placeholders}) AND {visible}"
         );
         let mut query = sqlx::query(&sql).bind(device_id);
         for id in ids {
@@ -180,7 +198,7 @@ mod tests {
 
     async fn ids(history: &SqliteNotificationHistory, device: &str) -> Vec<String> {
         history
-            .list_for_device(device, 50)
+            .list_for_device(device, 50, NoticeReach::Household)
             .await
             .unwrap()
             .into_iter()
@@ -194,7 +212,10 @@ mod tests {
         history.record(&notice("n1"), &household()).await.unwrap();
         history.record(&notice("n2"), &household()).await.unwrap();
 
-        let listed = history.list_for_device("dashboard", 50).await.unwrap();
+        let listed = history
+            .list_for_device("dashboard", 50, NoticeReach::Household)
+            .await
+            .unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].id, "n2", "newest first");
         assert_eq!(listed[1].category, "alert");
@@ -206,7 +227,11 @@ mod tests {
         assert!(!listed[1].read);
 
         assert_eq!(
-            history.list_for_device("dashboard", 1).await.unwrap().len(),
+            history
+                .list_for_device("dashboard", 1, NoticeReach::Household)
+                .await
+                .unwrap()
+                .len(),
             1,
             "the limit is applied"
         );
@@ -231,11 +256,50 @@ mod tests {
         );
         assert_eq!(
             history
-                .mark_read("phone-jerry", &["proposal-1".into()])
+                .mark_read(
+                    "phone-jerry",
+                    &["proposal-1".into()],
+                    NoticeReach::Household
+                )
                 .await
                 .unwrap(),
             0,
             "a device cannot mark a notice it may not read"
+        );
+    }
+
+    /// The dashboard's list and a guest's phone read the same rows; only the reach differs, so it is
+    /// decided each time a phone asks and a changed role needs nothing rewritten.
+    #[tokio::test]
+    async fn a_guest_reads_and_marks_only_what_was_addressed_to_them() {
+        let (history, _pool, _tmp) = fresh().await;
+        let hers = HistoryAudience::Devices(vec!["phone-liz".into()]);
+        history
+            .record(&notice("brief"), &household())
+            .await
+            .unwrap();
+        history.record(&notice("reminder"), &hers).await.unwrap();
+        history
+            .record(&notice("battery:phone-liz"), &hers)
+            .await
+            .unwrap();
+
+        let listed = history
+            .list_for_device("phone-liz", 50, NoticeReach::OwnOnly)
+            .await
+            .unwrap();
+        let listed: Vec<&str> = listed.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(listed, ["reminder"]);
+        assert_eq!(ids(&history, "phone-liz").await.len(), 3);
+
+        let all = ["brief", "reminder", "battery:phone-liz"].map(String::from);
+        let marked = history
+            .mark_read("phone-liz", &all, NoticeReach::OwnOnly)
+            .await
+            .unwrap();
+        assert_eq!(
+            marked, 1,
+            "a notice they may not read is not theirs to mark"
         );
     }
 
@@ -321,7 +385,11 @@ mod tests {
 
         assert_eq!(
             history
-                .mark_read("dashboard", &["n1".into(), "missing".into()])
+                .mark_read(
+                    "dashboard",
+                    &["n1".into(), "missing".into()],
+                    NoticeReach::Household
+                )
                 .await
                 .unwrap(),
             1,
@@ -329,22 +397,35 @@ mod tests {
         );
         assert_eq!(
             history
-                .mark_read("dashboard", &["n1".into()])
+                .mark_read("dashboard", &["n1".into()], NoticeReach::Household)
                 .await
                 .unwrap(),
             0,
             "marking twice marks nothing new"
         );
-        assert!(history.list_for_device("dashboard", 50).await.unwrap()[0].read);
         assert!(
-            !history.list_for_device("phone-liz", 50).await.unwrap()[0].read,
+            history
+                .list_for_device("dashboard", 50, NoticeReach::Household)
+                .await
+                .unwrap()[0]
+                .read
+        );
+        assert!(
+            !history
+                .list_for_device("phone-liz", 50, NoticeReach::Household)
+                .await
+                .unwrap()[0]
+                .read,
             "another device's read state is its own"
         );
 
         let mut updated = notice("n1");
         updated.body = "updated".into();
         history.record(&updated, &household()).await.unwrap();
-        let listed = history.list_for_device("dashboard", 50).await.unwrap();
+        let listed = history
+            .list_for_device("dashboard", 50, NoticeReach::Household)
+            .await
+            .unwrap();
         assert_eq!(listed.len(), 1, "one notice, one row");
         assert_eq!(listed[0].body, "updated");
         assert!(listed[0].read, "recording again keeps the read state");

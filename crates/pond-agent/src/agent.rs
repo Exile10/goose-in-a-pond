@@ -724,9 +724,12 @@ mod tests {
                 warmup: false,
                 suggestion_context: None,
                 deep_research_task: None,
+                deep_research_clarify: None,
                 interview: None,
                 device_place: None,
                 device_locked: false,
+                unattended: false,
+                from_visitor: false,
             })
             .await
             .unwrap();
@@ -752,9 +755,12 @@ mod tests {
                 warmup: false,
                 suggestion_context: None,
                 deep_research_task: None,
+                deep_research_clarify: None,
                 interview: None,
                 device_place: None,
                 device_locked: false,
+                unattended: false,
+                from_visitor: false,
             })
             .await
             .unwrap();
@@ -838,9 +844,12 @@ mod tests {
             warmup: false,
             suggestion_context: None,
             deep_research_task: None,
+            deep_research_clarify: None,
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: false,
+            from_visitor: false,
         };
         let prompt = agent
             .build_system_prompt(&Settings::default(), &request)

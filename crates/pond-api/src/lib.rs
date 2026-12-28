@@ -3,7 +3,9 @@
 mod about_me;
 mod agent_notes;
 mod anchors;
+mod audience;
 pub mod audio_devices;
+pub mod bluetooth_keeper;
 mod browser;
 mod camera;
 mod captures;
@@ -12,12 +14,14 @@ pub use pond_infra::hf_cleanup as cleanup;
 pub(crate) mod audio_normalize;
 mod cart;
 mod catalog;
+mod check_ins;
 pub mod connections;
 mod connectors;
 mod context_cards;
 mod deliverables;
 pub mod developer;
 pub mod device_events;
+mod device_link;
 pub(crate) mod document_extract;
 pub mod download_failure;
 mod engine_log;
@@ -34,6 +38,7 @@ pub mod insecure_dev;
 mod intentions;
 mod interests;
 mod me;
+mod member_access;
 mod member_interview;
 pub(crate) mod member_notes;
 pub mod middleware;
@@ -45,8 +50,10 @@ pub mod network;
 mod news;
 pub mod oauth_callback;
 pub mod pairing_lock;
+pub mod phone_presence;
 pub mod player;
 pub mod pond_admin;
+mod profile_pictures;
 mod questions;
 pub mod quiet_pass;
 mod report_export;
@@ -887,8 +894,12 @@ pub fn cors_layer() -> CorsLayer {
         .expose_headers([header::CONTENT_DISPOSITION])
 }
 
-/// True for pairing endpoints (own rate budget); segment-matched so `/handshakes` is not one.
-fn is_handshake_path(path: &str) -> bool {
+/// True for what spends the pairing budget: `/handshake`, segment-matched so `/handshakes` is not,
+/// and linking a dashboard by PIN, which guesses at the PIN a phone pairs with.
+fn uses_pairing_budget(path: &str) -> bool {
+    if path == "/api/v1/devices/self/link/recover" {
+        return true;
+    }
     match path.strip_prefix("/api/v1/handshake") {
         Some(rest) => rest.is_empty() || rest.starts_with('/'),
         None => false,
@@ -916,7 +927,7 @@ async fn rate_limit_with_limiter(
         return Ok(next.run(req).await);
     }
 
-    let limiter = if is_handshake_path(req.uri().path()) {
+    let limiter = if uses_pairing_budget(req.uri().path()) {
         &handshake_limiter
     } else {
         &limiter
@@ -946,8 +957,15 @@ mod rate_limit_tests {
             "/api/v1/handshake/pairing-code",
             "/api/v1/handshake/spoken-code",
         ] {
-            assert!(is_handshake_path(path), "{path} should use it");
+            assert!(uses_pairing_budget(path), "{path} should use it");
         }
+    }
+
+    #[test]
+    fn linking_a_dashboard_by_pin_uses_the_pairing_budget_and_asking_does_not() {
+        assert!(uses_pairing_budget("/api/v1/devices/self/link/recover"));
+        // Polled while a dashboard waits: on the pairing budget it would lock phones out.
+        assert!(!uses_pairing_budget("/api/v1/devices/self/link"));
     }
 
     #[test]
@@ -987,7 +1005,7 @@ mod rate_limit_tests {
             "/api/v1/handshakes",
             "/api/v1/device-handshake",
         ] {
-            assert!(!is_handshake_path(path), "{path} should not use it");
+            assert!(!uses_pairing_budget(path), "{path} should not use it");
         }
     }
 

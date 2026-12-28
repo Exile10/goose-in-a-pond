@@ -1,5 +1,7 @@
 // ─── Settings IA config ────────────────────────────────────────
 
+import i18n from "../../i18n";
+
 // ─── HX icon dictionary (extra icons used across settings screens) ─────────
 export const HX_PATHS = {
   chat:      "M21 12a8 8 0 0 1-11.5 7.2L4 21l1.8-5.4A8 8 0 1 1 21 12z",
@@ -218,7 +220,7 @@ export const SETTINGS: SettingsGroup[] = [
         color: "#475569",
         bg: "#F1F5F9",
         label: "Account",
-        sub: "Jerry · Goose In A Pond",
+        sub: i18n.t("account.listLine"),
       },
     ],
   },

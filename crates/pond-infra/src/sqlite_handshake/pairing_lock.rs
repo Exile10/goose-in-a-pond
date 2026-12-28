@@ -151,43 +151,63 @@ impl SqliteHandshakeAdapter {
         Ok(())
     }
 
-    /// Checks a PIN and keeps the count of wrong ones with it, so a restart forgives nothing.
+    /// Checks a PIN and keeps the count of wrong ones with it, so a restart forgives nothing. The
+    /// try is taken before the PIN is looked at: the check is slow, and guesses sent together
+    /// would otherwise all be checked on the count the first of them read.
     pub(super) async fn check_pin(&self, pin: &str, now: DateTime<Utc>) -> Result<PinCheck> {
-        let row = sqlx::query(
-            "SELECT pin_verifier, pin_failures, pin_locked_until FROM pairing_lock WHERE id = 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(row) = row else {
-            return Ok(PinCheck::NoPin);
-        };
-        let Some(stored) = row.get::<Option<String>, _>("pin_verifier") else {
-            return Ok(PinCheck::NoPin);
-        };
-        let failures = row.get::<i64, _>("pin_failures").max(0) as u32;
-        let locked_until = row
-            .get::<Option<String>, _>("pin_locked_until")
-            .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
-            .map(|at| at.with_timezone(&Utc));
-        if let Some(until) = locked_until.filter(|until| *until > now) {
-            return Ok(PinCheck::LockedFor(until - now));
-        }
-        if matches(&stored, pin)? {
-            sqlx::query(
-                "UPDATE pairing_lock SET pin_failures = 0, pin_locked_until = NULL WHERE id = 1",
+        let (stored, failures) = loop {
+            let row = sqlx::query(
+                "SELECT pin_verifier, pin_failures, pin_locked_until FROM pairing_lock \
+                 WHERE id = 1",
             )
+            .fetch_optional(&self.pool)
+            .await?;
+            let Some(row) = row else {
+                return Ok(PinCheck::NoPin);
+            };
+            let Some(stored) = row.get::<Option<String>, _>("pin_verifier") else {
+                return Ok(PinCheck::NoPin);
+            };
+            let counted: i64 = row.get("pin_failures");
+            let waits_until: Option<String> = row.get("pin_locked_until");
+            let locked_until = waits_until
+                .as_deref()
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                .map(|at| at.with_timezone(&Utc));
+            if let Some(until) = locked_until.filter(|until| *until > now) {
+                return Ok(PinCheck::LockedFor(until - now));
+            }
+            let failures = (counted.max(0) as u32).saturating_add(1);
+            // Only on the row as it was read, so one try is never taken by two guesses. The wait
+            // this try would cost is set with it: a guess sent now must not slip in before it.
+            let taken = sqlx::query(
+                "UPDATE pairing_lock SET pin_failures = ?, pin_locked_until = ? \
+                 WHERE id = 1 AND pin_verifier = ? AND pin_failures = ? AND pin_locked_until IS ?",
+            )
+            .bind(i64::from(failures))
+            .bind(lockout_after(failures).map(|wait| (now + wait).to_rfc3339()))
+            .bind(&stored)
+            .bind(counted)
+            .bind(&waits_until)
+            .execute(&self.pool)
+            .await?;
+            if taken.rows_affected() == 1 {
+                break (stored, failures);
+            }
+            // Another guess took it first, so this one reads what that left and tries again.
+        };
+        if matches(&stored, pin)? {
+            // Not if the PIN was changed meanwhile: the count then is the new one's.
+            sqlx::query(
+                "UPDATE pairing_lock SET pin_failures = 0, pin_locked_until = NULL \
+                 WHERE id = 1 AND pin_verifier = ?",
+            )
+            .bind(&stored)
             .execute(&self.pool)
             .await?;
             return Ok(PinCheck::Accepted);
         }
-        let failures = failures + 1;
-        let wait = lockout_after(failures);
-        sqlx::query("UPDATE pairing_lock SET pin_failures = ?, pin_locked_until = ? WHERE id = 1")
-            .bind(i64::from(failures))
-            .bind(wait.map(|wait| (now + wait).to_rfc3339()))
-            .execute(&self.pool)
-            .await?;
-        Ok(match wait {
+        Ok(match lockout_after(failures) {
             Some(wait) => PinCheck::LockedFor(wait),
             None => PinCheck::Wrong {
                 tries_left: FREE_PIN_TRIES - failures,
@@ -385,5 +405,112 @@ impl SqliteHandshakeAdapter {
                 .await?;
         }
         Ok(checked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::task::JoinSet;
+
+    use super::*;
+    use crate::db::Database;
+
+    const PIN: &str = "246810";
+
+    async fn with_pin() -> (Arc<SqliteHandshakeAdapter>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::init(dir.path()).await.unwrap();
+        let handshake = SqliteHandshakeAdapter::new(db.system.clone(), None);
+        handshake.lock_pin(Some(PIN)).await.unwrap();
+        (Arc::new(handshake), dir)
+    }
+
+    /// `guesses` different wrong PINs, all sent at once.
+    async fn burst(
+        handshake: &Arc<SqliteHandshakeAdapter>,
+        guesses: u32,
+        now: DateTime<Utc>,
+    ) -> Vec<PinCheck> {
+        let mut sent = JoinSet::new();
+        for guess in 0..guesses {
+            let handshake = handshake.clone();
+            sent.spawn(async move {
+                let pin = (100_000 + guess).to_string();
+                handshake.check_pin(&pin, now).await.unwrap()
+            });
+        }
+        sent.join_all().await
+    }
+
+    async fn counted(handshake: &SqliteHandshakeAdapter) -> (i64, bool) {
+        sqlx::query_as(
+            "SELECT pin_failures, pin_locked_until IS NOT NULL FROM pairing_lock WHERE id = 1",
+        )
+        .fetch_one(&handshake.pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wrong_pins_sent_together_cost_a_try_each_and_cannot_outrun_the_wait() {
+        let (handshake, _dir) = with_pin().await;
+        let now = Utc::now();
+        let answers = burst(&handshake, 20, now).await;
+        let mut left: Vec<u32> = answers
+            .iter()
+            .filter_map(|answer| match answer {
+                PinCheck::Wrong { tries_left } => Some(*tries_left),
+                _ => None,
+            })
+            .collect();
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            (1..FREE_PIN_TRIES).collect::<Vec<_>>(),
+            "each free try is spent by one guess: {answers:?}"
+        );
+        let wait = Duration::seconds(30);
+        assert_eq!(
+            answers
+                .iter()
+                .filter(|answer| **answer == PinCheck::LockedFor(wait))
+                .count(),
+            20 - left.len(),
+            "the rest are told to wait: {answers:?}"
+        );
+        assert_eq!(
+            counted(&handshake).await,
+            (i64::from(FREE_PIN_TRIES), true),
+            "no more were checked than there were tries, and the wait stands"
+        );
+        assert_eq!(
+            handshake.check_pin(PIN, now).await.unwrap(),
+            PinCheck::LockedFor(wait),
+            "the wait holds for the right PIN too"
+        );
+
+        // Past the wait one guess is checked, however many come, and it costs the longer wait.
+        let later = now + wait;
+        let longer = Duration::seconds(60);
+        assert_eq!(
+            burst(&handshake, 6, later).await,
+            vec![PinCheck::LockedFor(longer); 6]
+        );
+        assert_eq!(
+            counted(&handshake).await,
+            (i64::from(FREE_PIN_TRIES) + 1, true)
+        );
+
+        assert_eq!(
+            handshake.check_pin(PIN, later + longer).await.unwrap(),
+            PinCheck::Accepted
+        );
+        assert_eq!(
+            counted(&handshake).await,
+            (0, false),
+            "the right PIN clears the count and the wait its own try set"
+        );
     }
 }

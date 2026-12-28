@@ -5,13 +5,15 @@ use pond_audio::testing::ScriptedCapture;
 use pond_core::models::ports::interrupt::InterruptReason;
 use pond_ear::{Event, State};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[derive(Default)]
 struct Log {
     states: Vec<State>,
     listens: Vec<usize>,
+    /// `(from, voiced)` of each listen that goes on with a request already begun.
+    goes_on: Vec<(usize, usize)>,
     played: Vec<(usize, usize)>,
 }
 
@@ -20,6 +22,7 @@ struct FakeEar {
     log: Arc<Mutex<Log>>,
     inbox: Arc<Mutex<VecDeque<Event>>>,
     pushed: Arc<AtomicUsize>,
+    speaking: Arc<AtomicBool>,
     audio: Vec<f32>,
     state: State,
     household: Household,
@@ -64,6 +67,11 @@ impl Hearing for FakeEar {
         None
     }
 
+    fn listen_on(&mut self, start: usize, from: usize, voiced: usize) -> Option<Event> {
+        self.log.lock().unwrap().goes_on.push((from, voiced));
+        self.listen(start)
+    }
+
     fn audio(&self, start: usize, end: usize, out: &mut Vec<f32>) {
         out.clear();
         let end = end.min(self.audio.len());
@@ -72,6 +80,10 @@ impl Hearing for FakeEar {
 
     fn state(&self) -> State {
         self.state
+    }
+
+    fn speaking(&self) -> bool {
+        self.speaking.load(Ordering::SeqCst)
     }
 
     fn mic_samples(&self) -> usize {
@@ -95,8 +107,15 @@ struct Ctl {
     log: Arc<Mutex<Log>>,
     inbox: Arc<Mutex<VecDeque<Event>>>,
     pushed: Arc<AtomicUsize>,
+    speaking: Arc<AtomicBool>,
     mic: MicHandle,
     voice: Arc<Mutex<Option<String>>>,
+    /// How often the ear said somebody is being listened to.
+    attended: Arc<AtomicUsize>,
+    /// The longest it said that for, in milliseconds.
+    attended_for: Arc<AtomicUsize>,
+    /// How often it said it for a request still to be read.
+    held_for_a_turn: Arc<AtomicUsize>,
 }
 
 impl Ctl {
@@ -131,6 +150,13 @@ impl Drop for Ctl {
 #[derive(Default)]
 struct Says {
     lines: Mutex<VecDeque<String>>,
+    /// The chat model hears, so only segment openings are read.
+    hears: AtomicBool,
+    /// Reads everything even so.
+    reads_all: bool,
+    takes: Duration,
+    /// The scan takes that long too.
+    scans_slowly: bool,
     heard: Mutex<Vec<usize>>,
 }
 
@@ -138,8 +164,20 @@ impl Says {
     fn new(lines: &[&str]) -> Arc<Says> {
         Arc::new(Says {
             lines: Mutex::new(lines.iter().map(|s| s.to_string()).collect()),
-            heard: Mutex::default(),
+            ..Says::default()
         })
+    }
+
+    fn scanning_only(lines: &[&str]) -> Arc<Says> {
+        Arc::new(Says {
+            lines: Mutex::new(lines.iter().map(|s| s.to_string()).collect()),
+            hears: AtomicBool::new(true),
+            ..Says::default()
+        })
+    }
+
+    fn next(&self) -> Transcript {
+        Transcript::Words(self.lines.lock().unwrap().pop_front().unwrap_or_default())
     }
 
     fn calls(&self) -> usize {
@@ -148,9 +186,24 @@ impl Says {
 }
 
 impl Transcriber for Says {
-    fn transcribe(&self, pcm: &[f32]) -> Result<String> {
+    fn transcribe(&self, pcm: &[f32]) -> Result<Transcript> {
+        if self.model_hears() && !self.reads_all {
+            return Ok(Transcript::NotTranscribed);
+        }
+        std::thread::sleep(self.takes);
+        self.scan(pcm)
+    }
+
+    fn scan(&self, pcm: &[f32]) -> Result<Transcript> {
+        if self.scans_slowly {
+            std::thread::sleep(self.takes);
+        }
         self.heard.lock().unwrap().push(pcm.len());
-        Ok(self.lines.lock().unwrap().pop_front().unwrap_or_default())
+        Ok(self.next())
+    }
+
+    fn model_hears(&self) -> bool {
+        self.hears.load(Ordering::SeqCst)
     }
 }
 
@@ -166,25 +219,45 @@ async fn rig_for(wake: WakeMode, says: Arc<Says>, phrase: &str) -> (Arc<EarRig>,
     let log = Arc::new(Mutex::new(Log::default()));
     let inbox = Arc::new(Mutex::new(VecDeque::new()));
     let pushed = Arc::new(AtomicUsize::new(0));
+    let speaking = Arc::new(AtomicBool::new(false));
     let voice = Arc::new(Mutex::new(None));
     let fake = FakeEar {
         log: log.clone(),
         inbox: inbox.clone(),
         pushed: pushed.clone(),
+        speaking: speaking.clone(),
         audio: Vec::new(),
         state: State::Wait,
         household: Household::default(),
         voice: voice.clone(),
     };
     let triggers = pond_voice::text::wake_triggers(phrase, &[]);
-    let cfg = EarConfig::new(wake, triggers, format!("say \"{phrase}\""));
+    let mut cfg = EarConfig::new(wake, triggers, format!("say \"{phrase}\""));
+    let attended = Arc::new(AtomicUsize::new(0));
+    let attended_for = Arc::new(AtomicUsize::new(0));
+    let held_for_a_turn = Arc::new(AtomicUsize::new(0));
+    cfg.attending = Some({
+        let (attended, attended_for) = (attended.clone(), attended_for.clone());
+        let held_for_a_turn = held_for_a_turn.clone();
+        Arc::new(move |span: Duration| {
+            attended.fetch_add(1, Ordering::SeqCst);
+            attended_for.fetch_max(span.as_millis() as usize, Ordering::SeqCst);
+            if span == crate::worker::QUIET_UNTIL_THE_TURN {
+                held_for_a_turn.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    });
     let rig = EarRig::with_hearing(cfg, Box::new(fake), mic.clone(), says).unwrap();
     let ctl = Ctl {
         log,
         inbox,
         pushed,
+        speaking,
         mic,
         voice,
+        attended,
+        attended_for,
+        held_for_a_turn,
     };
     ctl.until("two seconds of audio", |_, at| at >= 2 * S).await;
     (rig, ctl)
@@ -207,8 +280,18 @@ fn wake(start: usize, end: usize) -> Event {
     }
 }
 
+/// An utterance that is speech from end to end.
 fn utterance(start: usize, end: usize) -> Event {
-    Event::Utterance { t: 0.0, start, end }
+    spoken(start, end, end - start)
+}
+
+fn spoken(start: usize, end: usize, voiced: usize) -> Event {
+    Event::Utterance {
+        t: 0.0,
+        start,
+        end,
+        voiced,
+    }
 }
 
 fn segment(start: usize, end: usize) -> Event {
@@ -216,6 +299,7 @@ fn segment(start: usize, end: usize) -> Event {
         t: 0.0,
         start,
         end,
+        voiced: end - start,
         cut: false,
     }
 }
@@ -318,8 +402,13 @@ async fn the_recording_behind_a_request_is_handed_over_once_and_never_for_silenc
     ctl.emit(utterance(from, to));
     let heard = bounded("the request", listening).await.unwrap().unwrap();
     assert_eq!(heard.as_deref(), Some("and tomorrow?"));
-    let wav = rig.take_heard_audio().expect("the request's recording");
-    let decoded = pond_voice::dsp::decode_wav(&wav).unwrap();
+    let recording = rig.take_heard_audio().expect("the request's recording");
+    assert_eq!(
+        recording.voiced_ms,
+        Some(((to - from) * 1000 / S) as u32),
+        "how much of it is speech goes with it"
+    );
+    let decoded = pond_voice::dsp::decode_wav(&recording.wav).unwrap();
     assert_eq!(decoded.sample_rate, 16_000);
     assert_eq!(decoded.samples.len(), to - from, "the utterance, as heard");
     assert!(rig.take_heard_audio().is_none(), "handed over once");
@@ -342,8 +431,12 @@ async fn the_recording_behind_a_request_is_handed_over_once_and_never_for_silenc
 #[tokio::test]
 async fn speech_the_transcriber_cannot_word_reaches_only_a_model_that_hears() {
     for forward in [true, false] {
-        let (rig, ctl) = rig(WakeMode::HeyGoose, Says::new(&[""])).await;
-        rig.set_forward_unworded(forward);
+        let says = Arc::new(Says {
+            hears: AtomicBool::new(forward),
+            reads_all: true,
+            ..Says::default()
+        });
+        let (rig, ctl) = rig(WakeMode::HeyGoose, says).await;
         let listening = tokio::spawn({
             let rig = rig.clone();
             async move { rig.listen().await }
@@ -537,6 +630,7 @@ async fn a_wake_in_a_cut_segment_hears_the_request_out() {
         t: 0.0,
         start,
         end: at,
+        voiced: at - start,
         cut: true,
     });
     let activation = bounded("the wake", waiting).await.unwrap().unwrap();
@@ -804,14 +898,16 @@ async fn the_tap_reaches_the_ear_at_16_khz_ahead_of_the_microphone_it_overlaps()
 struct Paths(Mutex<Vec<&'static str>>);
 
 impl Transcriber for Paths {
-    fn transcribe(&self, _pcm: &[f32]) -> Result<String> {
+    fn transcribe(&self, _pcm: &[f32]) -> Result<Transcript> {
         self.0.lock().unwrap().push("transcribe");
-        Ok("hey goose tell me a story about a pond".into())
+        Ok(Transcript::Words(
+            "hey goose tell me a story about a pond".into(),
+        ))
     }
 
-    fn scan(&self, _pcm: &[f32]) -> Result<String> {
+    fn scan(&self, _pcm: &[f32]) -> Result<Transcript> {
         self.0.lock().unwrap().push("scan");
-        Ok("hey goose".into())
+        Ok(Transcript::Words("hey goose".into()))
     }
 }
 
@@ -823,6 +919,7 @@ fn the_opening_is_scanned_and_only_a_long_wake_is_transcribed_in_full() {
         start: 0,
         end: 3 * S,
         pcm: vec![0.0; 3 * S],
+        voiced: S,
         cut: false,
     };
     let woke = wake_in(&paths, &triggers, short).unwrap().unwrap();
@@ -834,6 +931,7 @@ fn the_opening_is_scanned_and_only_a_long_wake_is_transcribed_in_full() {
         start: 0,
         end: 20 * S,
         pcm: vec![0.0; 20 * S],
+        voiced: S,
         cut: false,
     };
     let woke = wake_in(&paths, &triggers, long).unwrap().unwrap();
@@ -851,6 +949,7 @@ fn a_long_segment_is_matched_on_its_opening_and_transcribed_whole_only_on_a_wake
         start: 0,
         end: 20 * S,
         pcm: vec![0.0; 20 * S],
+        voiced: 15 * S,
         cut: false,
     };
     let triggers = pond_voice::text::wake_triggers("hey goose", &[]);
@@ -862,6 +961,7 @@ fn a_long_segment_is_matched_on_its_opening_and_transcribed_whole_only_on_a_wake
         start: 0,
         end: 20 * S,
         pcm: vec![0.0; 20 * S],
+        voiced: S,
         cut: false,
     };
     let woke = wake_in(&*says, &triggers, long).unwrap().unwrap();
@@ -970,4 +1070,543 @@ async fn a_follow_up_that_echoes_the_ponds_reply_is_ignored() {
     ctl.emit(utterance(ctl.at() - S, ctl.at()));
     let heard = bounded("the follow-up", listening).await.unwrap().unwrap();
     assert_eq!(heard.as_deref(), Some(""));
+}
+
+/// A rig whose requests nobody transcribes, because the chat model hears them.
+async fn hearing_rig(wake: WakeMode, openings: &[&str]) -> (Arc<EarRig>, Ctl) {
+    rig(wake, Says::scanning_only(openings)).await
+}
+
+fn listening(rig: &Arc<EarRig>) -> tokio::task::JoinHandle<Result<Option<String>>> {
+    let rig = rig.clone();
+    tokio::spawn(async move { rig.listen().await })
+}
+
+/// "Hey goose" over the last second, with `voiced` samples of speech after the phrase, handed to
+/// the listen as the loop does. Returns that listen and the span the wake covered.
+async fn woken(
+    rig: &Arc<EarRig>,
+    ctl: &Ctl,
+    voiced: usize,
+) -> (
+    tokio::task::JoinHandle<Result<Option<String>>>,
+    usize,
+    usize,
+) {
+    let waiting = tokio::spawn({
+        let rig = rig.clone();
+        async move { rig.wait_for_activation_with_audio().await }
+    });
+    let at = ctl.at();
+    ctl.emit(wake(at - S, at - S / 2));
+    ctl.emit(spoken(at - S, at, voiced));
+    let activation = bounded("the wake", waiting).await.unwrap().unwrap();
+    rig.prime_with_captured(activation.captured_audio.unwrap());
+    (listening(rig), at - S, at)
+}
+
+fn recorded(rig: &EarRig) -> usize {
+    let recording = rig.take_heard_audio().expect("a recording");
+    pond_voice::dsp::decode_wav(&recording.wav)
+        .unwrap()
+        .samples
+        .len()
+}
+
+#[tokio::test]
+async fn a_request_in_the_wakes_own_breath_is_that_same_recording() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let (listen, start, end) = woken(&rig, &ctl, S / 2).await;
+    let heard = bounded("the request", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+    assert_eq!(recorded(&rig), end - start, "the wake's own audio");
+    assert!(ctl.listens().is_empty(), "nothing more was waited for");
+}
+
+#[tokio::test]
+async fn a_request_after_a_bare_wake_is_recorded_together_with_it() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let (listen, start, end) = woken(&rig, &ctl, 0).await;
+    ctl.until("the ear to go on listening", |l, _| l.listens == [start])
+        .await;
+    let (from, voiced) = ctl.log.lock().unwrap().goes_on[0];
+    assert!(from >= end, "the wait for the request counts from now");
+    assert_eq!(voiced, 0);
+    let to = ctl.at();
+    ctl.emit(spoken(start, to, S / 2));
+    let heard = bounded("the request", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+    assert_eq!(recorded(&rig), to - start, "from the wake to the end");
+}
+
+/// What it says meanwhile, as a reminder, would be heard as the request.
+#[tokio::test]
+async fn the_ear_says_so_for_as_long_as_somebody_is_listened_to() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let told = || ctl.attended.load(Ordering::SeqCst);
+    assert_eq!(told(), 0, "not while it waits for the wake word");
+    let listen = listening(&rig);
+    ctl.until("the ear to say it again", |_, _| told() >= 3)
+        .await;
+    ctl.emit(Event::Silence { t: 0.0 });
+    bounded("the listen", listen).await.unwrap().unwrap();
+    let last = told();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(told(), last, "nor once it is over");
+}
+
+/// Whisper can take longer over a request than the ear's last word on it lasts.
+#[tokio::test]
+async fn a_request_still_being_read_keeps_announcements_waiting_for_its_turn() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let listen = listening(&rig);
+    ctl.until("the listen", |l, _| l.listens.len() == 1).await;
+    let while_listening = ctl.attended_for.load(Ordering::SeqCst);
+    let to = ctl.at();
+    ctl.emit(spoken(to - S, to, S));
+    bounded("the listen", listen).await.unwrap().unwrap();
+    assert!(ctl.attended_for.load(Ordering::SeqCst) > while_listening);
+}
+
+/// Whisper loading and reading a long request can outlast one hold.
+#[tokio::test]
+async fn a_slow_read_goes_on_holding_announcements() {
+    let says = Arc::new(Says {
+        lines: Mutex::new(["what time is it".to_string()].into()),
+        takes: Duration::from_millis(2_500),
+        ..Says::default()
+    });
+    let (rig, ctl) = rig(WakeMode::HeyGoose, says).await;
+    let listen = listening(&rig);
+    ctl.until("the listen", |l, _| l.listens.len() == 1).await;
+    let to = ctl.at();
+    ctl.emit(spoken(to - S, to, S));
+    let heard = bounded("the listen", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some("what time is it"));
+    let held = ctl.held_for_a_turn.load(Ordering::SeqCst);
+    assert!(held >= 3, "once when heard and again each second: {held}");
+}
+
+/// Music comes back between a reply and its follow-up; only a request pauses it again.
+#[test]
+fn only_a_listen_with_a_request_in_it_keeps_music_paused() {
+    use crate::worker::ListenFrom;
+    let at = |asked| ListenFrom::At { sample: 0, asked };
+    assert!(ListenFrom::Since(Instant::now()).has_a_request());
+    assert!(ListenFrom::GoingOn { start: 0, after: 0 }.has_a_request());
+    assert!(at(true).has_a_request());
+    assert!(!at(false).has_a_request());
+    assert!(!ListenFrom::Now.has_a_request());
+}
+
+#[tokio::test]
+async fn a_bare_wake_then_silence_is_no_turn() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let (listen, ..) = woken(&rig, &ctl, 0).await;
+    ctl.until("the ear to go on listening", |l, _| l.listens.len() == 1)
+        .await;
+    ctl.emit(Event::Silence { t: 0.0 });
+    let heard = bounded("the quiet listen", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(""));
+    assert!(rig.take_heard_audio().is_none());
+}
+
+#[tokio::test]
+async fn a_blip_between_the_wake_and_the_request_costs_neither() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let blip = 2 * 512;
+    let (listen, start, _) = woken(&rig, &ctl, blip).await;
+    ctl.until("the listen after the wake", |l, _| l.listens == [start])
+        .await;
+    ctl.emit(spoken(start, ctl.at(), blip));
+    ctl.until("the listen after the blip", |l, _| {
+        l.listens == [start, start]
+    })
+    .await;
+    let to = ctl.at();
+    ctl.emit(spoken(start, to, S / 2));
+    let heard = bounded("the request", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+    assert_eq!(recorded(&rig), to - start);
+}
+
+/// Up to six seconds the opening scan is the whole request; past it, nobody read the rest.
+#[tokio::test]
+async fn a_segment_longer_than_the_scan_keeps_its_request() {
+    let (rig, ctl) = hearing_rig(WakeMode::Segments, &["Hey goose, tell me a"]).await;
+    ctl.until("nine seconds of audio", |_, at| at >= 9 * S)
+        .await;
+    let waiting = tokio::spawn({
+        let rig = rig.clone();
+        async move { rig.wait_for_activation_with_audio().await }
+    });
+    let at = ctl.at();
+    ctl.emit(segment(at - 7 * S, at));
+    let activation = bounded("the wake", waiting).await.unwrap().unwrap();
+    rig.prime_with_captured(activation.captured_audio.unwrap());
+    let heard = bounded("the request", listening(&rig))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+    assert_eq!(recorded(&rig), 7 * S);
+    assert!(ctl.listens().is_empty());
+}
+
+/// A captured clip the ear has no place for in its own ring is still the start of the recording.
+#[tokio::test]
+async fn a_capture_with_too_little_after_the_phrase_opens_the_recording() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    rig.prime_with_captured(pond_ear::wav::encode_wav16(&vec![0.0; S], 16_000));
+    let listen = listening(&rig);
+    ctl.until("the listen after the capture", |l, _| l.listens.len() == 1)
+        .await;
+    let to = ctl.at();
+    ctl.emit(utterance(to - S / 2, to));
+    let heard = bounded("the request", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+    assert_eq!(recorded(&rig), S + S / 2);
+}
+
+/// Two seconds long, and one click in it is all anyone said.
+#[tokio::test]
+async fn a_noise_on_a_follow_up_starts_no_turn_however_long_its_recording() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let listen = listening(&rig);
+    ctl.until("the follow-up listen", |l, _| l.listens.len() == 1)
+        .await;
+    let to = ctl.at();
+    ctl.emit(spoken(to - 2 * S, to, 512));
+    ctl.until("the listen after the noise", |l, _| l.listens.len() == 2)
+        .await;
+    assert_eq!(ctl.listens()[1], to, "nothing of the noise is kept");
+    ctl.emit(Event::Silence { t: 0.0 });
+    let heard = bounded("the follow-up", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(""));
+    assert!(rig.take_heard_audio().is_none());
+}
+
+/// The words the wake was matched on are the only ones there are to know the pond's own voice by.
+#[tokio::test]
+async fn an_unread_wake_is_still_checked_against_the_ponds_own_words() {
+    let echo = "Goose left the pond to see the wide world";
+    let says = Says::scanning_only(&[echo]);
+    let (rig, ctl) = rig_for(WakeMode::Segments, says.clone(), "goose").await;
+    ctl.until("nine seconds of audio", |_, at| at >= 9 * S)
+        .await;
+    let hook = rig.state_hook();
+    hook(WorkflowState::Thinking);
+    rig.spoken_hook()(echo);
+    hook(WorkflowState::Speak);
+    ctl.until("Speak", |l, _| l.states.len() == 2).await;
+    let mut watch = tokio::spawn({
+        let rig = rig.clone();
+        async move { rig.wait_for_interrupt().await }
+    });
+    let at = ctl.at();
+    ctl.emit(segment(at - 7 * S, at));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), &mut watch)
+            .await
+            .is_err(),
+        "the pond's own words interrupted its reply"
+    );
+    assert_eq!(says.calls(), 1, "the segment was matched");
+}
+
+/// The household can change the chat model while the room runs.
+#[tokio::test]
+async fn whether_the_model_hears_is_asked_for_every_request() {
+    let says = Says::scanning_only(&["Hey goose, what time is it?", "Hey goose, thank you."]);
+    let (rig, ctl) = rig(WakeMode::HeyGoose, says.clone()).await;
+    for (hears, expected) in [
+        (false, "what time is it?"),
+        (true, UNWORDED_SPEECH),
+        (false, "thank you."),
+    ] {
+        says.hears.store(hears, Ordering::SeqCst);
+        let (listen, ..) = woken(&rig, &ctl, S / 2).await;
+        let heard = bounded("the request", listen).await.unwrap().unwrap();
+        assert_eq!(heard.as_deref(), Some(expected), "hears: {hears}");
+    }
+}
+
+/// "Hey goose, lights off" can leave 180 ms past the phrase and the ping.
+#[tokio::test]
+async fn a_short_request_with_nothing_after_it_is_sent_once_the_wait_is_over() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let (listen, start, end) = woken(&rig, &ctl, S * 18 / 100).await;
+    ctl.until("the ear to go on listening", |l, _| l.listens == [start])
+        .await;
+    ctl.emit(Event::Silence { t: 0.0 });
+    let heard = bounded("the request", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+    assert_eq!(recorded(&rig), end - start, "the wake's own audio");
+}
+
+#[tokio::test]
+async fn short_words_after_a_wake_add_up_to_a_request() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let (listen, start, _) = woken(&rig, &ctl, 0).await;
+    ctl.until("the ear to go on listening", |l, _| l.listens == [start])
+        .await;
+    let stop = S / 5;
+    ctl.emit(spoken(start, ctl.at(), stop));
+    ctl.until("the listen after the first word", |l, _| {
+        l.listens == [start, start]
+    })
+    .await;
+    let to = ctl.at();
+    ctl.emit(spoken(start, to, stop));
+    let heard = bounded("the request", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+    assert_eq!(recorded(&rig), to - start);
+}
+
+#[tokio::test]
+async fn a_click_after_a_bare_wake_is_no_turn() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let (listen, ..) = woken(&rig, &ctl, 2 * 512).await;
+    ctl.until("the ear to go on listening", |l, _| l.listens.len() == 1)
+        .await;
+    ctl.emit(Event::Silence { t: 0.0 });
+    let heard = bounded("the quiet listen", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(""));
+    assert!(rig.take_heard_audio().is_none());
+}
+
+/// tiny.en can read the phrase and miss a request in another language after it.
+#[tokio::test]
+async fn speech_after_the_phrase_the_scan_could_not_read_is_still_the_request() {
+    let (rig, ctl) = hearing_rig(WakeMode::Segments, &["Hey goose."]).await;
+    ctl.until("four seconds of audio", |_, at| at >= 4 * S)
+        .await;
+    let waiting = tokio::spawn({
+        let rig = rig.clone();
+        async move { rig.wait_for_activation_with_audio().await }
+    });
+    let at = ctl.at();
+    ctl.emit(segment(at - 3 * S, at));
+    let activation = bounded("the wake", waiting).await.unwrap().unwrap();
+    rig.prime_with_captured(activation.captured_audio.unwrap());
+    let heard = bounded("the request", listening(&rig))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+    assert_eq!(recorded(&rig), 3 * S);
+    assert!(ctl.listens().is_empty(), "nothing more was waited for");
+}
+
+/// The wake word is anybody's: said while the ear waits for someone else's answer, it is a new
+/// request, and it goes back to the loop's wait so the loop learns whose it is.
+#[tokio::test]
+async fn the_wake_word_in_a_follow_up_opens_a_request_of_its_own() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    rig.set_household(enrolled(&["amina", "zawadi"]));
+    let said_by = |who: &str, start, end| {
+        *ctl.voice.lock().unwrap() = Some(who.to_string());
+        Event::Wake {
+            t: 0.0,
+            p: 0.99,
+            start,
+            end,
+            who: Some(who.to_string()),
+            score: 0.9,
+        }
+    };
+    let wait = |rig: &Arc<EarRig>| {
+        let rig = rig.clone();
+        tokio::spawn(async move { rig.wait_for_activation_with_audio().await })
+    };
+    let waiting = wait(&rig);
+    let at = ctl.at();
+    ctl.emit(said_by("amina", at - S, at - S / 2));
+    ctl.emit(spoken(at - S, at, S / 2));
+    let activation = bounded("Amina's wake", waiting).await.unwrap().unwrap();
+    rig.prime_with_captured(activation.captured_audio.unwrap());
+    bounded("her request", listening(&rig))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let follow_up = listening(&rig);
+    ctl.until("the follow-up listen", |l, _| l.listens.len() == 1)
+        .await;
+    let at = ctl.at();
+    ctl.emit(said_by("zawadi", at - S, at - S / 2));
+    ctl.emit(spoken(at - S, at, S / 2));
+    let heard = bounded("the follow-up", follow_up).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(""), "it was not Amina's answer");
+    let activation = bounded("Zawadi's wake", wait(&rig)).await.unwrap().unwrap();
+    assert_eq!(
+        activation.speaker.map(|s| s.profile_id).as_deref(),
+        Some("zawadi")
+    );
+    rig.prime_with_captured(activation.captured_audio.unwrap());
+    let heard = bounded("his request", listening(&rig)).await.unwrap();
+    assert_eq!(heard.unwrap().as_deref(), Some(UNWORDED_SPEECH));
+    assert_eq!(recorded(&rig), S);
+}
+
+/// With no wake word to wait for, nobody would collect the wake: it stays part of the listen.
+#[tokio::test]
+async fn a_loop_that_never_waits_for_a_wake_hears_it_as_speech() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let listen = listening(&rig);
+    ctl.until("the listen", |l, _| l.listens.len() == 1).await;
+    let at = ctl.at();
+    ctl.emit(wake(at - S, at - S / 2));
+    ctl.emit(spoken(at - S, at, S / 2));
+    let heard = bounded("the request", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+}
+
+/// The reply was playing until the interrupt, so its end is after the words that interrupted it.
+#[tokio::test]
+async fn a_voice_over_a_playing_reply_is_heard_from_its_first_word() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let hook = rig.state_hook();
+    hook(WorkflowState::Thinking);
+    hook(WorkflowState::Speak);
+    rig.tap()(&vec![0.1; 24_000], 24_000);
+    ctl.until("the reply to play", |l, _| {
+        l.states.len() == 2 && !l.played.is_empty()
+    })
+    .await;
+    let watch = tokio::spawn({
+        let rig = rig.clone();
+        async move { rig.wait_for_interrupt().await }
+    });
+    let at = ctl.at();
+    let onset = at - 4_800;
+    ctl.emit(barge(onset, at, Some("p-ana")));
+    let interrupt = bounded("the interrupt", watch).await.unwrap();
+    rig.prime_with_onset(interrupt.onset);
+    let listen = listening(&rig);
+    ctl.until("the listen from the onset", |l, _| l.listens == [onset])
+        .await;
+    assert_eq!(
+        ctl.log.lock().unwrap().goes_on[0].1,
+        4_800,
+        "the words that interrupted are speech already heard"
+    );
+    let to = ctl.at();
+    ctl.emit(spoken(onset, to, 4_800));
+    let heard = bounded("what was said", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+    assert_eq!(recorded(&rig), to - onset);
+}
+
+/// With a custom phrase the request is whole before the interrupt, so it began under the reply.
+#[tokio::test]
+async fn a_custom_wake_phrase_over_a_playing_reply_keeps_its_request() {
+    let (rig, ctl) = rig(
+        WakeMode::Segments,
+        Says::new(&["Hey goose, stop the music"]),
+    )
+    .await;
+    let hook = rig.state_hook();
+    hook(WorkflowState::Thinking);
+    hook(WorkflowState::Speak);
+    rig.tap()(&vec![0.1; 24_000], 24_000);
+    ctl.until("the reply to play", |l, _| {
+        l.states.len() == 2 && !l.played.is_empty()
+    })
+    .await;
+    let watch = tokio::spawn({
+        let rig = rig.clone();
+        async move { rig.wait_for_interrupt().await }
+    });
+    let at = ctl.at();
+    ctl.emit(segment(at - S, at));
+    let interrupt = bounded("the interrupt", watch).await.unwrap();
+    rig.prime_with_onset(interrupt.onset);
+    let heard = bounded("the request", listening(&rig))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(heard.as_deref(), Some("stop the music"));
+    assert!(ctl.listens().is_empty(), "nothing had to be said again");
+}
+
+/// A reply can end with a question while a member is teaching the pond their voice.
+#[tokio::test]
+async fn a_listen_asked_for_while_paused_ends_at_once() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    rig.pause_until(Some(Instant::now() + Duration::from_secs(60)));
+    let listen = listening(&rig);
+    let at = ctl.at();
+    ctl.emit(utterance(at - S, at));
+    let heard = bounded("the paused listen", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(""));
+    assert!(ctl.listens().is_empty(), "the ear never began to listen");
+}
+
+const QUIET: Duration = Duration::from_millis(150);
+
+/// Waits for the ear to be quiet, or not. A stalled thread only delays it: without a touch
+/// `quiet_for` never comes down again.
+async fn until_quiet(rig: &EarRig, quiet: bool, why: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (rig.quiet_for() >= QUIET) != quiet {
+        assert!(Instant::now() < deadline, "quiet should be {quiet}: {why}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_ear_is_not_quiet_from_a_requests_first_word_until_it_is_answered() {
+    let (rig, ctl) = rig(WakeMode::HeyGoose, Says::new(&["Hey goose, add milk"])).await;
+    let rest = QUIET * 2;
+    until_quiet(&rig, true, "nobody has spoken").await;
+    ctl.speaking.store(true, Ordering::SeqCst);
+    tokio::time::sleep(rest).await;
+    until_quiet(&rig, false, "somebody is speaking").await;
+    let mut waiting = tokio::spawn({
+        let rig = rig.clone();
+        async move { rig.wait_for_activation_with_audio().await }
+    });
+    // A pause inside the request: no speech, and the loop still waits for the wake.
+    ctl.emit(wake(ctl.at() - S, ctl.at()));
+    ctl.speaking.store(false, Ordering::SeqCst);
+    assert!(tokio::time::timeout(rest, &mut waiting).await.is_err());
+    until_quiet(&rig, false, "its request is being endpointed").await;
+    ctl.emit(utterance(ctl.at() - S, ctl.at()));
+    bounded("the wake", waiting).await.unwrap().unwrap();
+    until_quiet(&rig, true, "the loop has the request").await;
+    let hook = rig.state_hook();
+    hook(WorkflowState::Speak);
+    tokio::time::sleep(rest).await;
+    until_quiet(&rig, false, "it is being answered").await;
+    hook(WorkflowState::Wait);
+    until_quiet(&rig, true, "the answer is over").await;
+}
+
+/// "Hey goose" said again while the first request is still being read ends with that turn.
+#[tokio::test]
+async fn a_wake_the_turn_overtook_does_not_keep_the_ear_from_being_quiet() {
+    let (rig, ctl) = rig(WakeMode::HeyGoose, Says::new(&[])).await;
+    until_quiet(&rig, true, "nobody has spoken").await;
+    let hook = rig.state_hook();
+    hook(WorkflowState::Listen);
+    ctl.emit(wake(ctl.at() - S, ctl.at()));
+    until_quiet(&rig, false, "it is being endpointed").await;
+    hook(WorkflowState::Thinking);
+    hook(WorkflowState::Wait);
+    until_quiet(&rig, true, "the turn it was said over has ended").await;
+}
+
+#[tokio::test]
+async fn the_ear_is_not_quiet_while_a_segment_is_matched() {
+    let says = Arc::new(Says {
+        takes: Duration::from_secs(2),
+        scans_slowly: true,
+        ..Says::default()
+    });
+    let (rig, ctl) = rig(WakeMode::Segments, says).await;
+    ctl.emit(segment(ctl.at() - S, ctl.at()));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(rig.quiet_for() < QUIET, "Whisper is still reading it");
+    until_quiet(&rig, true, "it held no wake phrase").await;
 }

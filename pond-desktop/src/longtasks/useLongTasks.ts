@@ -63,12 +63,15 @@ export function useLongTasks(sessionId: string | null, anchored: readonly string
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
   const lastSession = useRef<string | null>(null);
+  /** Rises with each other conversation: an answer asked for before belongs to the last one. */
+  const generation = useRef(0);
 
   // Another conversation starts clean. Arriving at a first id from none keeps what a live turn found.
   useEffect(() => {
     const before = lastSession.current;
     lastSession.current = sessionId;
     if (before !== null && before !== sessionId) {
+      generation.current += 1;
       asked.current = new Set();
       setTasks({});
       setGone({});
@@ -89,11 +92,16 @@ export function useLongTasks(sessionId: string | null, anchored: readonly string
 
   const load = useCallback(
     async (id: string): Promise<void> => {
+      const mine = generation.current;
       try {
-        merge([await api.getLongTask(id)]);
+        const task = await api.getLongTask(id);
+        if (generation.current === mine) merge([task]);
       } catch (e) {
-        if (e instanceof ApiError && e.status === 404) setGone((all) => ({ ...all, [id]: true }));
-        else setUnreadable((all) => ({ ...all, [id]: reasonOf(e) }));
+        if (generation.current !== mine) return;
+        if (e instanceof ApiError && e.status === 404) {
+          setTasks((all) => without(all, id));
+          setGone((all) => ({ ...all, [id]: true }));
+        } else setUnreadable((all) => ({ ...all, [id]: reasonOf(e) }));
       }
     },
     [merge],
@@ -160,12 +168,14 @@ export function useLongTasks(sessionId: string | null, anchored: readonly string
 
   const stop = useCallback(
     async (id: string): Promise<void> => {
+      const mine = generation.current;
       setStopping((all) => ({ ...all, [id]: true }));
       setStopErrors((all) => without(all, id));
       try {
         await api.cancelLongTask(id);
-        await load(id);
+        if (generation.current === mine) await load(id);
       } catch (e) {
+        if (generation.current !== mine) return;
         // A 409 means it had already ended: the fresh read says how, so it is no error.
         if (e instanceof ApiError && e.status === 409) await load(id);
         else setStopErrors((all) => ({ ...all, [id]: `Could not stop it. ${reasonOf(e)}` }));
@@ -178,12 +188,14 @@ export function useLongTasks(sessionId: string | null, anchored: readonly string
 
   const extend = useCallback(
     async (id: string): Promise<void> => {
+      const mine = generation.current;
       setExtending((all) => ({ ...all, [id]: true }));
       setStopErrors((all) => without(all, id));
       try {
         await api.extendLongTask(id);
-        await load(id);
+        if (generation.current === mine) await load(id);
       } catch (e) {
+        if (generation.current !== mine) return;
         if (e instanceof ApiError && e.status === 409) await load(id);
         else setStopErrors((all) => ({ ...all, [id]: `Could not give it more time. ${reasonOf(e)}` }));
       } finally {

@@ -1,9 +1,11 @@
 use crate::models::domain::message::ImageAttachment;
+use crate::user_data::domain::message_note::MessageNote;
 use crate::user_data::domain::session::{
-    ExtractionCursor, MessageAttachment, Session, SessionIdentity, SessionMessage,
+    ExtractionCursor, MessageAttachment, Session, SessionIdentity, SessionMessage, SessionSurface,
 };
 use crate::user_data::ports::session_storage::{SessionStorage, SessionStorageError};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -23,6 +25,7 @@ pub struct InMemorySessionStorage {
     extraction_cursors: Arc<RwLock<HashMap<String, ExtractionCursor>>>,
     /// GIAP session id -> who the pond believes spoke; modelled, as the default drops writes.
     identities: Arc<RwLock<HashMap<String, SessionIdentity>>>,
+    locked: AtomicBool,
 }
 
 impl InMemorySessionStorage {
@@ -36,7 +39,23 @@ impl InMemorySessionStorage {
             title_provenance: Arc::new(RwLock::new(HashMap::new())),
             extraction_cursors: Arc::new(RwLock::new(HashMap::new())),
             identities: Arc::new(RwLock::new(HashMap::new())),
+            locked: AtomicBool::new(false),
         }
+    }
+
+    /// While `true`, a turn's writes fail as they do in SQLite when another writer holds the
+    /// database past the busy timeout; reads still answer.
+    pub fn set_locked(&self, locked: bool) {
+        self.locked.store(locked, Ordering::SeqCst);
+    }
+
+    fn writable(&self) -> Result<(), SessionStorageError> {
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(SessionStorageError::StorageError(
+                "database is locked".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Write a machine-chosen title and its provenance. Leaves `updated_at` alone, as SQLite
@@ -75,6 +94,7 @@ impl Default for InMemorySessionStorage {
 #[async_trait::async_trait]
 impl SessionStorage for InMemorySessionStorage {
     async fn create_session(&self, session_id: String) -> Result<Session, SessionStorageError> {
+        self.writable()?;
         let session = Session::new(session_id.clone());
         self.sessions
             .write()
@@ -82,6 +102,23 @@ impl SessionStorage for InMemorySessionStorage {
             .insert(session_id.clone(), session.clone());
         self.messages.write().await.insert(session_id, Vec::new());
         Ok(session)
+    }
+
+    /// First write wins, and a missing row is no error, as in SQLite.
+    async fn mark_surface(
+        &self,
+        session_id: &str,
+        surface: SessionSurface,
+        device_id: Option<&str>,
+    ) -> Result<(), SessionStorageError> {
+        self.writable()?;
+        if let Some(session) = self.sessions.write().await.get_mut(session_id) {
+            if session.surface.is_none() {
+                session.surface = Some(surface);
+                session.surface_device_id = device_id.map(str::to_string);
+            }
+        }
+        Ok(())
     }
 
     async fn get_session(&self, session_id: &str) -> Result<Session, SessionStorageError> {
@@ -99,6 +136,7 @@ impl SessionStorage for InMemorySessionStorage {
         message: SessionMessage,
     ) -> Result<SessionMessage, SessionStorageError> {
         self.get_session(&session_id).await?;
+        self.writable()?;
 
         let mut messages = self.messages.write().await;
         if let Some(msgs) = messages.get_mut(&session_id) {
@@ -108,6 +146,21 @@ impl SessionStorage for InMemorySessionStorage {
         }
 
         Ok(message)
+    }
+
+    async fn set_message_note(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        note: &MessageNote,
+    ) -> Result<(), SessionStorageError> {
+        let mut messages = self.messages.write().await;
+        let message = messages
+            .get_mut(session_id)
+            .and_then(|all| all.iter_mut().find(|m| m.id == message_id))
+            .ok_or_else(|| SessionStorageError::MessageNotFound(message_id.to_string()))?;
+        message.note = (!note.is_empty()).then(|| note.clone());
+        Ok(())
     }
 
     async fn get_messages(
@@ -244,6 +297,7 @@ impl SessionStorage for InMemorySessionStorage {
     ) -> Result<(), SessionStorageError> {
         // Needs the row, like SQLite: an attribution must never be accepted and then dropped.
         self.get_session(session_id).await?;
+        self.writable()?;
         self.identities
             .write()
             .await

@@ -313,10 +313,20 @@ fn an_utterance_ends_800_ms_after_the_speech_and_a_lone_listen_times_out() {
         .iter()
         .filter(|e| matches!(e, Event::Utterance { .. }))
         .collect();
-    let [Event::Utterance { t, start, end }] = utterances[..] else {
+    let [Event::Utterance {
+        t,
+        start,
+        end,
+        voiced,
+    }] = utterances[..]
+    else {
         panic!("{ev:?}")
     };
     assert_eq!(*start, 0);
+    assert!(
+        *voiced > S && *voiced <= *end,
+        "{voiced} voiced samples in two seconds of speech"
+    );
     assert!(
         end.abs_diff(speech_end) <= 1_600,
         "end {end}, speech ended at {speech_end}"

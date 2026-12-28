@@ -14,7 +14,7 @@ use crate::user_data::domain::profile_interview::{
     Interview, InterviewRefusal, InterviewStatus, NoteDraft, Topic,
 };
 use crate::user_data::domain::prompt_extra::PromptExtra;
-use crate::user_data::domain::session::SessionMessage;
+use crate::user_data::domain::session::{IdentificationSource, SessionIdentity, SessionMessage};
 use crate::user_data::ports::profile::ProfileRepository;
 use crate::user_data::ports::profile_interview::ProfileInterviewRepository;
 use crate::user_data::ports::prompt_extra::PromptExtraRepository;
@@ -115,6 +115,15 @@ impl InterviewService {
 
         let session_id = uuid::Uuid::new_v4().to_string();
         self.sessions.create_session(session_id.clone()).await?;
+        // Theirs from the first question, which already says what it is about.
+        let theirs = SessionIdentity {
+            profile_id: Some(profile_id.to_string()),
+            source: IdentificationSource::Explicit,
+            confidence: None,
+        };
+        self.sessions
+            .set_session_identity(&session_id, &theirs)
+            .await?;
         if let Err(e) = self
             .sessions
             .update_title(&session_id, INTERVIEW_SESSION_TITLE.to_string())
@@ -425,6 +434,20 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// Its first question already says what it is about, so it is never nobody's.
+    #[tokio::test]
+    async fn an_interview_is_its_members_before_they_answer() {
+        let f = fixture().await;
+        let i = f.service.start("amina", t0()).await.unwrap();
+        let identity = f
+            .service
+            .sessions
+            .get_session_identity(&i.session_id)
+            .await
+            .unwrap();
+        assert_eq!(identity.profile_id.as_deref(), Some("amina"));
     }
 
     #[tokio::test]

@@ -47,12 +47,13 @@ interactive menu.
 | `litert status` | The LiteRT-LM C API library goose's `litert` backend loads for `.litertlm` models: recorded packages, verified |
 | `litert build [macos-arm64\|linux-arm64]` | Build, package, verify and record the library; default platform is this host's |
 | `litert import DIR` | Take in a package built on another host |
-| `onnxruntime status` | Jetson: the GPU ONNX Runtime the vision and face models run on (TensorRT, then CUDA), verified against its manifest, and any build of it with its phase and progress |
+| `onnxruntime status` | Jetson: the GPU ONNX Runtime (TensorRT, then CUDA), verified against its manifest: which install the pond loads (a source build of the pin first, then NVIDIA's package) and any build with its phase and progress |
+| `onnxruntime install` | Jetson (JetPack 6): download NVIDIA's `onnxruntime-gpu` package from the Jetson AI Lab index, check it against its pinned sha256, take its libraries, check on the device that each resolves and that the runtime loads its CUDA and TensorRT providers, and install it under `<data_dir>/lib/onnxruntime-gpu/1.24.0/`. Nothing is installed when any check fails. `giap.sh install` runs it on a Jetson; the pond loads it on its next start |
 | `onnxruntime build` | Jetson: build ONNX Runtime from source as onnxruntime.ai documents it, in the background (hours, logged to `~/.giap/onnxruntime/build.log`, resumable), install it under `<data_dir>/lib/onnxruntime-gpu/`, remove the 2.5 GB build tree (the wheel stays in `~/.giap/onnxruntime/dist/`), then build the TensorRT engines. Stops the pond while the build needs its memory and starts it again afterwards. With the install current for the device's CUDA and TensorRT, it only checks the engines |
 | `models pairings` | Regenerate the vision pairing table from Hugging Face |
 | `wifi-grant [remove\|status]` | Linux: install, remove or report the polkit grant that lets the pond's user join Wi-Fi from the BLE setup channel (uses sudo) |
 | `test-pond [on\|off\|status]` | Mark this pond as a Jarida test Pond, whose debug switch a paired phone may turn on to show household content in the logs, or a home Pond again; run as the pond's own account. See [`pond-server test-pond`](#test-pond) |
-| `reliability [DAYS]` | How dependably the pond delivered over the last DAYS (7): notices queued, woken, fetched, shown and opened, messages left without a reply, phones gone quiet, stops, and whether the push keys are present. Reads the databases as the pond's own account; see [`pond-server reliability`](#reliability) |
+| `reliability [DAYS]` | How dependably the pond delivered over the last DAYS (7): power and internet cuts, notices queued, woken, fetched, shown and opened, messages left without a reply, phones gone quiet, stops, and whether the push keys are present. Reads the databases as the pond's own account; see [`pond-server reliability`](#reliability) |
 | `admin-card [show\|rotate]` | My Pond's admin card: make it as the pond's user, seal a recovery copy (the TPM on a Jetson, a root-only file without one, the Keychain on macOS) and, on a Jetson, let the pond's user switch power modes and restart (uses sudo). `show` prints the sealed card again; `rotate` replaces it and locks every phone. See [pond administrator](architecture/pond-administrator.md) |
 | `service-account [undo\|status]` | Linux: run the pond as its own locked system account, `agamemnon` (no password, shell `/usr/sbin/nologin`). Stops the pond, makes the account, moves the data directory to `/var/lib/goose-in-a-pond` (a link stays at the old path), writes a system unit with `User=agamemnon`, points the power rule and the Wi-Fi grant at it, and starts it (uses sudo). `undo` puts back the account, unit and data directory it came from; `status` is the doctor line. See [pond administrator](architecture/pond-administrator.md#the-service-account) |
 | `provision --host HOST --key FILE [...]` | Operator machine: save a pond's printed setup card and give it a device certificate over SSH. Must be the first argument; runs `scripts/provision-device.sh` |
@@ -422,10 +423,12 @@ test-pond` does that for you.
 pond-server reliability [--days <N>] [--json]
 ```
 
-Reads the pond's own record, read-only, whether or not the server is running: of the notices
+Reads the pond's own record, read-only, whether or not the server is running: the power and internet
+cuts of the last `N` days, each with when it ended and how long it lasted when that is known; of the notices
 queued for phones in the last `N` days (default 7), how many were woken, fetched (and how many
 within a minute, or after an hour), shown, opened, or said in the room because no phone fetched
-them; how many messages were left without a reply; how many phones are paired, hold a push token or
+them; how many messages were left without a reply, not counting a spoken one the person
+interrupted; how many phones are paired, hold a push token or
 have gone quiet; how many times the pond stopped; and whether the Android and Apple push keys are
 in `<data_dir>/secrets/`. Test devices are left out. `--json` prints the same as
 `GET /api/v1/admin/reliability`.

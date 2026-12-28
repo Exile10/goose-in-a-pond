@@ -8,7 +8,9 @@ use pond_api::{build_router, AppState};
 use pond_core::shared::mocks::mock_agent::MockAgent;
 use pond_core::user_data::domain::onboarding::OnboardingStep;
 use pond_core::user_data::domain::profile::CreateProfileRequest;
-use pond_core::user_data::domain::session::{IdentificationSource, SessionIdentity};
+use pond_core::user_data::domain::session::{
+    IdentificationSource, SessionIdentity, SessionSurface,
+};
 use pond_core::user_data::mocks::mock_memory::MockMemoryRepository;
 use pond_core::user_data::mocks::mock_sensor::{MockCameraStorage, MockSensorStorage};
 use pond_core::user_data::mocks::mock_settings::MockSettingsRepository;
@@ -267,6 +269,10 @@ async fn unidentified_session(h: &Harness, id: &str) -> String {
 async fn session_of(h: &Harness, id: &str, profile_id: &str) -> String {
     h.storage.create_session(id.to_string()).await.unwrap();
     h.storage
+        .mark_surface(id, SessionSurface::Pond, None)
+        .await
+        .unwrap();
+    h.storage
         .set_session_identity(
             id,
             &SessionIdentity {
@@ -282,6 +288,11 @@ async fn session_of(h: &Harness, id: &str, profile_id: &str) -> String {
 
 // ── HTTP helpers ─────────────────────────────────────────────────────────────
 
+/// The pond's own screen: only there does a session bound as `Explicit` say who is asking.
+fn own_screen() -> axum::extract::ConnectInfo<std::net::SocketAddr> {
+    axum::extract::ConnectInfo(([127, 0, 0, 1], 40_000).into())
+}
+
 async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
     let resp = app
         .clone()
@@ -290,6 +301,7 @@ async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
                 .method("GET")
                 .uri(uri)
                 .header("Authorization", "Bearer test-token")
+                .extension(own_screen())
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -313,6 +325,7 @@ async fn post_json(app: &axum::Router, uri: &str, body: Value) -> (StatusCode, V
                 .method("POST")
                 .uri(uri)
                 .header("Authorization", "Bearer test-token")
+                .extension(own_screen())
                 .header("Content-Type", "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -335,6 +348,7 @@ async fn delete_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
                 .method("DELETE")
                 .uri(uri)
                 .header("Authorization", "Bearer test-token")
+                .extension(own_screen())
                 .body(Body::empty())
                 .unwrap(),
         )

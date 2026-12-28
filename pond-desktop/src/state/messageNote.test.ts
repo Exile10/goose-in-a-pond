@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addReceipt, fromLine, mergeStoredNote, readNote, receiptLine } from "./messageNote";
+import { addReceipt, askAgainText, fromLine, mergeStoredNote, readNote, receiptLine, typedWithVoiceNote } from "./messageNote";
 
 describe("readNote", () => {
   it("reads a full note", () => {
@@ -13,9 +13,39 @@ describe("readNote", () => {
     expect(note?.suggestion?.state).toBe("open");
   });
 
+  it("keeps a note that only says the turn was interrupted", () => {
+    expect(readNote({ interrupted: true })).toEqual({ interrupted: true });
+    expect(readNote({ interrupted: "yes" })).toBeUndefined();
+  });
+
   it("drops what it does not know instead of throwing", () => {
     expect(readNote(null)).toBeUndefined();
     expect(readNote({ from: { kind: "bogus", label: "x" }, receipts: [{ kind: "reminder", outcome: "maybe", what: "x" }], suggestion: { noticed: "a" } })).toBeUndefined();
+  });
+});
+
+describe("what Goose heard", () => {
+  it("reads the words whoever made them out, and nothing from a note without any", () => {
+    for (const by of ["whisper", "someone new", undefined]) {
+      expect(readNote({ heard: { text: "how far is Ndenderu", by } })).toEqual({ heard: { text: "how far is Ndenderu" } });
+    }
+    expect(readNote({ heard: { text: " ", by: "whisper" } })).toBeUndefined();
+  });
+
+  it("knows the marks stored for a spoken message, and not words that mention one", () => {
+    expect(typedWithVoiceNote("[Voice note]")).toBe("");
+    expect(typedWithVoiceNote(" [spoken]\n")).toBe("");
+    expect(typedWithVoiceNote("About the roof\n[Voice note]")).toBe("About the roof");
+    expect(typedWithVoiceNote("what is a [Voice note]?")).toBeNull();
+  });
+
+  it("asks again in words, never with the mark, and not at all without words", () => {
+    const heard = { heard: { text: "how far is Ndenderu" } };
+    expect(askAgainText("[Voice note]", heard)).toBe("how far is Ndenderu");
+    expect(askAgainText("For Saturday\n[Voice note]", heard)).toBe("For Saturday\nhow far is Ndenderu");
+    expect(askAgainText("[Voice note]", undefined)).toBeNull();
+    expect(askAgainText("For Saturday\n[Voice note]", {})).toBeNull();
+    expect(askAgainText("what time is it?", undefined)).toBe("what time is it?");
   });
 });
 

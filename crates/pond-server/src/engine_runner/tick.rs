@@ -10,9 +10,9 @@ use pond_core::user_data::domain::anchor::{
     Anchor, AnchorKind, AnchorOrigin, AnchorState, Deliverable, DeliverableState,
 };
 use pond_core::user_data::domain::engine_job::{
-    is_engine_task, EngineJob, JobClass, JobKind, JobState,
+    is_engine_task, tasks_to_prune, EngineJob, JobClass, JobKind, JobState,
 };
-use pond_core::user_data::domain::profile::{ProfileScope, Role};
+use pond_core::user_data::domain::profile::{Profile, ProfileScope, Role};
 use pond_core::user_data::services::engine::recipes::{deliverable_title, standing_of, Standing};
 use pond_core::user_data::services::engine::tick::{plan_tick, TickAction, TickSnapshot};
 use pond_core::user_data::services::fact_sheet::{is_due, request_rebuild, REBUILD_AFTER_MEMORIES};
@@ -53,6 +53,8 @@ pub struct TickReport {
     pub interests_followed: usize,
     /// Questions asked about guessed interests.
     pub interests_asked: usize,
+    /// Settled background tasks deleted past the newest few of each kind.
+    pub tasks_pruned: usize,
 }
 
 impl TickReport {
@@ -84,6 +86,7 @@ pub async fn tick(deps: &EngineDeps, now: DateTime<Utc>) -> TickReport {
         }
     };
     report.pictures_deleted = pictures::tend(deps, &members, now).await;
+    report.tasks_pruned = prune_tasks(deps, &members).await;
     cards::purge(deps, now).await;
     let open_jobs = deps.jobs.open().await.unwrap_or_default();
     for member in members.iter().filter(|p| p.role != Role::Guest) {
@@ -104,10 +107,36 @@ pub async fn tick(deps: &EngineDeps, now: DateTime<Utc>) -> TickReport {
             pictures_deleted = report.pictures_deleted,
             interests_followed = report.interests_followed,
             interests_asked = report.interests_asked,
+            tasks_pruned = report.tasks_pruned,
             "the engine's tick changed something"
         );
     }
     report
+}
+
+/// Deletes each member's settled background tasks past the newest few of each kind, and returns
+/// how many went. The jobs keep their outcome line; only the task, its steps and its artifacts go.
+async fn prune_tasks(deps: &EngineDeps, members: &[Profile]) -> usize {
+    let mut pruned = 0;
+    for member in members {
+        let jobs = match deps.jobs.recent(&member.id, JOBS_SCANNED).await {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                tracing::warn!(member = %member.id, error = %e, "the engine could not read a member's jobs to prune");
+                continue;
+            }
+        };
+        for task in tasks_to_prune(&jobs) {
+            match deps.tasks.delete_task(&task).await {
+                Ok(true) => pruned += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(task = %task, error = %e, "a settled engine task could not be pruned")
+                }
+            }
+        }
+    }
+    pruned
 }
 
 /// Closes the open jobs whose long task was cancelled, failed or removed.

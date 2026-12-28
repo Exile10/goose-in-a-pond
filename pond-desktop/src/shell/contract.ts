@@ -62,6 +62,8 @@ export interface ShellEvents {
   "voice-error": { message?: string } | string;
   /** The pond must wait before this turn's reply can start; ends at the next state, token, tool call, error or done. */
   "voice-waiting": { reason: string; message: string };
+  /** The words made out in this turn's request, whose voice-transcript had none; before voice-done, or never. */
+  "voice-heard": { text: string };
   "voice-audio-level": { rms: number };
   "voice-session-ended": {
     code: number | null;
@@ -103,6 +105,7 @@ export const SHELL_EVENTS = [
   "voice-done",
   "voice-error",
   "voice-waiting",
+  "voice-heard",
   "voice-audio-level",
   "voice-session-ended",
 ] as const satisfies readonly ShellEvent[];

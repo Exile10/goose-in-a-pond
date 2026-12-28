@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ReliabilityReport } from "../api/types";
-import { reliabilityLines, share } from "./reliabilityView";
+import { daysReaching, outageLine, reliabilityLines, share } from "./reliabilityView";
 
 const report: ReliabilityReport = {
   days: 7,
@@ -29,6 +29,42 @@ describe("reliabilityLines", () => {
   it("never goes below zero unanswered", () => {
     const odd = { ...report, turns: { asked: 1, answered: 2 } };
     expect(reliabilityLines(odd).find((l) => l.label === "Left without a reply")!.value).toBe("0");
+  });
+});
+
+describe("outageLine", () => {
+  const ended_at = "2026-12-20T07:12:00Z";
+  const back = new Date(ended_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+  it.each([
+    [20, "less than a minute"],
+    [60, "about 1 minute"],
+    [840, "about 14 minutes"],
+    [7200, "about 2 hours"],
+    [259_200, "about 3 days"],
+  ])("says when it was back and that %d seconds were %s", (lasted_secs, length) => {
+    expect(outageLine({ kind: "internet", ended_at, lasted_secs })).toEqual({
+      label: "Lost the internet",
+      value: `Back ${back}, after ${length}`,
+    });
+  });
+
+  it("does not guess a length nothing timed", () => {
+    expect(outageLine({ kind: "power", ended_at, lasted_secs: null }).value).toBe(`Back ${back}, after an unknown time`);
+  });
+});
+
+describe("daysReaching", () => {
+  const now = new Date("2026-12-24T12:00:00Z");
+  it.each([
+    ["2026-12-24T11:00:00Z", 7],
+    ["2026-12-19T12:00:00Z", 7],
+    // A summary from the last morning of the week may tell of a cut from the night before it.
+    ["2026-12-18T06:00:00Z", 30],
+    ["2026-12-12T12:00:00Z", 30],
+    ["not a time", 30],
+  ])("for a notice from %s is %i days", (timestamp, days) => {
+    expect(daysReaching(timestamp, now)).toBe(days);
   });
 });
 

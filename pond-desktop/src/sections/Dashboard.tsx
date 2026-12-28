@@ -2,16 +2,23 @@
 // `dashboard` section id: it's persisted as `giap-section`, so renaming it strands anyone reopening there.
 
 import { useAppState, useAppDispatch } from "../state/useAppContext";
+import { useRequestedPlace } from "../state/useRequestedPlace";
+import { useViewerRestarts } from "../hooks/useViewer";
 import { DashboardGrid } from "../hub/views/DashboardGrid";
 import { sendTurn } from "../state/chatRunStore";
 
 export function Dashboard() {
   const state = useAppState();
   const dispatch = useAppDispatch();
+  const restarts = useViewerRestarts();
+  const asked = useRequestedPlace("proposal");
 
   return (
     <DashboardGrid
+      // Starts over only for someone who may not have what is open; else its cards read again.
+      key={restarts}
       sessionId={state.sessionId}
+      askedProposalId={asked?.proposalId}
       variant="classic"
       onNavigate={(section) => dispatch({ type: "SET_SECTION", payload: section })}
       onTalk={() => dispatch({ type: "SET_MODE", payload: "voice" })}

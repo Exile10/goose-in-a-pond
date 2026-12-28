@@ -766,7 +766,7 @@ mod tests {
             title: "Failed pairing attempt".into(),
             body: "Someone tried to pair".into(),
             timestamp: "2026-01-01T00:00:00Z".into(),
-            data: None,
+            data: pond_core::mcp::domain::notice_delivery::for_household(None),
         };
         let msg = wake_message("fcm-token-abc", &n);
 
@@ -779,5 +779,6 @@ mod tests {
         let serialized = msg.to_string();
         assert!(!serialized.contains("Failed pairing attempt"));
         assert!(!serialized.contains("Someone tried to pair"));
+        assert!(!serialized.contains("household"), "nor whose it was");
     }
 }

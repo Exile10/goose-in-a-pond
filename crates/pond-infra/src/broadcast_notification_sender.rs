@@ -5,7 +5,9 @@
 //! `broadcast()` is durable for phones: besides the live copy every connected screen sees, each
 //! paired phone gets its own copy, id [`per_device_notification_id`], queued and relayed exactly
 //! as a targeted `send()`. The notification stream skips the live broadcast copy for a device
-//! that has its own queued copy, so a connected phone sees the notice once, under one id.
+//! that has its own queued copy, so a connected phone sees the notice once, under one id. Every
+//! copy, the live one and the history's included, is marked `data.audience = "household"`; what is
+//! addressed to one member or device is not, and the push that wakes a phone says neither.
 //!
 //! With [`BroadcastNotificationSender::with_history`], every durable notice (a broadcast, a
 //! member's notice, a targeted send) is also recorded once, under its household id, in the
@@ -16,7 +18,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use pond_core::mcp::domain::notice_delivery::{passes_quiet_hours, Wake};
+use pond_core::mcp::domain::notice_delivery::{for_household, passes_quiet_hours, Wake};
 use pond_core::mcp::domain::notification_history::HistoryAudience;
 use pond_core::mcp::ports::notification::{
     per_device_notification_id, MemberDelivery, MemberNotifier, Notification, NotificationSender,
@@ -53,6 +55,14 @@ fn clamp(mut n: Notification) -> Notification {
         n.body = n.body.chars().take(MAX_BODY_CHARS).collect();
     }
     n
+}
+
+/// `notification` as the household's, for every copy made of it to carry.
+fn to_household(notification: Notification) -> Notification {
+    let mut notification = clamp(notification);
+    notification.target = BROADCAST_TARGET.to_string();
+    notification.data = for_household(notification.data.take());
+    notification
 }
 
 /// Outcome of addressing one member. Empty `queued` is expected under
@@ -378,16 +388,19 @@ fn mark_transient(data: Option<serde_json::Value>) -> Option<serde_json::Value> 
 impl NotificationSender for BroadcastNotificationSender {
     async fn send(&self, notification: Notification) -> Result<()> {
         let notification = clamp(notification);
-        let targeted = notification.target != BROADCAST_TARGET;
-        let recorded = notification.clone();
-        self.deliver(notification).await?;
-        // A copy with the sentinel target is published live only, like `publish_live`.
-        if targeted {
-            let device = recorded.target.clone();
-            self.record_history(&recorded, HistoryAudience::Devices(vec![device]))
+        // A copy with the sentinel target is published live only, like `publish_live`. Recorded
+        // before the wake: a guest's phone is shown only what the history says is addressed to it,
+        // and a woken phone fetches at once.
+        if notification.target != BROADCAST_TARGET {
+            let device = notification.target.clone();
+            self.record_history(&notification, HistoryAudience::Devices(vec![device]))
                 .await;
         }
-        Ok(())
+        self.deliver(notification).await
+    }
+
+    async fn hand_over(&self, notification: Notification) -> Result<()> {
+        self.deliver(clamp(notification)).await
     }
 
     async fn publish_live(&self, notification: Notification) -> Result<()> {
@@ -400,8 +413,7 @@ impl NotificationSender for BroadcastNotificationSender {
     }
 
     async fn broadcast(&self, notification: Notification) -> Result<()> {
-        let mut notification = clamp(notification);
-        notification.target = BROADCAST_TARGET.to_string();
+        let notification = to_household(notification);
         self.record_history(
             &notification,
             HistoryAudience::Household {
@@ -425,8 +437,7 @@ impl NotificationSender for BroadcastNotificationSender {
         if self.recipients.is_none() {
             anyhow::bail!("no household recipients are wired, so a notice cannot skip one device");
         }
-        let mut notification = clamp(notification);
-        notification.target = BROADCAST_TARGET.to_string();
+        let notification = to_household(notification);
         self.record_history(
             &notification,
             HistoryAudience::Household {
@@ -455,6 +466,7 @@ impl MemberNotifier for BroadcastNotificationSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pond_core::mcp::domain::notification_history::NoticeReach;
     use pond_core::user_data::domain::push_token::PushToken;
     use std::sync::Mutex;
 
@@ -473,7 +485,11 @@ mod tests {
             self.held.lock().unwrap().push(n);
             Ok(())
         }
-        async fn list_undelivered(&self, _device_id: &str) -> Result<Vec<Notification>> {
+        async fn list_undelivered(
+            &self,
+            _device_id: &str,
+            _reach: NoticeReach,
+        ) -> Result<Vec<Notification>> {
             Ok(self.enqueued.lock().unwrap().clone())
         }
         async fn mark_delivered(&self, _ids: &[String]) -> Result<()> {
@@ -833,7 +849,11 @@ mod tests {
             async fn enqueue(&self, _n: Notification) -> Result<()> {
                 anyhow::bail!("disk full")
             }
-            async fn list_undelivered(&self, _device_id: &str) -> Result<Vec<Notification>> {
+            async fn list_undelivered(
+                &self,
+                _device_id: &str,
+                _reach: NoticeReach,
+            ) -> Result<Vec<Notification>> {
                 Ok(Vec::new())
             }
             async fn mark_delivered(&self, _ids: &[String]) -> Result<()> {
@@ -1014,6 +1034,40 @@ mod tests {
         assert!(drain(&mut rx).is_empty());
     }
 
+    /// Each copy names one phone, so only this tells a phone which of them were the household's.
+    #[tokio::test]
+    async fn every_copy_of_a_household_notice_says_so_and_a_members_does_not() {
+        use pond_core::mcp::mocks::mock_notification_history::MockNotificationHistory;
+        let history = Arc::new(MockNotificationHistory::new());
+        let (sender, queue, mut rx) = household_sender(history.clone());
+        let mut notice = notif("ignored");
+        notice.data = Some(serde_json::json!({"open": "devices"}));
+
+        sender.broadcast(notice.clone()).await.unwrap();
+        sender
+            .broadcast_except(notice.clone(), "phone-a")
+            .await
+            .unwrap();
+
+        let marked = Some(serde_json::json!({"open": "devices", "audience": "household"}));
+        let queued: Vec<_> = queue.enqueued.lock().unwrap().drain(..).collect();
+        let streamed = drain(&mut rx);
+        assert_eq!((queued.len(), streamed.len()), (3, 4));
+        let kept = history.recorded().into_iter().map(|(notice, _)| notice);
+        for copy in queued.into_iter().chain(streamed).chain(kept) {
+            assert_eq!(copy.data, marked, "{}", copy.id);
+        }
+
+        sender.send_to_profile("liz", notice.clone()).await;
+        notice.target = "phone-a".into();
+        sender.send(notice.clone()).await.unwrap();
+        let own = queue.enqueued.lock().unwrap().clone();
+        assert_eq!(own.len(), 3);
+        for copy in own.into_iter().chain(drain(&mut rx)) {
+            assert_eq!(copy.data, notice.data, "{}", copy.id);
+        }
+    }
+
     #[tokio::test]
     async fn a_broadcast_without_recipients_is_live_only() {
         let (tx, mut rx) = broadcast::channel(8);
@@ -1140,6 +1194,31 @@ mod tests {
         );
     }
 
+    /// A guest's phone is shown what the history says is its own, so a phone woken before the
+    /// record was written would fetch nothing.
+    #[tokio::test]
+    async fn a_targeted_send_is_recorded_before_its_phone_is_woken() {
+        use pond_core::mcp::mocks::mock_notification_history::MockNotificationHistory;
+        struct RecordedAtWake(Arc<MockNotificationHistory>, Mutex<Vec<usize>>);
+        #[async_trait]
+        impl NotificationRelay for RecordedAtWake {
+            async fn relay(&self, _: &Notification) -> Result<Wake> {
+                self.1.lock().unwrap().push(self.0.recorded().len());
+                Ok(Wake::Sent)
+            }
+        }
+        let history = Arc::new(MockNotificationHistory::new());
+        let relay = Arc::new(RecordedAtWake(history.clone(), Mutex::default()));
+        let (tx, _rx) = broadcast::channel(8);
+        let queue = Arc::new(StubQueue::default());
+        let sender =
+            BroadcastNotificationSender::new(tx, queue, Some(relay.clone())).with_history(history);
+
+        sender.send(notif("phone-a")).await.unwrap();
+
+        assert_eq!(*relay.1.lock().unwrap(), [1]);
+    }
+
     #[tokio::test]
     async fn a_live_status_is_never_recorded_and_says_it_is_transient() {
         use pond_core::mcp::mocks::mock_notification_history::MockNotificationHistory;
@@ -1162,6 +1241,17 @@ mod tests {
             Some(serde_json::json!({ TRANSIENT_KEY: true })),
             "a status with no payload gets one"
         );
+    }
+
+    #[tokio::test]
+    async fn what_quiet_hours_held_is_handed_over_without_a_second_line_in_the_history() {
+        use pond_core::mcp::mocks::mock_notification_history::MockNotificationHistory;
+        let history = Arc::new(MockNotificationHistory::new());
+        let (sender, queue, _rx) = household_sender(history.clone());
+
+        sender.hand_over(notif("phone-a")).await.unwrap();
+        assert_eq!(queue.enqueued.lock().unwrap().len(), 1, "queued for it");
+        assert!(history.recorded().is_empty());
     }
 
     #[tokio::test]

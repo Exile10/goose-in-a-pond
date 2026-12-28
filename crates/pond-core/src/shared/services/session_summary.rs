@@ -113,11 +113,11 @@ impl SessionSummaryService {
             transcript.push_str("\n\nNewer turns to fold in:\n");
         }
         for m in window {
-            transcript.push_str(&format!(
-                "{}: {}\n",
-                role_label(&m.message.role),
-                m.message.content
-            ));
+            let content = match m.message.role {
+                Role::User => crate::models::domain::audio_input::as_history(&m.message.content),
+                _ => &m.message.content,
+            };
+            transcript.push_str(&format!("{}: {content}\n", role_label(&m.message.role)));
         }
 
         let prompt = vec![ChatMessage::user(format!(
@@ -252,6 +252,29 @@ mod tests {
         let sent = provider.calls.lock().unwrap();
         assert!(sent[0].contains("Earlier: ducks were discussed."));
         assert!(sent[0].contains("question 4"));
+    }
+
+    #[tokio::test]
+    async fn a_wordless_turn_reaches_the_summary_as_a_recording_heard_then() {
+        let storage = Arc::new(InMemorySessionStorage::new());
+        storage.create_session("s".to_string()).await.unwrap();
+        for i in 0..12 {
+            let msg = match i % 2 {
+                0 => ChatMessage::user("[spoken]"),
+                _ => ChatMessage::assistant(format!("answer {i}")),
+            };
+            let row = SessionMessage::new(format!("m{i}"), "s".to_string(), msg);
+            storage.add_message("s".to_string(), row).await.unwrap();
+        }
+        let provider = Arc::new(StubProvider {
+            reply: "They talked.".to_string(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let svc = SessionSummaryService::new(provider.clone(), storage);
+        svc.refresh("s", &CancellationToken::new()).await.unwrap();
+        let sent = provider.calls.lock().unwrap();
+        assert!(!sent[0].contains("[spoken]"), "{}", sent[0]);
+        assert!(sent[0].contains("heard and answered then"));
     }
 
     #[test]

@@ -72,7 +72,8 @@ impl ProfileRepository for SqliteProfileRepository {
         // same "no one else to defer to" trust `ProfileScope::Household` already carries
         // elsewhere. Checked inside the insert's own transaction so a concurrent create can't
         // both see zero and both become owner.
-        let mut tx = self.pool.begin().await?;
+        // Reads, then writes: claimed up front, or a write elsewhere refuses this one at once.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM profiles")
             .fetch_one(&mut *tx)
             .await?;
@@ -207,11 +208,50 @@ impl ProfileRepository for SqliteProfileRepository {
     }
 
     async fn delete(&self, profile_id: &str) -> Result<()> {
+        // Explicit, since `PRAGMA foreign_keys` is per connection.
+        self.remove_picture(profile_id).await?;
         sqlx::query("DELETE FROM profiles WHERE id = ?")
             .bind(profile_id)
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn picture(&self, profile_id: &str) -> Result<Option<Vec<u8>>> {
+        Ok(
+            sqlx::query_scalar("SELECT jpeg FROM profile_pictures WHERE profile_id = ?")
+                .bind(profile_id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn set_picture(&self, profile_id: &str, jpeg: &[u8], version: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO profile_pictures (profile_id, jpeg, version) VALUES (?, ?, ?)",
+        )
+        .bind(profile_id)
+        .bind(jpeg)
+        .bind(version)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn remove_picture(&self, profile_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM profile_pictures WHERE profile_id = ?")
+            .bind(profile_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn picture_versions(&self) -> Result<HashMap<String, String>> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT profile_id, version FROM profile_pictures")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().collect())
     }
 }
 
@@ -242,6 +282,32 @@ mod tests {
         let fetched = repo.get(&profile.id).await.unwrap();
         assert!(fetched.is_some());
         assert_eq!(fetched.unwrap().display_name, "Jerry");
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_replaced_removed_and_goes_with_its_member() {
+        let (repo, _tmp) = make_repo().await;
+        let member = repo
+            .create(CreateProfileRequest {
+                display_name: "Jerry".to_string(),
+                avatar_emoji: "J".to_string(),
+            })
+            .await
+            .unwrap()
+            .id;
+        assert!(repo.picture(&member).await.unwrap().is_none());
+
+        repo.set_picture(&member, b"one", "v1").await.unwrap();
+        repo.set_picture(&member, b"two", "v2").await.unwrap();
+        assert_eq!(repo.picture(&member).await.unwrap().unwrap(), b"two");
+        assert_eq!(repo.picture_versions().await.unwrap()[&member], "v2");
+
+        repo.remove_picture(&member).await.unwrap();
+        assert!(repo.picture_versions().await.unwrap().is_empty());
+
+        repo.set_picture(&member, b"three", "v3").await.unwrap();
+        repo.delete(&member).await.unwrap();
+        assert!(repo.picture(&member).await.unwrap().is_none());
     }
 
     #[tokio::test]

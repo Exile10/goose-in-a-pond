@@ -244,15 +244,16 @@
 
 /* At >=1101px the offers list moves to SuggestionChips (suggestion-queue.css's own
    `@media (min-width: 1101px) { .sq__offers { display: none } }`), and `.dash__dock`
-   above hides too -- so with no active proposal (`.sq__summary`, the one thing this
-   column still draws at this width) there is nothing left in it. It was still
+   above hides too -- so with no active proposal (`.sq__summary`) and nothing to say
+   about one a notice asked for (`.sq__asked`), the two things this column still
+   draws at this width, there is nothing left in it. It was still
    reserving --sq-col's width regardless, leaving the track a fixed-width stripe of
    empty page down its left edge on every session that has suggestions but no
    proposal waiting, which is the common case. Collapsing the reservation exactly
    when the column has nothing to show lets the track reclaim it, and `:has()`
-   restores it the moment a proposal needs the column back. */
+   restores it the moment either needs the column back. */
 @media (min-width: 1101px) {
-  .dash__aside:not(:has(.sq__summary)) {
+  .dash__aside:not(:has(.sq__summary, .sq__asked)) {
     flex: 0 0 0;
     width: 0;
     padding: 0;

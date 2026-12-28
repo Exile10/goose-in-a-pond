@@ -424,3 +424,15 @@ describe("the cards of a conversation", () => {
     expect(container.textContent).toBe("");
   });
 });
+
+it("opens the result by itself, once, where the person came to read it", async () => {
+  vi.mocked(api.getLongTaskReport).mockResolvedValue(null);
+  vi.mocked(api.getLongTaskArtifact).mockResolvedValue({ id: "art-1", title: "Trip plan", kind: "result", summary: "", body: "# Lamu\n\nTake the ferry." });
+  const task = doneTask();
+  const longTasks = fakeLongTasks({ tasks: { [task.id]: task } });
+  const { rerender } = render(<LongTaskCard id={task.id} longTasks={longTasks} variant="classic" openResult />);
+  fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  rerender(<LongTaskCard id={task.id} longTasks={longTasks} variant="classic" openResult />);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});

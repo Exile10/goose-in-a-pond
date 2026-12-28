@@ -2,9 +2,10 @@
 //! per-call channel (a `session_id` param is model-filled; `current_session_id()` races).
 
 use pond_core::security::ports::draft_authority::DraftAuthority;
-use pond_core::shared::services::child_sessions::ChildSessionRegistry;
+use pond_core::shared::domain::orchestration::DelegationAuthority;
+use pond_core::shared::services::child_sessions::{process_child_sessions, ChildSessionRegistry};
 use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
-use pond_core::user_data::domain::profile::ProfileScope;
+use pond_core::user_data::domain::profile::{ProfileScope, Role};
 use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::services::identity_resolution::scope_without_evidence;
 use rmcp::model::RequestMetaObject;
@@ -47,11 +48,79 @@ pub fn turn_session(
     meta: &RequestMetaObject,
     turns: Option<Arc<TurnAuthorityRegistry>>,
 ) -> Option<String> {
+    live_authority(meta, turns).map(|authority| authority.session_id().to_string())
+}
+
+/// What the live turn behind this call may do; `turns` as in [`turn_scope`].
+fn live_authority(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> Option<DelegationAuthority> {
     let session = session_from_meta(meta)?;
     turns
         .or_else(|| crate::installed_orchestrator_deps().map(|deps| deps.authorities()))
         .and_then(|turns| turns.authority_for_engine_session(&session))
-        .map(|authority| authority.session_id().to_string())
+}
+
+/// The pond session prefix of a schedule's run (`schedule_executors.rs`). A chat caller can choose
+/// it too, so it may only refuse something, as the unlock check does.
+pub(crate) const SCHEDULE_SESSION_PREFIX: &str = "sched-";
+
+/// The one member the live turn behind this call is for, a guest with a profile included; `None`
+/// when it is the household's or nobody's.
+pub(crate) fn turn_member(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> Option<String> {
+    match live_authority(meta, turns)?.profile_scope() {
+        ProfileScope::Owner(id) => Some(id.clone()),
+        ProfileScope::Household | ProfileScope::Guest => None,
+    }
+}
+
+/// Whether the live turn behind this call is held as nobody's, as a run a guest left behind is: its
+/// conversation has nobody recorded in it, so alone it reads as the household's.
+pub(crate) fn turn_is_nobodys(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> bool {
+    live_authority(meta, turns).is_some_and(|turn| turn.profile_scope().excludes_everything())
+}
+
+/// Whether the live turn behind this call was sent from a guest's device or one linked to nobody,
+/// or is a run a guest left behind, or this is a helper such a turn asked for. A voice in the room
+/// and the household's own schedules are never one, though they too may be nobody's.
+pub(crate) fn turn_is_a_visitors(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> bool {
+    match live_authority(meta, turns) {
+        Some(turn) => turn.from_visitor(),
+        None => session_from_meta(meta)
+            .is_some_and(|helper| process_child_sessions().is_a_visitors(&helper)),
+    }
+}
+
+/// Whether the live turn behind this call was sent from a locked phone, a member's own included.
+pub(crate) fn turn_is_from_a_locked_phone(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> bool {
+    live_authority(meta, turns).is_some_and(|turn| turn.device_locked())
+}
+
+/// The household run this call belongs to, by its pond session, when the scheduler started the turn:
+/// told by the turn's own mark, never by a session name, which a chat caller chooses. One made for
+/// a known member is that member's own turn.
+pub(crate) fn scheduled_run(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> Option<String> {
+    live_authority(meta, turns)
+        .filter(|turn| {
+            turn.is_unattended() && !matches!(turn.profile_scope(), ProfileScope::Owner(_))
+        })
+        .map(|turn| turn.session_id().to_string())
 }
 
 /// Whose call this is: the scope a direct dispatch carried, else the turn's, else an unidentified
@@ -76,10 +145,44 @@ pub async fn caller_scope(
     scope
 }
 
+/// The caller's household role: carried by a direct dispatch, else their profile's. `Household`
+/// (one member, or a household-wide turn) is trusted as the owner; `Guest` has no profile and so
+/// no role, and nor has a member whose profile cannot be read.
+pub async fn caller_role(
+    ctx: &RequestContext<RoleServer>,
+    scope: &ProfileScope,
+    profiles: &(dyn ProfileRepository + Send + Sync),
+) -> Option<Role> {
+    if let Some(role) = ctx.extensions.get::<Role>() {
+        return Some(*role);
+    }
+    role_of(scope, profiles).await
+}
+
+/// The household role `scope` holds now, as [`caller_role`] reads it for a turn.
+pub(crate) async fn role_of(
+    scope: &ProfileScope,
+    profiles: &(dyn ProfileRepository + Send + Sync),
+) -> Option<Role> {
+    match scope {
+        ProfileScope::Owner(id) => match profiles.get(id).await {
+            Ok(found) => found.map(|member| member.role),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the caller's role; holding them as a guest");
+                None
+            }
+        },
+        ProfileScope::Household => Some(Role::Owner),
+        ProfileScope::Guest => None,
+    }
+}
+
 /// The household member speaking in this call, or why there is none. An unidentified
-/// speaker in a one-member household can only be that member; a guest is nobody's.
+/// speaker in a one-member household can only be that member; a guest is nobody's, and nor is the
+/// run of a schedule a guest left behind, which the turn knows and its conversation does not.
 pub async fn speaking_member(
     authority: Option<Arc<dyn DraftAuthority>>,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
     meta: &RequestMetaObject,
 ) -> Result<String, &'static str> {
     const NOT_ONE_MEMBER: &str = "the speaker is not identified as one household member";
@@ -87,7 +190,9 @@ pub async fn speaking_member(
     let session = session_from_meta(meta).ok_or("this call carries no session")?;
     match authority.actor_for_engine_session(&session).await {
         Some((ProfileScope::Owner(id), _)) => Ok(id),
-        Some((ProfileScope::Household, _)) => authority.sole_member().await.ok_or(NOT_ONE_MEMBER),
+        Some((ProfileScope::Household, _)) if !turn_is_nobodys(meta, turns) => {
+            authority.sole_member().await.ok_or(NOT_ONE_MEMBER)
+        }
         _ => Err(NOT_ONE_MEMBER),
     }
 }
@@ -144,6 +249,72 @@ mod tests {
         let mut m = RequestMetaObject::new();
         m.0.insert(key.to_string(), Value::String(value.to_string()));
         m
+    }
+
+    /// A guest's leftover run has a conversation nobody is recorded in, as any household run does.
+    #[tokio::test]
+    async fn a_turn_held_as_nobodys_is_not_the_only_members() {
+        for (scope, speaks) in [
+            (ProfileScope::Household, Ok("grace".to_string())),
+            (
+                ProfileScope::Guest,
+                Err("the speaker is not identified as one household member"),
+            ),
+        ] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn(
+                "sched-left-1".to_string(),
+                scope,
+                ["giap-todo__todo"],
+            );
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let authority = fakes::FixedSpeaker {
+                scope: Some(ProfileScope::Household),
+                sole: Some("grace"),
+            };
+            let speaker =
+                speaking_member(Some(Arc::new(authority)), Some(turns), &fakes::meta()).await;
+            assert_eq!(speaker, speaks);
+        }
+    }
+
+    /// A guest with a profile is a visitor though the pond knows them; a voice nobody recognises
+    /// is not, though it is held as nobody's.
+    #[test]
+    fn a_visitors_turn_is_known_by_its_device_not_by_its_scope() {
+        for (scope, from_visitor) in [
+            (ProfileScope::Owner("ada".into()), true),
+            (ProfileScope::Guest, true),
+            (ProfileScope::Guest, false),
+            (ProfileScope::Household, false),
+        ] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn(
+                "s",
+                scope.clone(),
+                ["giap-system__get_current_time"],
+            )
+            .with_visitor(from_visitor);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let read = turn_is_a_visitors(&fakes::meta(), Some(turns));
+            assert_eq!(read, from_visitor, "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_visitors_helper_is_known_as_one() {
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        for (helper, from_visitor) in [("engine-ada-help", true), ("engine-liz-help", false)] {
+            let _bound = process_child_sessions()
+                .bind(helper, "root", ProfileScope::Guest)
+                .with_visitor(from_visitor);
+            let meta = meta_with(SESSION_ID_META_KEY, helper);
+            assert_eq!(
+                turn_is_a_visitors(&meta, Some(turns.clone())),
+                from_visitor,
+                "{helper}"
+            );
+        }
     }
 
     #[test]

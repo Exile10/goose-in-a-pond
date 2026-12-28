@@ -1,6 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
+use chrono_tz::Tz;
 use pond_adapters_vision::{
     annotate_jpeg_for_model, format_known_people, FrameAnnotation, LiveCameraRegistry,
     VisionBusConfig,
@@ -25,6 +26,8 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
+
+use crate::format::home_stamp;
 
 const DEFAULT_LIMIT: usize = 10;
 const MAX_LIMIT: usize = 50;
@@ -97,7 +100,7 @@ pub struct ConfigureVisionBusParams {
     pub face_detection_enabled: Option<bool>,
     /// Run face detection on motion events even before a person classifier runs.
     pub face_on_motion: Option<bool>,
-    /// Event types to record (e.g. ["motion", "person", "pet", "vehicle", "package", "face_detected", "face_recognized", "face_unknown"]); an empty list records every type.
+    /// Event types to record (e.g. ["motion", "person", "pet", "vehicle", "package", "package_removed", "delivery_speech", "face_detected", "face_recognized", "face_unknown"]); an empty list records every type.
     pub enabled_event_types: Option<Vec<String>>,
     /// Capture frame rate in FPS (1 to 30).
     pub vision_fps: Option<u32>,
@@ -115,7 +118,7 @@ pub struct CreateVisionAutomationParams {
     pub name: Option<String>,
     /// Camera ID to listen to (default: the household's camera, or "any" for all cameras).
     pub camera_id: Option<String>,
-    /// Vision or face signal to match: "motion", "person", "pet", "vehicle", "package", "face_detected", "face_recognized", "face_unknown", or "face:<profile_id>".
+    /// Vision or face signal to match: "motion", "person", "pet", "vehicle", "package", "package_removed", "delivery_speech", "face_detected", "face_recognized", "face_unknown", or "face:<profile_id>".
     pub signal: Option<String>,
     /// Optional minimum confidence (0.0 to 1.0).
     pub min_confidence: Option<f64>,
@@ -275,11 +278,11 @@ fn event_face_tag(e: &CameraEvent) -> String {
     String::new()
 }
 
-fn frame_caption(e: &CameraEvent) -> String {
+fn frame_caption(e: &CameraEvent, zone: Tz) -> String {
     format!(
         "Frame from '{}' at {} (detector said: {}{}{})",
         e.camera_id,
-        e.created_at.format("%Y-%m-%d %H:%M:%S"),
+        home_stamp(e.created_at, zone),
         e.event_type,
         e.confidence
             .map(|c| format!(", {:.0}% confidence", c * 100.0))
@@ -313,6 +316,8 @@ fn pick_evenly_spaced(len: usize, count: usize) -> Vec<usize> {
 pub struct VisionMcpServer {
     camera_storage: Arc<dyn CameraStorage + Send + Sync>,
     settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
+    /// Who is asking to change a setting or an automation of the home.
+    asker: crate::asker::Asker,
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
 }
@@ -391,8 +396,8 @@ impl VisionMcpServer {
                         .unwrap_or_default();
                     return format!(
                         "Face in this exact frame: no frontal face visible (person may be turned or in profile). \
-                         Most recent face recognized on this camera: {name}{conf} ({age_secs}s ago at {} UTC).",
-                        ev.created_at.format("%H:%M:%S")
+                         Most recent face recognized on this camera: {name}{conf} ({age_secs}s ago at {}, the time at home).",
+                        home_stamp(ev.created_at, crate::todo_tools::household_zone().await)
                     );
                 }
             }
@@ -416,6 +421,7 @@ impl VisionMcpServer {
         Self {
             camera_storage,
             settings_repo,
+            asker: crate::asker::Asker::installed(),
             tool_router: Self::tool_router(),
         }
     }
@@ -463,6 +469,7 @@ camera saw.")]
             .recent_face_context(&camera_id, live_ann.as_ref())
             .await;
 
+        let zone = crate::todo_tools::household_zone().await;
         let answer = match self
             .camera_storage
             .list_events(&camera_id, scan_limit)
@@ -488,7 +495,7 @@ camera saw.")]
                             sightings.push((
                                 name,
                                 e.id.unwrap_or(-1),
-                                e.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                                home_stamp(e.created_at, zone),
                                 ann.face_confidence,
                                 1,
                             ));
@@ -522,7 +529,7 @@ camera saw.")]
                         format!(
                             "- [{}] {} {}{}{}{}",
                             e.id.map(|i| i.to_string()).unwrap_or_else(|| "?".into()),
-                            e.created_at.format("%Y-%m-%d %H:%M"),
+                            home_stamp(e.created_at, zone),
                             e.event_type,
                             e.confidence
                                 .map(|c| format!(" ({:.0}% confidence)", c * 100.0))
@@ -546,7 +553,7 @@ camera saw.")]
                      {live_face_ctx}\n\
                      {sightings_block}\n\
                      Enrolled face database (configuration only, NOT who is currently in room): {known}\n\n\
-                     Latest {} event(s):\n{}",
+                     Latest {} event(s), times at home:\n{}",
                     lines.len(),
                     lines.join("\n"),
                 ))]))
@@ -606,12 +613,12 @@ just look at it - do NOT call this.")]
                 );
                 return Ok(CallToolResult::success(vec![
                     ContentBlock::text(format!(
-                        "Live compressed snapshot from camera '{camera_id}' captured NOW at {} UTC.\n\
+                        "Live compressed snapshot from camera '{camera_id}' captured NOW at {}, the time at home.\n\
                          Detection: {ann_summary}\n\
                          {face_ctx}\n\n\
                          ![Camera Snapshot](/api/v1/camera/{camera_id}/snapshot?annotated=1)\n\
                          ![Live Camera Feed](/api/v1/camera/{camera_id}/stream?annotated=1)",
-                        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
+                        home_stamp(chrono::Utc::now(), crate::todo_tools::household_zone().await)
                     )),
                     img,
                 ]));
@@ -674,7 +681,7 @@ just look at it - do NOT call this.")]
                 "{}\nDetection: {}\n{face_ctx}\n\n\
                  ![Camera Snapshot](/api/v1/camera/events/{event_id_str}/snapshot?annotated=1)\n\
                  ![Live Camera Feed](/api/v1/camera/{camera_id}/stream?annotated=1)",
-                frame_caption(event),
+                frame_caption(event, crate::todo_tools::household_zone().await),
                 ann.summary_line()
             )),
             image,
@@ -726,6 +733,7 @@ an image, do NOT call this.")]
             ))]));
         }
 
+        let zone = crate::todo_tools::household_zone().await;
         let picked = pick_evenly_spaced(with_frames.len(), frames);
         let mut parts: Vec<ContentBlock> = Vec::with_capacity(picked.len() * 2 + 1);
         parts.push(ContentBlock::text(format!(
@@ -738,7 +746,7 @@ an image, do NOT call this.")]
             let event = with_frames[idx];
             if let Some(path) = event.snapshot_path.as_deref() {
                 if let Some(image) = snapshot_annotated_or_raw(path, event).await {
-                    parts.push(ContentBlock::text(frame_caption(event)));
+                    parts.push(ContentBlock::text(frame_caption(event, zone)));
                     parts.push(image);
                 }
             }
@@ -843,7 +851,7 @@ face recognition, enabled event types, FPS, and motion threshold). Changes are s
 settings. Never for an image attached to the message.")]
     async fn configure_vision_bus(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<ConfigureVisionBusParams>,
     ) -> Result<CallToolResult, rmcp::model::ErrorData> {
         let p = params.0;
@@ -890,6 +898,13 @@ settings. Never for an image attached to the message.")]
 
         let mut saved_note = "";
         if !touched.is_empty() {
+            let refused = self
+                .asker
+                .why_not_a_setting(&ctx.meta, "configure_vision_bus")
+                .await;
+            if let Some(why) = refused {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(why)]));
+            }
             if let Err(e) = self.settings_repo.update_fields(&s, Some(&touched)).await {
                 tracing::warn!(error = %e, "vision: saving the bus configuration failed");
                 return Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -955,13 +970,21 @@ person, pet, vehicle, package, face_detected, face_recognized, face_unknown, or 
 face:<profile_id>). Never for an image attached to the message.")]
     async fn create_vision_automation(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<CreateVisionAutomationParams>,
     ) -> Result<CallToolResult, rmcp::model::ErrorData> {
         let Some((scheduler, settings_repo)) = crate::schedule::scheduler_and_settings() else {
             return Ok(CallToolResult::success(vec![ContentBlock::text(
                 "Vision automation scheduler is unavailable in this process.",
             )]));
+        };
+
+        if let Some(why) = crate::schedule::why_not_a_guest(&self.asker, &ctx.meta).await {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(why)]));
+        }
+        let made_by = match self.asker.maker(&ctx.meta).await {
+            Ok(made_by) => made_by,
+            Err(why) => return Ok(CallToolResult::success(vec![ContentBlock::text(why)])),
         };
 
         let p = params.0;
@@ -1082,6 +1105,7 @@ face:<profile_id>). Never for an image attached to the message.")]
             once: false,
             timezone,
             kind: TaskKind::SensorTrigger(spec),
+            made_by,
         };
 
         match scheduler.create_task(req).await {
@@ -1159,7 +1183,7 @@ Delete a camera or face detection automation rule from the vision bus by rule_id
 image attached to the message.")]
     async fn delete_vision_automation(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<DeleteVisionAutomationParams>,
     ) -> Result<CallToolResult, rmcp::model::ErrorData> {
         let Some((scheduler, _)) = crate::schedule::scheduler_and_settings() else {
@@ -1172,6 +1196,20 @@ image attached to the message.")]
                 "Please provide `rule_id` (see list_vision_automations).",
             )]));
         };
+        let rule = match scheduler.list_tasks().await {
+            Ok(tasks) => tasks.into_iter().find(|t| t.id == rule_id),
+            Err(e) => {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                    "Could not read the automations, so '{rule_id}' was not deleted: {e}"
+                ))]))
+            }
+        };
+        if let Some(rule) = rule {
+            let refusal = crate::schedule::why_not_theirs(&self.asker, &ctx.meta, &rule).await;
+            if let Some(why) = refusal {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(why)]));
+            }
+        }
         match scheduler.delete_task(&rule_id).await {
             Ok(()) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Vision automation '{rule_id}' deleted."
@@ -1304,6 +1342,39 @@ mod tests {
         };
         settings.update(&s).await.unwrap();
         VisionMcpServer::new(Arc::new(StubStorage(vec![])), Arc::new(settings))
+    }
+
+    #[tokio::test]
+    async fn a_guest_reads_the_camera_settings_and_changes_none() {
+        use pond_core::user_data::domain::profile::Role;
+        use rmcp::model::RequestId;
+        for (role, saved) in [(Role::Guest, false), (Role::Member, true)] {
+            let mut server = server(true).await;
+            server.asker = crate::asker::fakes::asked_by(role).await;
+            let (_client, stream) = tokio::io::duplex(64);
+            let running = rmcp::service::serve_directly(server.clone(), stream, None);
+            let mut ctx = RequestContext::new(RequestId::Number(0), running.peer().clone());
+            ctx.meta = crate::session_meta::fakes::meta();
+            let shown = server
+                .configure_vision_bus(ctx.clone(), Parameters(Default::default()))
+                .await
+                .unwrap();
+            assert!(text_of(&shown).starts_with("Vision bus configuration"));
+
+            let before = server.settings_repo.get().await.unwrap();
+            let change = ConfigureVisionBusParams {
+                min_event_interval_secs: Some(before.vision_event_cooldown_secs + 1),
+                ..Default::default()
+            };
+            let answer = server
+                .configure_vision_bus(ctx, Parameters(change))
+                .await
+                .unwrap();
+            let after = server.settings_repo.get().await.unwrap();
+            let changed = after.vision_event_cooldown_secs != before.vision_event_cooldown_secs;
+            assert_eq!(changed, saved, "{}", text_of(&answer));
+            assert_eq!(text_of(&answer).contains("guests can't"), !saved);
+        }
     }
 
     #[tokio::test]
@@ -1442,9 +1513,10 @@ mod tests {
             snapshot_path: Some("/tmp/x.jpg".into()),
             metadata: None,
             acknowledged: false,
-            created_at: chrono::Utc::now(),
+            created_at: "2026-12-23T23:08:00Z".parse().unwrap(),
         };
-        let caption = frame_caption(&e);
+        let caption = frame_caption(&e, chrono_tz::Africa::Nairobi);
+        assert!(caption.contains("2026-12-24 02:08"), "{caption}");
         assert!(caption.contains("front-door"));
         assert!(caption.contains("person"));
         assert!(caption.contains("91% confidence"));

@@ -37,6 +37,13 @@ pub fn is_thread(session_id: &str) -> bool {
     session_id.starts_with(THREAD_PREFIX)
 }
 
+/// Whose thread this is, or `None` for the household's and for any other conversation.
+pub fn member_of_thread(session_id: &str) -> Option<&str> {
+    session_id
+        .strip_prefix(THREAD_PREFIX)
+        .filter(|member| *member != HOUSEHOLD)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Posted {
     pub session_id: String,
@@ -116,8 +123,7 @@ impl GooseThread {
             !text.is_empty() || note.suggestion.is_some(),
             "nothing to post to the thread"
         );
-        let session_id = thread_id(member);
-        self.ensure(&session_id, member).await?;
+        let session_id = self.open(member).await?;
         let cut: String = text.chars().take(MESSAGE_CHARS).collect();
         let message = SessionMessage::new(
             uuid::Uuid::new_v4().to_string(),
@@ -136,23 +142,31 @@ impl GooseThread {
         })
     }
 
-    async fn ensure(&self, session_id: &str, member: Option<&str>) -> Result<()> {
-        if self.sessions.get_session(session_id).await.is_ok() {
-            return Ok(());
+    /// Makes `member`'s thread if there is none, and theirs if it is there as nobody's: one of
+    /// nobody's would go to whichever member wrote in it first.
+    pub async fn open(&self, member: Option<&str>) -> Result<String> {
+        let session_id = thread_id(member);
+        match self.sessions.get_session(&session_id).await {
+            Ok(session) if member.is_none() || session.profile_id.is_some() => {
+                return Ok(session_id);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                self.sessions
+                    .create_session(session_id.clone())
+                    .await
+                    .context("could not open the Goose thread")?;
+                // Best-effort from here: an untitled thread still holds its messages.
+                let _ = self
+                    .sessions
+                    .mark_surface(&session_id, SessionSurface::Goose, None)
+                    .await;
+                let _ = self
+                    .sessions
+                    .update_title(&session_id, THREAD_TITLE.to_string())
+                    .await;
+            }
         }
-        self.sessions
-            .create_session(session_id.to_string())
-            .await
-            .context("could not open the Goose thread")?;
-        // Best-effort from here: an untitled thread still holds its messages.
-        let _ = self
-            .sessions
-            .mark_surface(session_id, SessionSurface::Goose, None)
-            .await;
-        let _ = self
-            .sessions
-            .update_title(session_id, THREAD_TITLE.to_string())
-            .await;
         if let Some(member) = member {
             let theirs = SessionIdentity {
                 profile_id: Some(member.to_string()),
@@ -161,13 +175,13 @@ impl GooseThread {
             };
             if let Err(error) = self
                 .sessions
-                .set_session_identity_if_stronger(session_id, &theirs)
+                .claim_session_identity(&session_id, &theirs)
                 .await
             {
                 tracing::warn!(%error, "the Goose thread could not be bound to its member");
             }
         }
-        Ok(())
+        Ok(session_id)
     }
 }
 
@@ -249,6 +263,20 @@ mod tests {
                 .map(|f| f.label.as_str()),
             Some("Daily Briefing")
         );
+    }
+
+    #[tokio::test]
+    async fn a_thread_left_as_nobodys_is_its_members_again() {
+        let sessions = Arc::new(InMemorySessionStorage::new());
+        sessions.create_session("goose-jerry".into()).await.unwrap();
+        let brief = MessageNote::from_source(SourceKind::Schedule, "Daily Briefing", None);
+        let thread = GooseThread::new(sessions.clone());
+        thread.post("jerry", "Your brief.", brief).await.unwrap();
+        let owner = sessions.get_session_identity("goose-jerry").await.unwrap();
+        assert_eq!(owner.profile_id.as_deref(), Some("jerry"));
+        assert_eq!(member_of_thread("goose-jerry"), Some("jerry"));
+        assert_eq!(member_of_thread(&thread_id(None)), None);
+        assert_eq!(member_of_thread("a-chat"), None);
     }
 
     async fn household_of(

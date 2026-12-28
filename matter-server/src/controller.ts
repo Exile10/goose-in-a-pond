@@ -84,10 +84,14 @@ export class Controller {
 
   /** Peers already wired for events, so a re-sync does not double-subscribe. */
   #observed = new Map<string, Set<string>>();
+  /** Node id per wired peer: matter.js erases a deleted peer's address before it says it is gone. */
+  #nodeIds = new Map<string, bigint>();
   /** The last value published per device and sensor, so a sweep only says what changed. */
   #lastRead = new Map<string, number>();
   /** Each device's state as last published, so a change says only what moved. */
   #lastState = new Map<string, Map<string, string>>();
+  /** Set once the log has said that a close is keeping its peers' events back. */
+  #closingLogged = false;
 
   private constructor(node: ServerNode, events: ControllerEvents) {
     this.#node = node;
@@ -116,6 +120,11 @@ export class Controller {
       matter_port: matterPort,
     });
 
+    return Controller.attach(node, events);
+  }
+
+  /** Reports a node that is already online; split from `start` so a test can bring its own node. */
+  static attach(node: ServerNode, events: ControllerEvents): Controller {
     const controller = new Controller(node, events);
     controller.#watchPeers();
 
@@ -142,6 +151,24 @@ export class Controller {
 
   async close(): Promise<void> {
     await this.#node.close();
+  }
+
+  /**
+   * Closing the node destroys its peers, and matter.js reports each one as offline and then deleted,
+   * exactly as if the device had left the fabric. Nothing has left, so none of that may be sent.
+   * Read from the node, not set in `close`: matter.js also closes it by itself, on its own signal
+   * handler or after one of its workers crashes.
+   */
+  #isClosing(): boolean {
+    if (!this.#node.lifecycle.shouldBeOffline) return false;
+    if (!this.#closingLogged) {
+      this.#closingLogged = true;
+      log.info(
+        "closing_peers_not_reported",
+        "the controller is closing; its devices are still paired, so none is reported as offline or removed",
+      );
+    }
+    return true;
   }
 
   /** The controller's fabric, for the operator reading logs. */
@@ -210,6 +237,7 @@ export class Controller {
    * the node still shows an Aggregator: an unreadable snapshot looks like every child removed.
    */
   #reconcileDevices(): void {
+    if (this.#isClosing()) return;
     for (const [peer, snapshot] of this.#peerSnapshots()) {
       const current = new Set(
         deviceSlices(snapshot).map(slice => deviceIdForNode(slice.nodeId, slice.rootEndpoint)),
@@ -244,6 +272,7 @@ export class Controller {
 
   /** Reports reachability unconditionally (see `AVAILABILITY_TICK_MS`); the receiver is idempotent. */
   #reportAvailability(): void {
+    if (this.#isClosing()) return;
     for (const { deviceId, online } of availabilityReports(this.#node.peers)) {
       this.#events.availabilityChanged(deviceId, online);
     }
@@ -472,10 +501,13 @@ export class Controller {
     );
     this.#node.peers.deleted.on(peer =>
       guard("peer_deleted", () => {
-        const nodeId = peerNodeId(peer);
+        // Not read off the peer, whose id is erased by now. One never wired was never commissioned.
+        const nodeId = this.#nodeIds.get(peer.id);
         if (nodeId === undefined) return;
+        this.#nodeIds.delete(peer.id);
         this.#observed.delete(peer.id);
         this.#lastDevices.delete(peer.id);
+        if (this.#isClosing()) return;
         this.#events.deviceRemoved(deviceIdForNode(nodeId));
       }),
     );
@@ -483,6 +515,9 @@ export class Controller {
 
   /** Wires a peer's changes onto protocol events, once: `#observed` stops a re-walk doubling readings. */
   #observe(peer: ClientNode): void {
+    const nodeId = peerNodeId(peer);
+    if (nodeId !== undefined) this.#nodeIds.set(peer.id, nodeId);
+
     if (!this.#observed.has(peer.id)) {
       this.#observed.set(peer.id, new Set());
 
@@ -624,7 +659,7 @@ export class Controller {
   /** Reachability per device, not per peer: a dead hub takes all its children with it. */
   #announceAvailability(peer: ClientNode, online: boolean): void {
     const nodeId = peerNodeId(peer);
-    if (nodeId === undefined) return;
+    if (nodeId === undefined || this.#isClosing()) return;
     for (const slice of deviceSlices(snapshotOf(peer, nodeId))) {
       this.#events.availabilityChanged(
         deviceIdForNode(nodeId, slice.rootEndpoint),

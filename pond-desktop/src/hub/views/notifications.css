@@ -60,6 +60,40 @@
   cursor: default;
 }
 
+/* Focused by script when a press lands there, so it needs no ring of its own. */
+.nfeed__title:focus,
+.nfeed__reliability:focus {
+  outline: none;
+}
+
+.nfeed__reliability {
+  scroll-margin-top: 16px;
+}
+
+/* ── the way back from a task's report ── */
+.nfeed__back {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  margin-bottom: 8px;
+  padding: 0 8px;
+  background: none;
+  border: 0;
+  border-radius: 8px;
+  color: var(--pp);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.nfeed__back:focus-visible {
+  outline: 2px solid var(--pp);
+  outline-offset: 1px;
+}
+
 /* ── empty state ── */
 .nfeed__empty {
   display: flex;
@@ -129,9 +163,13 @@
   align-items: start;
   column-gap: 12px;
   padding: 14px 16px 14px 12px;
-  cursor: pointer;
   transition: background 0.15s;
   position: relative;
+}
+
+/* Only a row that opens something looks pressable. */
+.ncard[data-opens="true"] {
+  cursor: pointer;
 }
 
 .ncard + .ncard::before {
@@ -143,7 +181,7 @@
   border-top: 1px solid var(--line);
 }
 
-.ncard:hover {
+.ncard[data-opens="true"]:hover {
   background: color-mix(in srgb, var(--ink) 3.5%, transparent);
 }
 
@@ -234,8 +272,10 @@
   font-size: 13px;
   color: var(--ink-2);
   line-height: 1.45;
+  /* The quiet-hours summary is a line for each thing that happened. */
+  white-space: pre-line;
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 8;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
@@ -271,7 +311,7 @@
   font-weight: 600;
 }
 
-/* A quiet link, not a boxed button: the whole row opens it too. */
+/* A quiet link, not a boxed button: a press on the row does the same. */
 .ncard__cta {
   background: none;
   border: 0;

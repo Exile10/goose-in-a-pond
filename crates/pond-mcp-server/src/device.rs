@@ -5,8 +5,8 @@ use pond_core::models::domain::audio_device::{
 };
 use pond_core::shared::services::child_sessions::{process_child_sessions, ChildSessionRegistry};
 use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
-use pond_core::user_data::domain::profile::ProfileScope;
 use pond_core::user_data::ports::device_registry::{device_type_label, DeviceRegistry};
+use pond_core::user_data::ports::guest_device_access::GuestDeviceAccess;
 use pond_core::user_data::ports::guest_room_access::GuestRoomAccess;
 use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::ports::room_registry::RoomRegistry;
@@ -24,6 +24,9 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::sync::Arc;
+
+use crate::asker::{device_caller, Asker};
+use crate::guest_devices::DeviceReach;
 
 // ── Parameter structs ──────────────────────────────────────────────────────
 
@@ -54,13 +57,16 @@ pub struct DeviceMcpServer {
     device_registry: Arc<dyn DeviceRegistry + Send + Sync>,
     room_registry: Arc<dyn RoomRegistry + Send + Sync>,
     guest_room_access: Arc<dyn GuestRoomAccess + Send + Sync>,
+    guest_device_access: Arc<dyn GuestDeviceAccess + Send + Sync>,
     settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
     skill_repo: Arc<dyn UserSkillRepository + Send + Sync>,
-    /// Counts the household, for a caller no live turn resolves.
+    /// The caller's role, and the household's size for a caller no live turn resolves.
     profile_repo: Arc<dyn ProfileRepository + Send + Sync>,
     /// Live turns by engine session; `None` reads the registry installed with the orchestrator.
     turns: Option<Arc<TurnAuthorityRegistry>>,
     children: Arc<ChildSessionRegistry>,
+    /// Who is asking to change a setting of the home.
+    asker: Asker,
     #[allow(dead_code)] // accessed by rmcp's generated tool_handler code
     tool_router: ToolRouter<Self>,
 }
@@ -76,6 +82,7 @@ impl DeviceMcpServer {
         device_registry: Arc<dyn DeviceRegistry + Send + Sync>,
         room_registry: Arc<dyn RoomRegistry + Send + Sync>,
         guest_room_access: Arc<dyn GuestRoomAccess + Send + Sync>,
+        guest_device_access: Arc<dyn GuestDeviceAccess + Send + Sync>,
         settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
         skill_repo: Arc<dyn UserSkillRepository + Send + Sync>,
         profile_repo: Arc<dyn ProfileRepository + Send + Sync>,
@@ -84,11 +91,13 @@ impl DeviceMcpServer {
             device_registry,
             room_registry,
             guest_room_access,
+            guest_device_access,
             settings_repo,
             skill_repo,
             profile_repo,
             turns: None,
             children: process_child_sessions(),
+            asker: Asker::installed(),
             tool_router: Self::tool_router(),
         }
     }
@@ -117,32 +126,29 @@ impl DeviceMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         match self.device_registry.list_devices().await {
             Ok(devices) => {
-                // A guest only ever sees what it may also control; a device with no room is
-                // off-limits by default since there's nothing to check it against.
-                let scope = crate::session_meta::caller_scope(
+                // A guest only ever sees what it may also control.
+                let profiles = self.profile_repo.as_ref();
+                let scheduler = self.asker.scheduler.get();
+                let (scope, role) = device_caller(
                     &ctx,
                     self.turns.clone(),
                     &self.children,
-                    self.profile_repo.as_ref(),
+                    profiles,
+                    scheduler.as_deref(),
                 )
                 .await;
-                let devices = if matches!(scope, ProfileScope::Guest) {
-                    let accessible = self
-                        .guest_room_access
-                        .accessible_room_ids()
-                        .await
-                        .unwrap_or_default();
-                    devices
-                        .into_iter()
-                        .filter(|d| {
-                            d.room_id
-                                .as_deref()
-                                .is_some_and(|id| accessible.contains(id))
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    devices
-                };
+                let reach = DeviceReach::of(
+                    &scope,
+                    role,
+                    self.guest_room_access.as_ref(),
+                    self.guest_device_access.as_ref(),
+                    profiles,
+                )
+                .await;
+                let devices: Vec<_> = devices
+                    .into_iter()
+                    .filter(|d| reach.may_use(d).is_ok())
+                    .collect();
 
                 // The model answers in room names, so it is never handed an id to read out.
                 let rooms: std::collections::HashMap<String, String> = match self
@@ -160,7 +166,7 @@ impl DeviceMcpServer {
                     room_name(d.room_id.as_deref(), &rooms)
                 };
                 let text = if devices.is_empty() {
-                    if matches!(scope, ProfileScope::Guest) {
+                    if reach.is_held() {
                         "No devices are available to a guest here.".to_string()
                     } else {
                         "No devices registered.".to_string()
@@ -220,11 +226,26 @@ impl DeviceMcpServer {
     )]
     async fn set_audio_device(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<AudioDeviceParams>,
     ) -> Result<CallToolResult, ErrorData> {
         use crate::audio::{self, Pick};
         let text = |t: String| Ok(CallToolResult::success(vec![ContentBlock::text(t)]));
+        // Before anything is listed: the names are the household's own headphones and speakers.
+        if crate::session_meta::turn_is_a_visitors(&ctx.meta, self.turns.clone())
+            || self.asker.is_a_guest(&ctx.meta).await
+        {
+            tracing::info!(
+                kind = "setting_refused",
+                tool = "set_audio_device",
+                "refused a visitor who asked about the home's speaker or microphone in chat"
+            );
+            return text(
+                "Nothing was changed: guests can't see or switch this home's speakers and \
+                 microphones. A member can."
+                    .into(),
+            );
+        }
         let Some(control) = audio::audio_control() else {
             return text("This pond is not choosing its own speaker and microphone here.".into());
         };
@@ -334,7 +355,7 @@ impl DeviceMcpServer {
     #[tool(description = "Load a user skill's full instructions into context by name.")]
     async fn load_skill(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<LoadSkillParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let skill = self
@@ -372,6 +393,22 @@ impl DeviceMcpServer {
                         &hint,
                     ),
                 )]))
+            }
+            // Every skill is one the household wrote or installed; the pond ships none.
+            Some(s) if crate::session_meta::turn_is_a_visitors(&ctx.meta, self.turns.clone()) => {
+                tracing::info!(
+                    target: "giap::trace",
+                    kind = "household_words_withheld",
+                    what = "skills",
+                    count = 1,
+                    "a visitor's turn was not given a household skill's instructions"
+                );
+                Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                    "Skill: {}\n{}\n\nIts instructions are the household's, and this person is \
+                     visiting, so they are not shown. Do not call load_skill again for it: help \
+                     without it, and say a member of the household can use it.",
+                    s.name, s.description
+                ))]))
             }
             Some(s) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Skill: {}\n{}\n\n{}",
@@ -412,6 +449,7 @@ struct DeviceDeps {
     device_registry: Arc<dyn DeviceRegistry + Send + Sync>,
     room_registry: Arc<dyn RoomRegistry + Send + Sync>,
     guest_room_access: Arc<dyn GuestRoomAccess + Send + Sync>,
+    guest_device_access: Arc<dyn GuestDeviceAccess + Send + Sync>,
     settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
     skill_repo: Arc<dyn UserSkillRepository + Send + Sync>,
     profile_repo: Arc<dyn ProfileRepository + Send + Sync>,
@@ -437,6 +475,7 @@ pub fn init_device_deps(
     device_registry: Arc<dyn DeviceRegistry + Send + Sync>,
     room_registry: Arc<dyn RoomRegistry + Send + Sync>,
     guest_room_access: Arc<dyn GuestRoomAccess + Send + Sync>,
+    guest_device_access: Arc<dyn GuestDeviceAccess + Send + Sync>,
     settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
     skill_repo: Arc<dyn UserSkillRepository + Send + Sync>,
     profile_repo: Arc<dyn ProfileRepository + Send + Sync>,
@@ -445,6 +484,7 @@ pub fn init_device_deps(
         device_registry,
         room_registry,
         guest_room_access,
+        guest_device_access,
         settings_repo,
         skill_repo,
         profile_repo,
@@ -464,6 +504,7 @@ pub fn spawn_device_server(reader: DuplexStream, writer: DuplexStream) {
         deps.device_registry.clone(),
         deps.room_registry.clone(),
         deps.guest_room_access.clone(),
+        deps.guest_device_access.clone(),
         deps.settings_repo.clone(),
         deps.skill_repo.clone(),
         deps.profile_repo.clone(),
@@ -491,6 +532,7 @@ mod tests {
         );
     }
     use async_trait::async_trait;
+    use pond_core::user_data::domain::profile::{ProfileScope, Role};
     use pond_core::user_data::domain::settings::Settings;
     use pond_core::user_data::domain::skill::UserSkill;
     use pond_core::user_data::ports::device_registry::{Device, RegisterDeviceRequest};
@@ -565,6 +607,7 @@ mod tests {
             Arc::new(StubDeviceRegistry),
             Arc::new(MockRoomRegistry),
             Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+            Arc::new(pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess),
             Arc::new(StubSettings),
             Arc::new(StubSkills),
             Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),
@@ -619,6 +662,7 @@ mod tests {
             Arc::new(StubDeviceRegistry),
             Arc::new(MockRoomRegistry),
             Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+            Arc::new(pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess),
             Arc::new(StubSettings),
             Arc::new(StubSkillsWithData),
             Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),
@@ -737,6 +781,7 @@ mod tests {
             Arc::new(StubDeviceRegistry),
             Arc::new(MockRoomRegistry),
             Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+            Arc::new(pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess),
             settings.clone(),
             Arc::new(StubSkills),
             Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),
@@ -763,6 +808,45 @@ mod tests {
             listed,
             "Speakers: Built-in speakers (in use), USB PnP Audio Device. Chosen automatically."
         );
+        let in_a_turn = |server: DeviceMcpServer, device: Option<&str>| {
+            let params = AudioDeviceParams {
+                which: "speaker".into(),
+                device: device.map(str::to_string),
+            };
+            async move {
+                let mut ctx = make_ctx(server.clone()).await;
+                ctx.meta = crate::session_meta::fakes::meta();
+                let reply = server.set_audio_device(ctx, Parameters(params)).await;
+                tool_text(&reply.unwrap())
+            }
+        };
+        // Sent from a phone linked to nobody, or said by a voice in the room nobody recognised.
+        let unknowns = |from_visitor: bool| {
+            use pond_core::shared::domain::orchestration::DelegationAuthority;
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn =
+                DelegationAuthority::for_turn("s", ProfileScope::Guest, ["giap-device__set_audio"])
+                    .with_visitor(from_visitor);
+            let lease = turns.publish("engine-1", turn, Default::default());
+            let server = server
+                .clone()
+                .with_registries(turns, Arc::new(ChildSessionRegistry::new()));
+            (server, lease)
+        };
+        let mut a_guests = server.clone();
+        a_guests.asker = crate::asker::fakes::asked_by(Role::Guest).await;
+        let (tablet, _tablets_turn) = unknowns(true);
+        for visitor in [a_guests, tablet] {
+            for device in [None, Some("the USB speaker"), Some("the headphones")] {
+                let refused = in_a_turn(visitor.clone(), device).await;
+                assert!(refused.contains("guests can't"), "{device:?}: {refused}");
+                assert!(!refused.contains("USB"), "{device:?}: {refused}");
+            }
+        }
+        assert!(settings.set.lock().unwrap().is_empty());
+        let (room, _rooms_turn) = unknowns(false);
+        let heard = in_a_turn(room, None).await;
+        assert!(heard.contains("USB PnP Audio Device"), "{heard}");
         let switched = ask("speaker", Some("the USB speaker")).await;
         assert!(
             switched.starts_with("The speaker is now USB PnP Audio Device (pinned"),
@@ -801,6 +885,40 @@ mod tests {
         let text = tool_text(&result);
         assert!(text.contains("Summarizes the day each morning."));
         assert!(text.contains("Read the calendar and weather, then summarize."));
+    }
+
+    #[tokio::test]
+    async fn a_visitors_turn_reads_what_a_skill_is_for_and_not_what_it_says() {
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        for from_visitor in [true, false] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn(
+                "s",
+                ProfileScope::Owner("ada".into()),
+                ["giap-device__load_skill"],
+            )
+            .with_visitor(from_visitor);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let server = test_server_with_skill()
+                .with_registries(turns, Arc::new(ChildSessionRegistry::new()));
+            let mut ctx = make_ctx(server.clone()).await;
+            ctx.meta = crate::session_meta::fakes::meta();
+            let listed = server.list_skills(ctx.clone()).await.unwrap();
+            assert!(tool_text(&listed).contains("morning-briefing"));
+
+            let name = "morning-briefing".to_string();
+            let loaded = server
+                .load_skill(ctx, Parameters(LoadSkillParams { name }))
+                .await
+                .unwrap();
+            let text = tool_text(&loaded);
+            assert!(text.contains("Summarizes the day each morning."), "{text}");
+            assert_eq!(
+                text.contains("Read the calendar and weather"),
+                !from_visitor,
+                "{text}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -898,6 +1016,7 @@ mod tests {
             Arc::new(OneDeviceInKitchen),
             Arc::new(OneRoomNamedKitchen),
             Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+            Arc::new(pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess),
             Arc::new(StubSettings),
             Arc::new(StubSkills),
             Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),
@@ -911,37 +1030,179 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_guest_turn_lists_only_the_devices_in_guest_rooms() {
+    /// What `list_registered_devices` answers the turn `sched-lights-...`, on a pond holding the
+    /// household's schedule `lights`: one the scheduler started, or a chat somebody named so.
+    async fn listed_for_a_guest_turn(unattended: bool, made_by_a_guest: bool) -> String {
+        use crate::schedule::private_reminder_tests::Stored;
         use pond_core::shared::domain::orchestration::DelegationAuthority;
+        use pond_core::user_data::domain::profile::CreateProfileRequest;
+        let profiles =
+            Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new());
+        let mut ids = Vec::new();
+        for name in ["Jerry", "Ada"] {
+            let member = CreateProfileRequest {
+                display_name: name.into(),
+                avatar_emoji: "duck".into(),
+            };
+            ids.push(profiles.create(member).await.unwrap().id);
+        }
+        profiles.set_role(&ids[1], Role::Guest, None).await.unwrap();
+        let maker = made_by_a_guest.then(|| ids[1].as_str());
+        let schedule = crate::device_control::tests::schedule("lights", maker);
         let turns = Arc::new(TurnAuthorityRegistry::new());
-        let server = DeviceMcpServer::new(
+        let mut server = DeviceMcpServer::new(
             Arc::new(OneDeviceInKitchen),
             Arc::new(OneRoomNamedKitchen),
             Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+            Arc::new(pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess),
             Arc::new(StubSettings),
             Arc::new(StubSkills),
-            Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),
+            profiles,
         )
         .with_registries(turns.clone(), Arc::new(ChildSessionRegistry::new()));
+        server.asker.scheduler =
+            crate::Dep::Fixed(Some(Arc::new(Stored(std::sync::Mutex::new(vec![
+                schedule,
+            ])))));
         let _lease = turns.publish(
-            "engine-guest",
+            "engine-1",
             DelegationAuthority::for_turn(
-                "engine-guest".to_string(),
+                "sched-lights-1794700000",
                 ProfileScope::Guest,
                 ["giap-device__list_registered_devices"],
-            ),
+            )
+            .started_unattended(unattended),
             Default::default(),
         );
         let mut ctx = make_ctx(server.clone()).await;
         ctx.meta.0.insert(
             crate::session_meta::SESSION_ID_META_KEY.to_string(),
-            serde_json::json!("engine-guest"),
+            serde_json::json!("engine-1"),
         );
+        tool_text(&server.list_registered_devices(ctx).await.unwrap())
+    }
 
-        let text = tool_text(&server.list_registered_devices(ctx).await.unwrap());
+    #[tokio::test]
+    async fn a_chat_named_like_a_schedules_run_is_told_only_of_guest_devices() {
+        assert_eq!(
+            listed_for_a_guest_turn(false, false).await,
+            "No devices are available to a guest here."
+        );
+    }
 
-        assert_eq!(text, "No devices are available to a guest here.");
+    #[tokio::test]
+    async fn a_schedules_run_is_told_of_what_whoever_made_it_may_use() {
+        let households = listed_for_a_guest_turn(true, false).await;
+        assert!(households.contains("Kitchen"), "{households}");
+        assert_eq!(
+            listed_for_a_guest_turn(true, true).await,
+            "No devices are available to a guest here."
+        );
+    }
+
+    /// Jerry lives alone; "gone" was a guest whose timer is still set.
+    #[tokio::test]
+    async fn a_run_is_told_only_of_the_devices_its_maker_may_use() {
+        use crate::device_control::tests::schedule;
+        use crate::schedule::private_reminder_tests::Stored;
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        for (id, maker, told) in [
+            ("lights", None, true),
+            ("lights", Some("gone"), true),
+            ("timer-5f1c", None, true),
+            ("timer-5f1c", Some("gone"), false),
+        ] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let mut server = DeviceMcpServer::new(
+                Arc::new(OneDeviceInKitchen),
+                Arc::new(OneRoomNamedKitchen),
+                Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+                Arc::new(
+                    pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess,
+                ),
+                Arc::new(StubSettings),
+                Arc::new(StubSkills),
+                Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),
+            )
+            .with_registries(turns.clone(), Arc::new(ChildSessionRegistry::new()));
+            let stored = Stored(std::sync::Mutex::new(vec![schedule(id, maker)]));
+            server.asker.scheduler = crate::Dep::Fixed(Some(Arc::new(stored)));
+            let _lease = turns.publish(
+                "engine-run",
+                DelegationAuthority::for_turn(
+                    format!("sched-{id}-1794700000"),
+                    ProfileScope::Household,
+                    ["giap-device__list_registered_devices"],
+                )
+                .started_unattended(true),
+                Default::default(),
+            );
+            let mut ctx = make_ctx(server.clone()).await;
+            ctx.meta.0.insert(
+                crate::session_meta::SESSION_ID_META_KEY.to_string(),
+                serde_json::json!("engine-run"),
+            );
+
+            let text = tool_text(&server.list_registered_devices(ctx).await.unwrap());
+
+            assert_eq!(text.contains("Kitchen"), told, "{id} {maker:?}: {text}");
+        }
+    }
+
+    /// An invited guest has a profile, and is told of the devices they were given and no others.
+    #[tokio::test]
+    async fn an_invited_guest_is_told_only_of_the_devices_they_were_given() {
+        use pond_core::user_data::domain::profile::CreateProfileRequest;
+
+        struct Given(std::collections::HashSet<String>);
+        #[async_trait]
+        impl GuestDeviceAccess for Given {
+            async fn allow(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn revoke(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn allowed_devices(
+                &self,
+                _: &str,
+            ) -> anyhow::Result<std::collections::HashSet<String>> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let profiles =
+            Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new());
+        let mut ids = Vec::new();
+        for name in ["Jerry", "Ada"] {
+            let member = CreateProfileRequest {
+                display_name: name.into(),
+                avatar_emoji: "duck".into(),
+            };
+            ids.push(profiles.create(member).await.unwrap().id);
+        }
+        profiles.set_role(&ids[1], Role::Guest, None).await.unwrap();
+        let device = OneDeviceInKitchen.list_devices().await.unwrap().remove(0);
+
+        for (member, given, told) in [
+            (&ids[0], None, true),
+            (&ids[1], None, false),
+            (&ids[1], Some(device.id.clone()), true),
+        ] {
+            let server = DeviceMcpServer::new(
+                Arc::new(OneDeviceInKitchen),
+                Arc::new(OneRoomNamedKitchen),
+                Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+                Arc::new(Given(given.into_iter().collect())),
+                Arc::new(StubSettings),
+                Arc::new(StubSkills),
+                profiles.clone(),
+            );
+            let mut ctx = make_ctx(server.clone()).await;
+            ctx.extensions.insert(ProfileScope::Owner(member.clone()));
+            let text = tool_text(&server.list_registered_devices(ctx).await.unwrap());
+            assert_eq!(text.contains(&device.name), told, "{text}");
+        }
     }
 
     struct PairedPhoneRegistry;
@@ -981,6 +1242,7 @@ mod tests {
             Arc::new(PairedPhoneRegistry),
             Arc::new(OneRoomNamedKitchen),
             Arc::new(pond_core::user_data::mocks::mock_guest_room_access::MockGuestRoomAccess),
+            Arc::new(pond_core::user_data::mocks::mock_guest_device_access::MockGuestDeviceAccess),
             Arc::new(StubSettings),
             Arc::new(StubSkills),
             Arc::new(pond_core::user_data::mocks::mock_profile::MockProfileRepository::new()),

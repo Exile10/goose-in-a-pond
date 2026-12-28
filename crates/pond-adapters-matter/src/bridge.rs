@@ -8,9 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use pond_core::shared::ports::event_bus::{BusEvent, EventBus};
-use pond_core::user_data::ports::device_registry::{
-    DeviceRegistry, RegisterDeviceRequest, PHONE_DEVICE_TYPE,
-};
+use pond_core::user_data::ports::device_registry::{DeviceRegistry, RegisterDeviceRequest};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -83,21 +81,6 @@ fn publish_reading(reading: &WireReading, cache: &mut ReadingCache, bus: &Arc<dy
 /// Readings that carry a device's own battery verdict: 0 OK, 1 low, 2 critical.
 const BATTERY_VERDICTS: &[&str] = &["battery_charge", "alarm_battery"];
 
-/// The household's paired phones; none on a lookup failure, which falls back to a broadcast.
-async fn paired_phones(registry: &Arc<dyn DeviceRegistry + Send + Sync>) -> Vec<String> {
-    match registry.list_devices().await {
-        Ok(devices) => devices
-            .into_iter()
-            .filter(|device| device.device_type == PHONE_DEVICE_TYPE)
-            .map(|device| device.id)
-            .collect(),
-        Err(e) => {
-            tracing::warn!(error = %e, "matter: could not list phones for a battery alert");
-            Vec::new()
-        }
-    }
-}
-
 /// Pass a battery verdict to the notifier, named as the household named the device.
 async fn check_battery(
     reading: &WireReading,
@@ -109,9 +92,8 @@ async fn check_battery(
     }
     match registry.get_device(&reading.device_id).await {
         Ok(Some(device)) => {
-            let phones = paired_phones(registry).await;
             notifier
-                .battery_level(&reading.device_id, &device.name, reading.value, &phones)
+                .battery_level(&reading.device_id, &device.name, reading.value)
                 .await;
         }
         // A reading can outrun its device's registration; the next one is still a verdict.

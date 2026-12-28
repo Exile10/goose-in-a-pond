@@ -181,7 +181,8 @@ passed. One-shots, which already fire late, and event rules ignore the setting.
 Once notifications are ready, `serve` asks every paired phone about each waiting question
 (`announce_missed_runs` in `pond-server/src/system_notices.rs`): an `action_required` broadcast,
 "Morning routine didn't run at 06:30. Run it now?", in the schedule's time zone, whose tap opens
-that schedule (`OpenScreen::ScheduleDetail`). The question is answered through
+that schedule (`OpenScreen::ScheduleDetail`). It names the schedule, so a private reminder's goes
+only to its member's phones, through `MemberNotifier`. The question is answered through
 `SchedulerPort::answer_missed_run` (`POST /schedules/{id}/missed/run` or `.../skip`). The answer
 is taken under the scheduler's lock, so the first one settles it and a later one is refused with
 `NoMissedRun`. Run starts it now with `caught_up_from` set; skip records it `Skipped`, "Skipped by
@@ -203,7 +204,14 @@ The decision reads `last_run`, so a schedule that asks writes it to disk as each
 4. `ScheduleExecutor::execute()` runs the kind, holding a permit from a semaphore of
    `schedule_max_concurrent` so scheduled work cannot starve interactive chat:
    - **AgentPrompt**: creates session `sched-{id}-{unix_ts}` and calls `agent.chat()` with
-     `ProfileScope::Household` and no profile context (schedules have no owner).
+     the scope of a turn nobody can be named for (`scope_without_evidence`: `Guest` on a pond of two
+     or more members, `Household` otherwise) and no profile context, since the answer is for the
+     whole home. It sets `AgentRequest::unattended`, so a `Guest` run is given `HOUSEHOLD_RUN_RULE`
+     (`prompt_builder.rs`): nobody is speaking, and anything personal the prompt asks for is left
+     out with one sentence saying so. Until 2026-12-23 it got the rule for an unknown speaker, and
+     the Orin's Daily Brief opened by saying it did not know who was speaking. A run held to a guest's
+     is a visitor's turn as well, and is told `VISITOR_RUN_RULE`: no cameras, no sensor history, and
+     nothing about who lives here.
    - **Webhook**: `POST` to the URL, checked and recorded by the egress gate
      (`EgressPurpose::Schedules`); a non-2xx status fails the run.
    - **SensorTrigger**: runs every action; the run fails only when no action succeeded.
@@ -221,6 +229,39 @@ An `AgentPrompt` result is spoken aloud when the pond has voice output,
 is outside `quiet_hours_start` to `quiet_hours_end` (`AgentScheduleExecutor::speakable_now`).
 There is no per-member presence check.
 
+### Who made it, and who may change it
+
+A schedule or rule keeps `made_by`, the profile id of the member who made it: the caller's over
+REST, the speaker's for `create_schedule` and `create_vision_automation`, the member an idea belongs
+to. It is `None`, the household's, when nobody is identified, for every schedule from before the
+field, and for a timer, so whoever hears one can stop it.
+
+- **Change** (edit, pause, resume, delete): its maker or the owner (`may_change_schedule`). With no
+  maker, any member.
+- **Run**, or answer a missed run: any member.
+- **A guest** does none of this, over REST or in chat, not even to one they made before they were a
+  guest. Nor, over REST, does a device linked to nobody in a home of several. The run of a schedule whose
+  maker is a guest now, or cannot be read, is a visitor's turn: it reads no camera event and no sensor
+  history (`RunReach`), and nor does a guest's own reminder. What a run said is read by those who live here
+  and by its maker.
+- **Read**: everyone paired sees that a schedule is there, its name, its time and whether it is paused. A
+  visitor (a guest, or a phone linked to nobody in a home of several) reads no words of one they did not
+  make, nor whose it is or when it last ran: `Schedule::withhold_words`, over REST, in `list_schedules`
+  and in the list of what is coming up that a chat turn is given. `schedule_action` finds one for them by no
+  more than that. Over REST a caller whose role cannot be read is answered 503, not taken for a visitor.
+- **In chat**, someone Goose cannot tell apart (a voice nobody recognised, a phone linked to nobody)
+  may still make a schedule and change one with no maker: it may well be a member. Anyone at all
+  stops a timer.
+
+`made_by` does not lend a run its maker's memories. An `AgentPrompt`'s reply is spoken aloud and kept
+where everyone reads it, so it runs with nobody's personal memories in a home of several. To use a
+member's own, make it a member's reminder.
+
+Refusals are logged as `schedule_refused` and `private_reminder_refused`. Deleting a member deletes
+their private reminders, which nobody else could; what they made for the household stays, for the
+owner to change. `settle_private_reminders` does the same as the pond starts for a member deleted
+before that, or while the scheduler was down.
+
 ### A member's reminder
 
 A reminder set with `private` (on `set_timer` or `create_schedule`) is a
@@ -235,11 +276,12 @@ carries what it says:
 - the run's result, which the run history, the SSE stream and the dashboard show, is "Sent to
   Grace's phone", and an undelivered reminder is a failed run that does not quote it;
 - the household's "task finished" notice is skipped (`ResultSilence::MembersOwn`);
-- `GET /schedules`, `GET /schedules/upcoming`, the `PUT` answer, `list_schedules` and the upcoming
-  block in the system prompt show its label and time but not its prompt.
+- `GET /schedules` and `GET /schedules/upcoming` show it in full only to a device linked to its
+  member. To anyone else, and always in `list_schedules` and the upcoming block in the system
+  prompt, it is "a private reminder" with its time.
 
-Editing its prompt keeps it the member's (`TaskKind::with_prompt`). `POST /schedules` refuses a
-`member_reminder` kind, because that route can't tell who is asking.
+Editing its prompt keeps it the member's (`TaskKind::with_prompt`). `POST /schedules` takes a
+`member_reminder` from a device linked to a member, for that member alone.
 
 ### A turn with no reply
 
@@ -307,8 +349,8 @@ There is no MCP tool for rules.
 |------|-------------|
 | `list_schedules` | Every schedule with when it runs in words, timezone, kind and status; rules are summarised, and a member's private reminder shows only as "a private reminder" |
 | `set_timer` | One-shot after a natural-language delay; deletes itself after firing. `private` makes it the speaker's own reminder |
-| `create_schedule` | Create a recurring `AgentPrompt` schedule from `when` in plain words, or with `private` the speaker's own reminder; with an existing schedule's name or id as `id`, change it instead (omitted fields keep their value; only its member may change a private reminder) |
-| `schedule_action` | `delete`, `pause`, `resume` or `run_now`, by name or id; only its member may act on a private reminder |
+| `create_schedule` | Create a recurring `AgentPrompt` schedule from `when` in plain words, or with `private` the speaker's own reminder; with an existing schedule's name or id as `id`, change it instead (omitted fields keep their value; only its maker or the owner may change it, and only its member a private reminder) |
+| `schedule_action` | `delete`, `pause`, `resume` or `run_now`, by name or id; only its maker or the owner may delete, pause or resume it, and only its member act on a private reminder |
 | `world_clock` | Current time in one or more places (cities, countries or zone names); defaults to the household's |
 
 The model never writes a cron. `create_schedule` takes `when` as a person says it ("every weekday

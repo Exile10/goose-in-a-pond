@@ -13,9 +13,8 @@ use pond_core::user_data::ports::guest_device_access::GuestDeviceAccess;
 use pond_core::user_data::ports::guest_room_access::GuestRoomAccess;
 use pond_core::user_data::ports::last_action::{LastActionRepository, LastDeviceAction};
 use pond_core::user_data::ports::profile::ProfileRepository;
-use pond_core::user_data::services::household_permission::{
-    may_control_device, PermissionDecision,
-};
+use pond_core::user_data::ports::scheduler::SchedulerPort;
+use pond_core::user_data::services::unlock_go_ahead::{UnlockCaller, UnlockDecision, UnlockHolds};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
@@ -28,7 +27,11 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+
+use crate::asker::device_caller;
+use crate::guest_devices::{DeviceReach, NotForGuest};
 
 // ── Parameter struct ─────────────────────────────────────────────────────────
 // All optional with a flatten absorber, so `{}` or stray fields from a small model still parse.
@@ -124,10 +127,12 @@ pub struct DeviceControlMcpServer {
     guest_room_access: Arc<dyn GuestRoomAccess + Send + Sync>,
     /// Devices an invited, identified guest profile (`Role::Guest`) may use.
     guest_device_access: Arc<dyn GuestDeviceAccess + Send + Sync>,
-    /// Only consulted for `Role::Guest`, to read that profile's `guest_until` expiry.
+    /// Callers' and schedule makers' roles, and the owner a refusal names.
     profile_repo: Arc<dyn ProfileRepository + Send + Sync>,
     /// What "undo" would reverse, kept one per member; `None` where no change can be recorded.
     last_action: Option<Arc<dyn LastActionRepository + Send + Sync>>,
+    /// Says who made the schedule behind a run; without it a run is held as a guest's.
+    scheduler: Option<Arc<dyn SchedulerPort>>,
     /// Live turns by engine session; `None` reads the registry installed with the orchestrator.
     turns: Option<Arc<TurnAuthorityRegistry>>,
     children: Arc<ChildSessionRegistry>,
@@ -137,72 +142,18 @@ pub struct DeviceControlMcpServer {
 
 /// Device-reference resolution, shared by every tool that takes a `device_id`.
 impl DeviceControlMcpServer {
-    /// `Guest` carries no identity of its own, so access is "is this device's room on the
-    /// household's guest-accessible list" — a device with no room is refused by default.
-    async fn guest_room_denial(
-        &self,
-        scope: &ProfileScope,
-        devices: &[Device],
-        device_id: &str,
-    ) -> Option<CallToolResult> {
-        if !matches!(scope, ProfileScope::Guest) {
-            return None;
-        }
-        let room_id = devices
-            .iter()
-            .find(|d| d.id == device_id)
-            .and_then(|d| d.room_id.as_deref());
-        let allowed = match room_id {
-            Some(room_id) => self
-                .guest_room_access
-                .is_guest_accessible(room_id)
-                .await
-                .unwrap_or(false),
-            None => false,
-        };
-        if allowed {
-            None
-        } else {
-            Some(guidance(format!(
-                "'{device_id}' isn't in a room guests can use here."
-            )))
-        }
-    }
-
-    /// An invited, identified guest (`Role::Guest`) is restricted to its own allow-list and,
-    /// if time-limited, to before its `guest_until`; so is a member whose role could not be
-    /// read, since a failed lookup must never widen. Owner, Member and Developer are untouched,
-    /// and an anonymous unidentified voice is `guest_room_denial`'s (it has no profile).
-    async fn guest_device_denial(
-        &self,
-        scope: &ProfileScope,
-        role: Option<Role>,
-        device_id: &str,
-    ) -> Option<CallToolResult> {
-        let ProfileScope::Owner(profile_id) = scope else {
-            return None;
-        };
-        if !matches!(role, Some(Role::Guest) | None) {
-            return None;
-        }
-        let guest_until = self
-            .profile_repo
-            .get(profile_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|p| p.guest_until);
-        let allowed = self
-            .guest_device_access
-            .allowed_devices(profile_id)
-            .await
-            .unwrap_or_default();
-        match may_control_device(role, device_id, &allowed, guest_until, chrono::Utc::now()) {
-            PermissionDecision::Allowed => None,
-            PermissionDecision::Denied { reason, .. } => {
-                Some(guidance(self.named_denial(reason).await))
-            }
-        }
+    /// The refusal for a device that is not this caller's to use.
+    async fn refusal(&self, refused: NotForGuest, device: &str) -> CallToolResult {
+        tracing::info!(
+            kind = "device_refused",
+            device,
+            ?refused,
+            "refused a device its asker may not use"
+        );
+        not_done(match refused {
+            NotForGuest::Room => format!("'{device}' isn't in a room guests can use here."),
+            NotForGuest::Device(reason) => self.named_denial(reason).await,
+        })
     }
 
     /// A denial reason, with the household's owner(s) named when there are any to name — so a
@@ -222,8 +173,8 @@ impl DeviceControlMcpServer {
             .unwrap_or_default();
         match owners.as_slice() {
             [] => reason.to_string(),
-            [name] => format!("{reason} Ask {name}."),
-            names => format!("{reason} Ask {}.", names.join(" or ")),
+            [name] => format!("{reason}. Ask {name}."),
+            names => format!("{reason}. Ask {}.", names.join(" or ")),
         }
     }
 
@@ -237,40 +188,46 @@ impl DeviceControlMcpServer {
         }
     }
 
-    /// Whose call this is and their household role: carried by a direct dispatch, else read from
-    /// the turn behind the call. `Household` (one member, or a household-wide turn) is trusted
-    /// as the owner; `Guest` has no profile and so no role.
+    /// Whom this call acts as, and their household role; see [`device_caller`].
     async fn caller(&self, ctx: &RequestContext<RoleServer>) -> (ProfileScope, Option<Role>) {
-        let scope = crate::session_meta::caller_scope(
-            ctx,
-            self.turns.clone(),
-            &self.children,
-            self.profile_repo.as_ref(),
-        )
-        .await;
-        // A schedule runs with nobody present, so its turn reads as a guest's; the household set
-        // it up, and a schedule that switches a light must still switch it.
-        if matches!(scope, ProfileScope::Guest)
-            && crate::session_meta::turn_session(&ctx.meta, self.turns.clone())
-                .is_some_and(|session| session.starts_with(SCHEDULE_SESSION_PREFIX))
-        {
-            return (ProfileScope::Household, Some(Role::Owner));
+        let members = self.profile_repo.as_ref();
+        let scheduler = self.scheduler.as_deref();
+        device_caller(ctx, self.turns.clone(), &self.children, members, scheduler).await
+    }
+
+    /// Who is asking, for the unlock rule: a live conversation turn, or nobody present. A direct
+    /// dispatch carries no turn (any paired client or MCP App iframe can reach it), and neither
+    /// does a schedule, so neither can unlock.
+    fn unlock_caller(&self, ctx: &RequestContext<RoleServer>) -> UnlockCaller {
+        if ctx.extensions.get::<ProfileScope>().is_some() {
+            return UnlockCaller::Unattended;
         }
-        let role = match ctx.extensions.get::<Role>() {
-            Some(role) => Some(*role),
-            None => match &scope {
-                ProfileScope::Owner(id) => self
-                    .profile_repo
-                    .get(id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|p| p.role),
-                ProfileScope::Household => Some(Role::Owner),
-                ProfileScope::Guest => None,
-            },
+        let Some(engine) = crate::session_meta::session_from_meta(&ctx.meta) else {
+            return UnlockCaller::Unattended;
         };
-        (scope, role)
+        let Some(turns) = self
+            .turns
+            .clone()
+            .or_else(|| crate::installed_orchestrator_deps().map(|deps| deps.authorities()))
+        else {
+            return UnlockCaller::Unattended;
+        };
+        match (
+            turns.authority_for_engine_session(&engine),
+            turns.turn_serial(&engine),
+        ) {
+            (Some(authority), Some(turn))
+                if !authority
+                    .session_id()
+                    .starts_with(crate::session_meta::SCHEDULE_SESSION_PREFIX) =>
+            {
+                UnlockCaller::Turn {
+                    session: authority.session_id().to_string(),
+                    turn,
+                }
+            }
+            _ => UnlockCaller::Unattended,
+        }
     }
 
     /// The registered id for a caller's reference, or the guidance to send instead.
@@ -281,61 +238,104 @@ impl DeviceControlMcpServer {
         scope: &ProfileScope,
         role: Option<Role>,
     ) -> Result<String, CallToolResult> {
-        match self.registry.list_devices().await {
-            Ok(devices) => match resolve_device(reference, &devices) {
-                DeviceResolution::Resolved(id) => {
-                    if let Some(denial) = self.guest_room_denial(scope, &devices, &id).await {
-                        return Err(denial);
-                    }
-                    if let Some(denial) = self.guest_device_denial(scope, role, &id).await {
-                        return Err(denial);
-                    }
-                    Ok(id)
-                }
-                DeviceResolution::Ambiguous(names) => Err(guidance(format!(
-                    "'{reference}' matches several devices: {}. Which one?",
-                    names.join(", ")
-                ))),
-                DeviceResolution::NotFound => {
-                    let known: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
-                    Err(guidance(if known.is_empty() {
-                        "No devices are registered yet.".to_string()
-                    } else {
-                        format!(
-                            "No device matches '{reference}'. Registered devices: {}.",
-                            known.join(", ")
-                        )
-                    }))
-                }
-            },
+        let reach = DeviceReach::of(
+            scope,
+            role,
+            self.guest_room_access.as_ref(),
+            self.guest_device_access.as_ref(),
+            self.profile_repo.as_ref(),
+        )
+        .await;
+        let devices = match self.registry.list_devices().await {
+            Ok(devices) => devices,
             // Registry down: pass the reference through; a backend may still understand it.
             Err(e) => {
                 tracing::warn!(error = %e, tool, "device list unavailable");
-                if held_to_guest_devices(scope, role) {
-                    return Err(guidance(DEVICES_UNCHECKED.to_string()));
+                if reach.is_held() {
+                    return Err(not_done(DEVICES_UNCHECKED.to_string()));
                 }
-                Ok(reference.to_string())
+                return Ok(reference.to_string());
+            }
+        };
+        let names = |among: &dyn Fn(&Device) -> bool| {
+            devices
+                .iter()
+                .filter(|d| among(d) && reach.may_use(d).is_ok())
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match resolve_device(reference, &devices) {
+            DeviceResolution::Resolved(device) => match reach.may_use(device) {
+                Ok(()) => Ok(device.id.clone()),
+                Err(refused) => Err(self.refusal(refused, &device.id).await),
+            },
+            DeviceResolution::Ambiguous(matches) => {
+                let refused = matches.iter().map(|d| reach.may_use(d));
+                if let Some(refused) = refused.reduce(Result::or).and_then(Result::err) {
+                    return Err(self.refusal(refused, reference).await);
+                }
+                let named = names(&|d| matches.iter().any(|m| m.id == d.id));
+                Err(guidance(if reach.is_held() {
+                    format!("'{reference}' matches several devices. A guest may use: {named}.")
+                } else {
+                    format!("'{reference}' matches several devices: {named}. Which one?")
+                }))
+            }
+            DeviceResolution::NotFound => {
+                let known = names(&|_| true);
+                Err(not_done(match (known.is_empty(), reach.is_held()) {
+                    (true, true) => format!(
+                        "No device matches '{reference}', and none is available to a guest here."
+                    ),
+                    (true, false) => "No devices are registered yet.".to_string(),
+                    (false, true) => {
+                        format!("No device matches '{reference}'. A guest may use: {known}.")
+                    }
+                    (false, false) => {
+                        format!("No device matches '{reference}'. Registered devices: {known}.")
+                    }
+                }))
             }
         }
     }
 }
 
-/// The pond session prefix of a schedule's run (`schedule_executors.rs`).
-const SCHEDULE_SESSION_PREFIX: &str = "sched-";
+/// Why an unlock of `device_id` does not go ahead now, or `None` when it may.
+fn unlock_held(caller: &UnlockCaller, device_id: &str) -> Option<String> {
+    let decision = UNLOCK_HOLDS.decide(caller, device_id, Instant::now());
+    let kind = match decision {
+        UnlockDecision::Go => "unlock_go_ahead",
+        UnlockDecision::AskFirst => "unlock_held",
+        UnlockDecision::WaitForAnswer => "unlock_waiting",
+        UnlockDecision::Refused => "unlock_refused",
+    };
+    tracing::info!(target: "giap::trace", kind, device_id, "an unlock was asked for");
+    match decision {
+        UnlockDecision::Go => None,
+        UnlockDecision::AskFirst => Some(format!(
+            "Nothing was unlocked yet. Unlocking '{device_id}' needs the person's go-ahead: ask \
+             them now whether to unlock it, and call set_device_state again with locked=false \
+             once they say yes in their next message, within two minutes."
+        )),
+        UnlockDecision::WaitForAnswer => Some(format!(
+            "Nothing was unlocked: '{device_id}' unlocks only after the person answers in a new \
+             message. Ask them, and wait for their reply."
+        )),
+        UnlockDecision::Refused => Some(format!(
+            "Nothing was unlocked: '{device_id}' is unlocked only in a conversation, after the \
+             person confirms. A schedule or an app's direct call cannot unlock a door."
+        )),
+    }
+}
+
+/// Unlock requests held for the person's answer. Process-wide, so a hold made in one turn is
+/// there for the next however the server is cloned or registered.
+static UNLOCK_HOLDS: LazyLock<UnlockHolds> = LazyLock::new(UnlockHolds::new);
 
 /// Said to a guest when the device list can't be read: their access can't be checked without it.
 const DEVICES_UNCHECKED: &str =
     "The devices can't be checked right now, so nothing was done. Try again in a moment.";
-
-/// Whether this caller may use only the devices a guest was given, which needs the device list
-/// to check: an unidentified speaker, an invited guest, or a member whose role could not be read.
-fn held_to_guest_devices(scope: &ProfileScope, role: Option<Role>) -> bool {
-    match scope {
-        ProfileScope::Guest => true,
-        ProfileScope::Owner(_) => matches!(role, Some(Role::Guest) | None),
-        ProfileScope::Household => false,
-    }
-}
 
 /// One `render_state` line; pond-desktop's `powerStateOf` (`devicePower.ts`) parses it.
 fn state_line(name: &str, value: &str) -> String {
@@ -525,6 +525,7 @@ impl DeviceControlMcpServer {
             guest_device_access,
             profile_repo,
             last_action: None,
+            scheduler: None,
             turns: None,
             children: process_child_sessions(),
             tool_router: Self::tool_router(),
@@ -535,6 +536,12 @@ impl DeviceControlMcpServer {
     /// commands still run, just nothing is kept to undo.
     pub fn with_last_action(mut self, repo: Arc<dyn LastActionRepository + Send + Sync>) -> Self {
         self.last_action = Some(repo);
+        self
+    }
+
+    /// Reads who made a schedule from here, so its run may use only the devices they may.
+    pub fn with_scheduler(mut self, scheduler: Option<Arc<dyn SchedulerPort>>) -> Self {
+        self.scheduler = scheduler;
         self
     }
 
@@ -615,7 +622,7 @@ impl DeviceControlMcpServer {
     }
 
     #[tool(
-        description = "Set smart-device state: power, brightness, target_temp, lock, colour, fan, position, tilt, valve. device_id: id, name, or natural ref like \"the light\". Unlocking a door or disarming an alarm needs the user's explicit go-ahead in the same message. A device you cannot find is not set up yet — say so rather than guessing."
+        description = "Set smart-device state: power, brightness, target_temp, lock, colour, fan, position, tilt, valve. device_id: id, name, or natural ref like \"the light\". An unlock first only asks: call again once the person says yes in a new message. A device you cannot find is not set up yet — say so rather than guessing."
     )]
     async fn set_device_state(
         &self,
@@ -623,7 +630,8 @@ impl DeviceControlMcpServer {
         params: Parameters<SetDeviceStateParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let (scope, role) = self.caller(&ctx).await;
-        self.run_set_device_state(&ctx.meta, &scope, role, params.0)
+        let unlock = self.unlock_caller(&ctx);
+        self.run_set_device_state(&ctx.meta, &scope, role, &unlock, params.0)
             .await
     }
 
@@ -633,6 +641,7 @@ impl DeviceControlMcpServer {
         meta: &RequestMetaObject,
         scope: &ProfileScope,
         role: Option<Role>,
+        unlock: &UnlockCaller,
         p: SetDeviceStateParams,
     ) -> Result<CallToolResult, ErrorData> {
         let device_id = p.device_id.trim();
@@ -672,45 +681,20 @@ impl DeviceControlMcpServer {
             ))]));
         }
 
-        let device_id = match self.registry.list_devices().await {
-            Ok(devices) => match resolve_device(device_id, &devices) {
-                DeviceResolution::Resolved(id) => {
-                    if let Some(denial) = self.guest_room_denial(&scope, &devices, &id).await {
-                        return Ok(denial);
-                    }
-                    if let Some(denial) = self.guest_device_denial(&scope, role, &id).await {
-                        return Ok(denial);
-                    }
-                    id
-                }
-                DeviceResolution::Ambiguous(names) => {
-                    return Ok(guidance(format!(
-                        "'{device_id}' matches several devices: {}. Which one?",
-                        names.join(", ")
-                    )));
-                }
-                DeviceResolution::NotFound => {
-                    let known: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
-                    return Ok(guidance(if known.is_empty() {
-                        "No devices are registered yet.".to_string()
-                    } else {
-                        format!(
-                            "No device matches '{device_id}'. Registered devices: {}.",
-                            known.join(", ")
-                        )
-                    }));
-                }
-            },
-            Err(e) => {
-                // Registry down: pass the reference through; a backend may still understand it.
-                tracing::warn!(error = %e, "device resolution unavailable; using raw id");
-                if held_to_guest_devices(scope, role) {
-                    return Ok(guidance(DEVICES_UNCHECKED.to_string()));
-                }
-                device_id.to_string()
-            }
+        let device_id = match self
+            .resolve_or_explain(device_id, "set_device_state", scope, role)
+            .await
+        {
+            Ok(id) => id,
+            Err(explanation) => return Ok(explanation),
         };
         let device_id = device_id.as_str();
+
+        if p.locked == Some(false) {
+            if let Some(held) = unlock_held(unlock, device_id) {
+                return Ok(guidance(held));
+            }
+        }
 
         // Who to remember this command for, and what the device was before it -- read now,
         // before anything changes, so undo has a "before" to restore. Either missing (no live
@@ -739,7 +723,7 @@ impl DeviceControlMcpServer {
                     requested.on = Some(on);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set power on '{device_id}': {e}"
                     )))
                 }
@@ -753,7 +737,7 @@ impl DeviceControlMcpServer {
                     requested.brightness = Some(pct);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set brightness on '{device_id}': {e}"
                     )))
                 }
@@ -766,7 +750,7 @@ impl DeviceControlMcpServer {
                     requested.target_temp = Some(t);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set temperature on '{device_id}': {e}"
                     )))
                 }
@@ -778,11 +762,7 @@ impl DeviceControlMcpServer {
                     applied.push(format!("locked={locked}"));
                     requested.locked = Some(locked);
                 }
-                Err(e) => {
-                    return Ok(device_failed(format!(
-                        "Couldn't (un)lock '{device_id}': {e}"
-                    )))
-                }
+                Err(e) => return Ok(not_done(format!("Couldn't (un)lock '{device_id}': {e}"))),
             }
         }
         if let Some(open) = p.valve {
@@ -793,9 +773,7 @@ impl DeviceControlMcpServer {
                 }
                 Err(e) => {
                     let asked = if open { "open" } else { "close" };
-                    return Ok(device_failed(format!(
-                        "Couldn't {asked} '{device_id}': {e}"
-                    )));
+                    return Ok(not_done(format!("Couldn't {asked} '{device_id}': {e}")));
                 }
             }
         }
@@ -810,7 +788,7 @@ impl DeviceControlMcpServer {
                     requested.saturation = Some(sat);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set colour on '{device_id}': {e}"
                     )))
                 }
@@ -824,7 +802,7 @@ impl DeviceControlMcpServer {
                     requested.volume = Some(pct);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set volume on '{device_id}': {e}"
                     )))
                 }
@@ -838,7 +816,7 @@ impl DeviceControlMcpServer {
                     requested.color_temp = Some(kelvin);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set colour temperature on '{device_id}': {e}"
                     )))
                 }
@@ -852,7 +830,7 @@ impl DeviceControlMcpServer {
                     requested.fan_speed = Some(pct);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set fan speed on '{device_id}': {e}"
                     )))
                 }
@@ -865,7 +843,7 @@ impl DeviceControlMcpServer {
                     requested.fan_mode = Some(mode.to_string());
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set fan mode on '{device_id}': {e}"
                     )))
                 }
@@ -895,7 +873,7 @@ impl DeviceControlMcpServer {
                     }
                 },
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set {setting} on '{device_id}': {e}"
                     )))
                 }
@@ -912,11 +890,7 @@ impl DeviceControlMcpServer {
                         OperationNote::Missed(text) => notes.push(text),
                     }
                 }
-                Err(e) => {
-                    return Ok(device_failed(format!(
-                        "Couldn't {operation} '{device_id}': {e}"
-                    )))
-                }
+                Err(e) => return Ok(not_done(format!("Couldn't {operation} '{device_id}': {e}"))),
             }
         }
         if let Some(open) = p.tilt {
@@ -926,7 +900,7 @@ impl DeviceControlMcpServer {
                     applied.push(format!("tilt={pct}% open"));
                     requested.tilt = Some(pct);
                 }
-                Err(e) => return Ok(device_failed(format!("Couldn't tilt '{device_id}': {e}"))),
+                Err(e) => return Ok(not_done(format!("Couldn't tilt '{device_id}': {e}"))),
             }
         }
 
@@ -938,7 +912,7 @@ impl DeviceControlMcpServer {
                     requested.position = Some(pct);
                 }
                 Err(e) => {
-                    return Ok(device_failed(format!(
+                    return Ok(not_done(format!(
                         "Couldn't set position on '{device_id}': {e}"
                     )))
                 }
@@ -1025,11 +999,19 @@ impl DeviceControlMcpServer {
                 Err(e) => failed.push(format!("target_temp ({e})")),
             }
         }
-        if let Some(locked) = patch.locked {
-            match self.control.set_locked(device_id, locked).await {
-                Ok(_) => applied.push(format!("locked={locked}")),
-                Err(e) => failed.push(format!("lock ({e})")),
+        match patch.locked {
+            // Undo puts a door back as it was, except open: unlocking takes the person's
+            // go-ahead, which an undo never asked for.
+            Some(false) => {
+                tracing::info!(target: "giap::trace", kind = "unlock_refused", device_id, reason = "undo", "undo did not unlock a door");
+                failed
+                    .push("lock (undo never unlocks a door; ask to unlock it instead)".to_string());
             }
+            Some(true) => match self.control.set_locked(device_id, true).await {
+                Ok(_) => applied.push("locked=true".to_string()),
+                Err(e) => failed.push(format!("lock ({e})")),
+            },
+            None => {}
         }
         if patch.hue.is_some() || patch.saturation.is_some() {
             let hue = patch.hue.unwrap_or(0);
@@ -1122,6 +1104,15 @@ impl DeviceControlMcpServer {
             Ok(None) => return Ok(guidance("There's nothing to undo.".to_string())),
             Err(e) => return Ok(guidance(format!("Couldn't look up what to undo: {e}"))),
         };
+        // They may have become a guest, or lost the device, since that command.
+        let scope = ProfileScope::Owner(owner_id.clone());
+        let role = crate::session_meta::role_of(&scope, self.profile_repo.as_ref()).await;
+        if let Err(refusal) = self
+            .resolve_or_explain(&action.device_id, "undo_last_action", &scope, role)
+            .await
+        {
+            return Ok(refusal);
+        }
 
         let (applied, failed) = self.apply_patch(&action.device_id, &action.before).await;
 
@@ -1166,21 +1157,22 @@ fn guidance(msg: String) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(msg)])
 }
 
-/// A command the device refused or never got: no other tool can fix it (the MCP server standard's
-/// error case), and `/tools/invoke` keeps no reply for it, so a resent tap tries the device again.
-fn device_failed(msg: String) -> CallToolResult {
+/// A command the device refused or never got, or a device this caller may not use: no other tool
+/// can fix it (the MCP server standard's error case), a phone's switch can tell it from success,
+/// and `/tools/invoke` keeps no reply for it, so a resent tap tries the device again.
+fn not_done(msg: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(msg)])
 }
 
 // ── Natural device resolution (pure, unit-tested) ────────────────────────────
 
 /// Outcome of resolving a user/LLM device reference against the registry.
-#[derive(Debug, PartialEq)]
-pub(crate) enum DeviceResolution {
-    /// The registered id to hand to the control backend.
-    Resolved(String),
-    /// Multiple devices plausibly match — names for a disambiguation prompt.
-    Ambiguous(Vec<String>),
+#[derive(Debug)]
+pub(crate) enum DeviceResolution<'a> {
+    /// The registered device meant.
+    Resolved(&'a Device),
+    /// Multiple devices plausibly match, to ask which.
+    Ambiguous(Vec<&'a Device>),
     NotFound,
 }
 
@@ -1196,10 +1188,10 @@ fn normalize_reference(input: &str) -> String {
 
 /// Resolve `input` to a device id by the first tier with hits: exact id, exact name
 /// (case-insensitive), name containing it, then device type. Several hits are ambiguous.
-pub(crate) fn resolve_device(input: &str, devices: &[Device]) -> DeviceResolution {
+pub(crate) fn resolve_device<'a>(input: &str, devices: &'a [Device]) -> DeviceResolution<'a> {
     let raw = input.trim();
     if let Some(device) = devices.iter().find(|d| d.id == raw) {
-        return DeviceResolution::Resolved(device.id.clone());
+        return DeviceResolution::Resolved(device);
     }
 
     let lower = raw.to_lowercase();
@@ -1220,10 +1212,8 @@ pub(crate) fn resolve_device(input: &str, devices: &[Device]) -> DeviceResolutio
     for tier in tiers {
         match tier.as_slice() {
             [] => continue,
-            [device] => return DeviceResolution::Resolved(device.id.clone()),
-            many => {
-                return DeviceResolution::Ambiguous(many.iter().map(|d| d.name.clone()).collect())
-            }
+            [device] => return DeviceResolution::Resolved(device),
+            many => return DeviceResolution::Ambiguous(many.to_vec()),
         }
     }
     DeviceResolution::NotFound
@@ -1259,6 +1249,7 @@ struct DeviceControlDeps {
     guest_device_access: Arc<dyn GuestDeviceAccess + Send + Sync>,
     profile_repo: Arc<dyn ProfileRepository + Send + Sync>,
     last_action: Arc<dyn LastActionRepository + Send + Sync>,
+    scheduler: Option<Arc<dyn SchedulerPort>>,
 }
 
 static DEVICE_CONTROL_DEPS: OnceLock<DeviceControlDeps> = OnceLock::new();
@@ -1271,6 +1262,7 @@ pub fn init_device_control_deps(
     guest_device_access: Arc<dyn GuestDeviceAccess + Send + Sync>,
     profile_repo: Arc<dyn ProfileRepository + Send + Sync>,
     last_action: Arc<dyn LastActionRepository + Send + Sync>,
+    scheduler: Option<Arc<dyn SchedulerPort>>,
 ) {
     let _ = DEVICE_CONTROL_DEPS.set(DeviceControlDeps {
         control,
@@ -1279,6 +1271,7 @@ pub fn init_device_control_deps(
         guest_device_access,
         profile_repo,
         last_action,
+        scheduler,
     });
 }
 
@@ -1298,16 +1291,18 @@ pub fn spawn_device_control_server(reader: DuplexStream, writer: DuplexStream) {
         deps.guest_device_access.clone(),
         deps.profile_repo.clone(),
     )
-    .with_last_action(deps.last_action.clone());
+    .with_last_action(deps.last_action.clone())
+    .with_scheduler(deps.scheduler.clone());
     crate::serve_builtin("giap-device-control", server, reader, writer);
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
+    use pond_core::user_data::domain::schedule::Schedule;
     use pond_core::user_data::ports::device_control::{
         DeviceControlOutcome, DeviceStatePatch, StateValue,
     };
@@ -1709,6 +1704,13 @@ mod tests {
         }
     }
 
+    fn resolved(found: DeviceResolution<'_>) -> Option<&str> {
+        match found {
+            DeviceResolution::Resolved(device) => Some(&device.id),
+            _ => None,
+        }
+    }
+
     #[test]
     fn the_light_resolves_by_type_when_unique() {
         let devices = [
@@ -1717,8 +1719,8 @@ mod tests {
         ];
         for spoken in ["the light", "light", "The Lights", "my light"] {
             assert_eq!(
-                resolve_device(spoken, &devices),
-                DeviceResolution::Resolved("matter-2".into()),
+                resolved(resolve_device(spoken, &devices)),
+                Some("matter-2"),
                 "failed for {spoken:?}"
             );
         }
@@ -1732,18 +1734,18 @@ mod tests {
         ];
         // Exact id always wins.
         assert_eq!(
-            resolve_device("matter-3", &devices),
-            DeviceResolution::Resolved("matter-3".into())
+            resolved(resolve_device("matter-3", &devices)),
+            Some("matter-3")
         );
         // Case-insensitive exact name.
         assert_eq!(
-            resolve_device("living room light", &devices),
-            DeviceResolution::Resolved("matter-2".into())
+            resolved(resolve_device("living room light", &devices)),
+            Some("matter-2")
         );
         // Unique partial name.
         assert_eq!(
-            resolve_device("bedroom", &devices),
-            DeviceResolution::Resolved("matter-3".into())
+            resolved(resolve_device("bedroom", &devices)),
+            Some("matter-3")
         );
     }
 
@@ -1755,13 +1757,13 @@ mod tests {
         ];
         // Two lights: "the light" must NOT pick one silently.
         match resolve_device("the light", &devices) {
-            DeviceResolution::Ambiguous(names) => assert_eq!(names.len(), 2),
+            DeviceResolution::Ambiguous(lights) => assert_eq!(lights.len(), 2),
             other => panic!("expected ambiguity, got {other:?}"),
         }
-        assert_eq!(
+        assert!(matches!(
             resolve_device("the thermostat", &devices),
             DeviceResolution::NotFound
-        );
+        ));
     }
 
     #[test]
@@ -2048,6 +2050,7 @@ mod tests {
             text.contains("isn't in a room guests can use"),
             "expected a denial, got: {text}"
         );
+        assert_eq!(result.is_error, Some(true), "a switch reads this: {text}");
     }
 
     fn meta_for(session: &str) -> RequestMetaObject {
@@ -2057,6 +2060,24 @@ mod tests {
             serde_json::Value::String(session.to_string()),
         );
         m
+    }
+
+    /// A turn the scheduler started, with nobody present.
+    fn run_as(
+        turns: &Arc<TurnAuthorityRegistry>,
+        session: &str,
+        scope: ProfileScope,
+    ) -> pond_core::shared::services::turn_authority::TurnAuthorityLease {
+        turns.publish(
+            session,
+            pond_core::shared::domain::orchestration::DelegationAuthority::for_turn(
+                session.to_string(),
+                scope,
+                ["giap-device-control__set_device_state"],
+            )
+            .started_unattended(true),
+            Default::default(),
+        )
     }
 
     /// Publishes a live turn naming `scope` as the speaker; hold the returned lease or the turn
@@ -2102,6 +2123,7 @@ mod tests {
                 &meta_for("engine-amina"),
                 &ProfileScope::Household,
                 None,
+                &UnlockCaller::Unattended,
                 SetDeviceStateParams {
                     device_id: "lamp-1".into(),
                     power: Some(true),
@@ -2199,8 +2221,8 @@ mod tests {
             .unwrap();
         let text = tool_text(&result);
         assert!(
-            text.contains("Ask Ada."),
-            "expected the denial to name the owner, got: {text}"
+            text.ends_with("access to this device. Ask Ada."),
+            "expected the reason, then the owner, as two sentences: {text}"
         );
     }
 
@@ -2305,16 +2327,374 @@ mod tests {
         assert!(text.contains("Ask Jerry."), "{text}");
     }
 
+    /// The schedules a run can be looked up in; `None` cannot be read.
+    struct Schedules(Option<Vec<Schedule>>);
+    #[async_trait]
+    impl SchedulerPort for Schedules {
+        async fn create_task(
+            &self,
+            _: pond_core::user_data::ports::scheduler::CreateScheduleRequest,
+        ) -> anyhow::Result<Schedule> {
+            anyhow::bail!("not used")
+        }
+        async fn list_tasks(&self) -> anyhow::Result<Vec<Schedule>> {
+            self.0.clone().ok_or_else(|| anyhow::anyhow!("down"))
+        }
+        async fn delete_task(&self, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("not used")
+        }
+        async fn pause_task(&self, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("not used")
+        }
+        async fn resume_task(&self, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("not used")
+        }
+        async fn run_now(&self, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("not used")
+        }
+        async fn update_task(
+            &self,
+            _: &str,
+            _: pond_core::user_data::ports::scheduler::UpdateScheduleRequest,
+        ) -> anyhow::Result<Schedule> {
+            anyhow::bail!("not used")
+        }
+        async fn get_runs(
+            &self,
+            _: &str,
+            _: u32,
+        ) -> anyhow::Result<Vec<pond_core::user_data::domain::schedule::ScheduleRun>> {
+            anyhow::bail!("not used")
+        }
+        async fn list_upcoming(&self, _: u32) -> anyhow::Result<Vec<Schedule>> {
+            anyhow::bail!("not used")
+        }
+        async fn set_executor(
+            &self,
+            _: Arc<dyn pond_core::user_data::ports::schedule_execution::ScheduleExecutor>,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("not used")
+        }
+    }
+
+    /// A schedule as chat sets one: a timer when its id says so, else one that repeats.
+    pub(crate) fn schedule(id: &str, made_by: Option<&str>) -> Schedule {
+        let timer = id.starts_with(pond_core::user_data::domain::schedule::TIMER_ID_PREFIX);
+        Schedule {
+            id: id.into(),
+            label: id.into(),
+            cron: "0 0 7 * * *".into(),
+            fire_at: timer.then(Utc::now),
+            timezone: "UTC".into(),
+            kind: pond_core::user_data::domain::schedule::TaskKind::AgentPrompt {
+                prompt: "Turn the lamp on".into(),
+            },
+            paused: false,
+            currently_running: true,
+            last_run: None,
+            next_run: None,
+            created_at: Utc::now(),
+            ask_if_missed: false,
+            missed_run: None,
+            made_by: made_by.map(str::to_string),
+        }
+    }
+
+    /// What the lamp says to a run in `session`, on a pond holding `schedules`. Jerry owns the
+    /// home, Liz is a member and Ada a guest who may use no device.
+    async fn lamp_on_from_run(
+        session: &str,
+        schedules: impl FnOnce(&[String]) -> Option<Vec<Schedule>>,
+    ) -> String {
+        let (profiles, ids) = household_of(&["Jerry", "Liz", "Ada"]).await;
+        profiles.set_role(&ids[2], Role::Guest, None).await.unwrap();
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let server = lamp_server(Arc::new(OneLightInKitchen), profiles, turns.clone())
+            .with_scheduler(Some(Arc::new(Schedules(schedules(&ids)))));
+        let _lease = run_as(&turns, session, ProfileScope::Guest);
+        lamp_on_from(&server, session).await
+    }
+
     #[tokio::test]
-    async fn a_scheduled_run_switches_a_device_though_nobody_is_present() {
+    async fn a_guest_who_names_their_chat_like_a_scheduled_run_is_still_a_guest() {
         let (profiles, _) = household_of(&["Jerry", "Liz"]).await;
         let turns = Arc::new(TurnAuthorityRegistry::new());
-        let server = lamp_server(Arc::new(OneLightInKitchen), profiles, turns.clone());
+        // The household's own schedule, whose run would switch the lamp.
+        let server = lamp_server(Arc::new(OneLightInKitchen), profiles, turns.clone())
+            .with_scheduler(Some(Arc::new(Schedules(Some(vec![schedule(
+                "lights", None,
+            )])))));
         let _lease = turn_as(&turns, "sched-lights-1794700000", ProfileScope::Guest);
 
         let text = lamp_on_from(&server, "sched-lights-1794700000").await;
 
+        assert!(text.contains("isn't in a room guests can use"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_run_switches_a_device_though_nobody_is_present() {
+        // Nobody's, a member's, and one whose member has since left; a second try has a suffix.
+        for (maker, run) in [
+            (None, "sched-lights-1794700000"),
+            (Some(1), "sched-lights-1794700000-2"),
+            (Some(3), "sched-lights-1794700000"),
+        ] {
+            let text = lamp_on_from_run(run, |ids| {
+                let maker = maker.map(|at| ids.get(at).map_or("gone", String::as_str));
+                Some(vec![schedule("lights", maker)])
+            })
+            .await;
+            assert!(text.contains("power=on"), "{maker:?}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guests_scheduled_run_may_use_only_what_the_guest_may() {
+        for id in ["timer-5f1c", "lights"] {
+            let run = format!("sched-{id}-1794700000");
+            let text = lamp_on_from_run(&run, |ids| Some(vec![schedule(id, Some(&ids[2]))])).await;
+            assert!(text.contains("Ask Jerry."), "{id}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guests_scheduled_run_still_uses_the_devices_they_were_given() {
+        struct TheLamp;
+        #[async_trait]
+        impl GuestDeviceAccess for TheLamp {
+            async fn allow(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn revoke(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn allowed_devices(
+                &self,
+                _: &str,
+            ) -> anyhow::Result<std::collections::HashSet<String>> {
+                Ok(["lamp".to_string()].into())
+            }
+        }
+        let (profiles, ids) = household_of(&["Jerry", "Ada"]).await;
+        profiles.set_role(&ids[1], Role::Guest, None).await.unwrap();
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let mut server =
+            lamp_server(Arc::new(OneLightInKitchen), profiles, turns.clone()).with_scheduler(Some(
+                Arc::new(Schedules(Some(vec![schedule("timer-5f1c", Some(&ids[1]))]))),
+            ));
+        server.guest_device_access = Arc::new(TheLamp);
+        let _lease = run_as(&turns, "sched-timer-5f1c-1794700000", ProfileScope::Guest);
+
+        let text = lamp_on_from(&server, "sched-timer-5f1c-1794700000").await;
+
         assert!(text.contains("power=on"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_may_be_a_guests_is_held_as_one() {
+        let run = "sched-timer-5f1c-1794700000";
+        // The schedules cannot be read, there is no such schedule, and the timer of someone who
+        // has since been removed, who may have been a guest.
+        let left = |_: &[String]| Some(vec![schedule("timer-5f1c", Some("gone"))]);
+        for text in [
+            lamp_on_from_run(run, |_| None).await,
+            lamp_on_from_run(run, |_| Some(vec![])).await,
+            lamp_on_from_run(run, left).await,
+        ] {
+            assert!(!text.contains("power=on"), "{text}");
+        }
+    }
+
+    /// A home of one reads as its one member, who did not set the timer a guest left behind.
+    #[tokio::test]
+    async fn a_removed_guests_timer_is_held_in_a_home_of_one_too() {
+        for (id, maker, on) in [
+            ("timer-5f1c", Some("gone"), false),
+            ("timer-5f1c", None, true),
+            ("lights", Some("gone"), true),
+        ] {
+            let (profiles, _) = household_of(&["Jerry"]).await;
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let server = lamp_server(Arc::new(OneLightInKitchen), profiles, turns.clone())
+                .with_scheduler(Some(Arc::new(Schedules(Some(vec![schedule(id, maker)])))));
+            let run = format!("sched-{id}-1794700000");
+            let _lease = run_as(&turns, &run, ProfileScope::Household);
+            let text = lamp_on_from(&server, &run).await;
+            assert_eq!(text.contains("power=on"), on, "{id} {maker:?}: {text}");
+        }
+    }
+
+    /// "Turn the lamp on, then cancel this": nothing says any more who made it.
+    #[tokio::test]
+    async fn a_run_whose_schedule_is_removed_as_it_runs_keeps_the_say_of_its_turn() {
+        for (scope, on) in [
+            (ProfileScope::Household, true),
+            (ProfileScope::Guest, false),
+        ] {
+            let (profiles, _) = household_of(&["Jerry"]).await;
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let server = lamp_server(Arc::new(OneLightInKitchen), profiles, turns.clone())
+                .with_scheduler(Some(Arc::new(Schedules(Some(vec![])))));
+            let run = "sched-timer-5f1c-1794700000";
+            let _lease = run_as(&turns, run, scope.clone());
+            let text = lamp_on_from(&server, run).await;
+            assert_eq!(text.contains("power=on"), on, "{scope:?}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guests_schedule_named_like_the_ponds_own_work_is_still_the_guests() {
+        for id in ["long-task-lamp", "proactive-review-lamp"] {
+            let run = format!("sched-{id}-1794700000");
+            let text = lamp_on_from_run(&run, |ids| Some(vec![schedule(id, Some(&ids[2]))])).await;
+            assert!(text.contains("Ask Jerry."), "{id}: {text}");
+        }
+    }
+
+    /// "In a minute, set a timer that turns the lamp on": the second timer is the guest's too.
+    #[tokio::test]
+    async fn a_timer_set_by_a_guests_run_is_refused_what_the_guest_is() {
+        use crate::schedule::private_reminder_tests::Stored;
+        let (profiles, ids) = household_of(&["Jerry", "Liz", "Ada"]).await;
+        profiles.set_role(&ids[2], Role::Guest, None).await.unwrap();
+        let first = schedule("timer-5f1c", Some(&ids[2]));
+        let stored = Arc::new(Stored(Mutex::new(vec![first])));
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let settings = pond_core::user_data::mocks::mock_settings::MockSettingsRepository::new();
+        let chat = crate::schedule::ScheduleMcpServer::new(stored.clone(), Arc::new(settings))
+            .with_members(profiles.clone())
+            .with_turns(turns.clone());
+        let run = "sched-timer-5f1c-1794700000";
+        let _first = run_as(&turns, run, ProfileScope::Guest);
+        let again = crate::schedule::SetTimerParams {
+            duration: "1 minute".into(),
+            prompt: "Turn the lamp on".into(),
+            ..Default::default()
+        };
+        chat.timer_result(&meta_for(run), again).await.unwrap();
+
+        let second = stored.0.lock().unwrap()[1].id.clone();
+        let run = format!("sched-{second}-1794700060");
+        let _second = run_as(&turns, &run, ProfileScope::Guest);
+        let server =
+            lamp_server(Arc::new(OneLightInKitchen), profiles, turns).with_scheduler(Some(stored));
+        let text = lamp_on_from(&server, &run).await;
+
+        assert!(text.contains("Ask Jerry."), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_run_is_its_own_schedules_though_another_id_starts_the_same() {
+        let both = |ids: &[String]| {
+            Some(vec![
+                schedule("lights", None),
+                schedule("lights-ada", Some(&ids[2])),
+            ])
+        };
+        let text = lamp_on_from_run("sched-lights-ada-1794700000", both).await;
+        assert!(text.contains("Ask Jerry."), "{text}");
+        let text = lamp_on_from_run("sched-lights-1794700000", both).await;
+        assert!(text.contains("power=on"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_ponds_own_background_work_keeps_the_households_say() {
+        for run in ["sched-long-task-t1-r1", "sched-proactive-review-r1"] {
+            let text = lamp_on_from_run(run, |_| Some(vec![])).await;
+            assert!(text.contains("power=on"), "{run}: {text}");
+        }
+    }
+
+    /// A lamp in the kitchen and one in the bedroom, and a lock with no room.
+    struct ThreeDevices;
+    #[async_trait]
+    impl DeviceRegistry for ThreeDevices {
+        async fn register(
+            &self,
+            _: pond_core::user_data::ports::device_registry::RegisterDeviceRequest,
+        ) -> anyhow::Result<Device> {
+            anyhow::bail!("not used")
+        }
+        async fn list_devices(&self) -> anyhow::Result<Vec<Device>> {
+            let mut kitchen = device("lamp", "Kitchen Lamp", "light");
+            kitchen.room_id = Some("room-1".into());
+            let mut bedroom = device("lamp-2", "Bedroom Lamp", "light");
+            bedroom.room_id = Some("room-2".into());
+            let safe = device("safe", "Study Safe", "lock");
+            Ok(vec![kitchen, bedroom, safe])
+        }
+        async fn get_device(&self, _: &str) -> anyhow::Result<Option<Device>> {
+            Ok(None)
+        }
+        async fn unregister(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn heartbeat(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The reply to `power on` for `reference`, from a caller at `scope` where guests may use
+    /// `rooms`, and whether it is an error.
+    async fn power_on(scope: ProfileScope, rooms: &[&str], reference: &str) -> (String, bool) {
+        let mut server = server_with_lamp(rooms);
+        server.registry = Arc::new(ThreeDevices);
+        let mut ctx = make_ctx(server.clone()).await;
+        ctx.extensions.insert(scope);
+        let params = SetDeviceStateParams {
+            device_id: reference.into(),
+            power: Some(true),
+            ..Default::default()
+        };
+        let reply = server
+            .set_device_state(ctx, Parameters(params))
+            .await
+            .unwrap();
+        (tool_text(&reply), reply.is_error == Some(true))
+    }
+
+    #[tokio::test]
+    async fn a_device_that_does_not_exist_is_an_error_naming_only_what_the_caller_may_use() {
+        for (scope, rooms, wanted) in [
+            (
+                ProfileScope::Household,
+                &["room-1"][..],
+                "No device matches 'heater'. Registered devices: Kitchen Lamp, Bedroom Lamp, \
+                 Study Safe.",
+            ),
+            (
+                ProfileScope::Guest,
+                &["room-1"][..],
+                "No device matches 'heater'. A guest may use: Kitchen Lamp.",
+            ),
+            (
+                ProfileScope::Guest,
+                &[][..],
+                "No device matches 'heater', and none is available to a guest here.",
+            ),
+        ] {
+            let (text, is_error) = power_on(scope, rooms, "heater").await;
+            assert_eq!(text, wanted);
+            assert!(is_error, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unclear_name_offers_a_guest_only_what_they_may_use() {
+        let (text, is_error) = power_on(ProfileScope::Household, &[], "lamp ").await;
+        assert!(text.contains("power=on"), "an id is never unclear: {text}");
+        assert!(!is_error);
+
+        let ask = |scope, rooms| power_on(scope, rooms, "the light");
+        let (text, _) = ask(ProfileScope::Household, &[]).await;
+        assert!(text.contains("Kitchen Lamp, Bedroom Lamp"), "{text}");
+        let (text, is_error) = ask(ProfileScope::Guest, &["room-1"]).await;
+        assert!(text.contains("Kitchen Lamp"), "{text}");
+        assert!(!text.contains("Bedroom"), "{text}");
+        assert!(!is_error, "it is a question: {text}");
+        let (text, is_error) = ask(ProfileScope::Guest, &[]).await;
+        assert!(text.contains("isn't in a room guests can use"), "{text}");
+        assert!(is_error, "{text}");
     }
 
     #[tokio::test]
@@ -2442,6 +2822,7 @@ mod tests {
                 &meta_for("engine-nobody"),
                 &ProfileScope::Household,
                 None,
+                &UnlockCaller::Unattended,
                 SetDeviceStateParams {
                     device_id: "lamp-1".into(),
                     power: Some(true),
@@ -2474,6 +2855,7 @@ mod tests {
                 &meta_for("engine-amina"),
                 &ProfileScope::Household,
                 None,
+                &UnlockCaller::Unattended,
                 SetDeviceStateParams {
                     device_id: "lamp-1".into(),
                     power: Some(true),
@@ -2499,19 +2881,23 @@ mod tests {
         let last_action = Arc::new(MockLastActionRepository::default());
         let turns = Arc::new(TurnAuthorityRegistry::new());
         let children = Arc::new(ChildSessionRegistry::new());
-        let server = unrestricted_server(
+        let (profiles, ids) = household_of(&["Amina"]).await;
+        let amina = ids[0].as_str();
+        let mut server = unrestricted_server(
             control.clone(),
             Arc::new(OneDevice(device("lamp-1", "Lamp", "light"))),
         )
         .with_last_action(last_action.clone())
         .with_registries(turns.clone(), children);
+        server.profile_repo = profiles;
 
-        let _lease = turn_as(&turns, "engine-amina", ProfileScope::Owner("amina".into()));
+        let _lease = turn_as(&turns, "engine-amina", ProfileScope::Owner(amina.into()));
         server
             .run_set_device_state(
                 &meta_for("engine-amina"),
                 &ProfileScope::Household,
                 None,
+                &UnlockCaller::Unattended,
                 SetDeviceStateParams {
                     device_id: "lamp-1".into(),
                     power: Some(true),
@@ -2520,7 +2906,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(last_action.last_for("amina").await.unwrap().is_some());
+        assert!(last_action.last_for(amina).await.unwrap().is_some());
 
         let result = server
             .run_undo_last_action(&meta_for("engine-amina"))
@@ -2537,9 +2923,42 @@ mod tests {
             Some("set_power(lamp-1, on=false)")
         );
         assert!(
-            last_action.last_for("amina").await.unwrap().is_none(),
+            last_action.last_for(amina).await.unwrap().is_none(),
             "a fully reversed action should be forgotten"
         );
+    }
+
+    #[tokio::test]
+    async fn undo_leaves_alone_a_device_its_asker_may_no_longer_use() {
+        use pond_core::user_data::mocks::mock_device_control::RecordingDeviceControl;
+        use pond_core::user_data::mocks::mock_last_action::MockLastActionRepository;
+
+        let (profiles, ids) = household_of(&["Jerry", "Ada"]).await;
+        let control = Arc::new(RecordingDeviceControl::default());
+        control.set_power("lamp", false).await.unwrap();
+        let last_action = Arc::new(MockLastActionRepository::default());
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let mut server = lamp_server(Arc::new(OneLightInKitchen), profiles.clone(), turns.clone())
+            .with_last_action(last_action.clone());
+        server.control = control.clone();
+        let _lease = turn_as(&turns, "engine-ada", ProfileScope::Owner(ids[1].clone()));
+        assert!(lamp_on_from(&server, "engine-ada")
+            .await
+            .contains("power=on"));
+
+        profiles.set_role(&ids[1], Role::Guest, None).await.unwrap();
+        let result = server
+            .run_undo_last_action(&meta_for("engine-ada"))
+            .await
+            .unwrap();
+
+        assert_eq!(result.is_error, Some(true));
+        assert!(tool_text(&result).contains("Ask Jerry."), "{result:?}");
+        assert_eq!(
+            control.last_call().as_deref(),
+            Some("set_power(lamp, on=true)")
+        );
+        assert!(last_action.last_for(&ids[1]).await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -2588,13 +3007,22 @@ mod tests {
         assert!(format!("{:?}", result.content).contains("can't tell who's asking"));
     }
 
-    /// Succeeds locking, fails unlocking -- so undo (which unlocks, to restore an unlocked
-    /// "before") fails on exactly that one field while its other field still reverts.
+    /// Records every lock and unlock it is asked for, so a test can say a door was never told
+    /// to unlock.
     #[derive(Default)]
-    struct JammedUnlockControl {
+    struct LockRecorder {
         state: Mutex<DeviceStatePatch>,
+        locks: Mutex<Vec<bool>>,
     }
-    impl JammedUnlockControl {
+    impl LockRecorder {
+        fn unlocks(&self) -> usize {
+            self.locks
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|locked| !**locked)
+                .count()
+        }
         fn seed(&self, on: bool, locked: bool) {
             let mut s = self.state.lock().unwrap();
             s.on = Some(on);
@@ -2602,7 +3030,7 @@ mod tests {
         }
     }
     #[async_trait]
-    impl DeviceControlPort for JammedUnlockControl {
+    impl DeviceControlPort for LockRecorder {
         async fn set_power(&self, id: &str, on: bool) -> anyhow::Result<DeviceControlOutcome> {
             self.state.lock().unwrap().on = Some(on);
             Ok(DeviceControlOutcome::new(
@@ -2640,9 +3068,7 @@ mod tests {
             ))
         }
         async fn set_locked(&self, id: &str, locked: bool) -> anyhow::Result<DeviceControlOutcome> {
-            if !locked {
-                anyhow::bail!("'{id}' is jammed and will not unlock");
-            }
+            self.locks.lock().unwrap().push(locked);
             self.state.lock().unwrap().locked = Some(locked);
             Ok(DeviceControlOutcome::new(
                 id,
@@ -2658,28 +3084,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_partly_failed_undo_leaves_the_record_in_place() {
+    async fn an_undo_that_would_unlock_a_door_leaves_it_locked_and_keeps_the_record() {
         use pond_core::user_data::domain::profile::ProfileScope;
         use pond_core::user_data::mocks::mock_last_action::MockLastActionRepository;
 
-        let control = Arc::new(JammedUnlockControl::default());
+        let control = Arc::new(LockRecorder::default());
         control.seed(false, false); // lamp off, door unlocked, before the command under test
 
         let last_action = Arc::new(MockLastActionRepository::default());
         let turns = Arc::new(TurnAuthorityRegistry::new());
-        let server = unrestricted_server(
+        let (profiles, ids) = household_of(&["Amina"]).await;
+        let amina = ids[0].as_str();
+        let mut server = unrestricted_server(
             control.clone(),
             Arc::new(OneDevice(device("lamp-1", "Lamp", "light"))),
         )
         .with_last_action(last_action.clone())
         .with_registries(turns.clone(), Arc::new(ChildSessionRegistry::new()));
+        server.profile_repo = profiles;
 
-        let _lease = turn_as(&turns, "engine-amina", ProfileScope::Owner("amina".into()));
+        let _lease = turn_as(&turns, "engine-amina", ProfileScope::Owner(amina.into()));
         server
             .run_set_device_state(
                 &meta_for("engine-amina"),
                 &ProfileScope::Household,
                 None,
+                &UnlockCaller::Unattended,
                 SetDeviceStateParams {
                     device_id: "lamp-1".into(),
                     power: Some(true),
@@ -2689,7 +3119,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let recorded_before_undo = last_action.last_for("amina").await.unwrap().unwrap();
+        let recorded_before_undo = last_action.last_for(amina).await.unwrap().unwrap();
 
         let result = server
             .run_undo_last_action(&meta_for("engine-amina"))
@@ -2698,12 +3128,121 @@ mod tests {
 
         let text = format!("{:?}", result.content);
         assert!(text.contains("power=off"), "{text}"); // this half of the undo went through
-        assert!(text.contains("jammed"), "{text}"); // this half didn't
+        assert!(text.contains("never unlocks"), "{text}"); // this half did not
+        assert_eq!(
+            control.unlocks(),
+            0,
+            "undo must never tell a door to unlock"
+        );
 
         assert_eq!(
-            last_action.last_for("amina").await.unwrap(),
+            last_action.last_for(amina).await.unwrap(),
             Some(recorded_before_undo),
             "a partly failed undo must not forget the action -- there's still something to retry"
+        );
+    }
+
+    fn door_server(control: Arc<LockRecorder>) -> DeviceControlMcpServer {
+        unrestricted_server(
+            control,
+            Arc::new(OneDevice(device("door-1", "Front door", "lock"))),
+        )
+    }
+
+    fn unlock_door() -> SetDeviceStateParams {
+        SetDeviceStateParams {
+            device_id: "door-1".into(),
+            locked: Some(false),
+            ..Default::default()
+        }
+    }
+
+    fn turn(session: &str, turn: u64) -> UnlockCaller {
+        UnlockCaller::Turn {
+            session: session.into(),
+            turn,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conversation_unlocks_a_door_only_after_the_person_answers() {
+        use pond_core::user_data::domain::profile::ProfileScope;
+        let control = Arc::new(LockRecorder::default());
+        let server = door_server(control.clone());
+        let meta = RequestMetaObject::new();
+        let ask = |caller: UnlockCaller| {
+            let server = server.clone();
+            let meta = meta.clone();
+            async move {
+                let result = server
+                    .run_set_device_state(
+                        &meta,
+                        &ProfileScope::Household,
+                        None,
+                        &caller,
+                        unlock_door(),
+                    )
+                    .await
+                    .unwrap();
+                format!("{:?}", result.content)
+            }
+        };
+
+        let first = ask(turn("unlock-test-answer", 1)).await;
+        assert!(first.contains("needs the person's go-ahead"), "{first}");
+        let again = ask(turn("unlock-test-answer", 1)).await;
+        assert!(again.contains("new message"), "{again}");
+        assert_eq!(
+            control.unlocks(),
+            0,
+            "nothing unlocks before the person answers"
+        );
+
+        let answered = ask(turn("unlock-test-answer", 2)).await;
+        assert!(answered.contains("locked=false"), "{answered}");
+        assert_eq!(control.unlocks(), 1);
+    }
+
+    #[tokio::test]
+    async fn nobody_present_never_unlocks_a_door_but_may_lock_it() {
+        use pond_core::user_data::domain::profile::ProfileScope;
+        let control = Arc::new(LockRecorder::default());
+        let server = door_server(control.clone());
+        let meta = RequestMetaObject::new();
+        for _ in 0..2 {
+            let refused = server
+                .run_set_device_state(
+                    &meta,
+                    &ProfileScope::Household,
+                    None,
+                    &UnlockCaller::Unattended,
+                    unlock_door(),
+                )
+                .await
+                .unwrap();
+            let text = format!("{:?}", refused.content);
+            assert!(text.contains("cannot unlock a door"), "{text}");
+        }
+        assert_eq!(control.unlocks(), 0);
+
+        server
+            .run_set_device_state(
+                &meta,
+                &ProfileScope::Household,
+                None,
+                &UnlockCaller::Unattended,
+                SetDeviceStateParams {
+                    device_id: "door-1".into(),
+                    locked: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *control.locks.lock().unwrap(),
+            vec![true],
+            "locking needs no go-ahead"
         );
     }
 }

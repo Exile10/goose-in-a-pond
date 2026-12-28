@@ -6,7 +6,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use crate::mcp::domain::notice_delivery::{
-    marked, morning_notice, passes_quiet_hours, RewakePolicy, Wake, QUIET_PASS_KEY,
+    marked, morning_notice, passes_quiet_hours, HeldNotice, RewakePolicy, Wake, QUIET_PASS_KEY,
 };
 use crate::mcp::ports::notification::{Notification, NotificationSender};
 use crate::mcp::ports::notification_queue::NotificationQueueRepository;
@@ -78,7 +78,7 @@ impl NoticeFollowUp {
             && household_quiet_at(&settings, now) == Some(true);
         let mut report = FollowUpReport::default();
         if !quiet {
-            report.released = self.release_held(now).await;
+            report.released = self.release_held(now, &settings.timezone).await;
         }
 
         let waiting = match self
@@ -159,8 +159,9 @@ impl NoticeFollowUp {
         }
     }
 
-    /// Each phone's held notices become one, sent now.
-    async fn release_held(&self, now: DateTime<Utc>) -> usize {
+    /// Each phone's held notices become one, sent now. One held alone goes as it was raised: its
+    /// own id, category and time, so it says when it happened.
+    async fn release_held(&self, now: DateTime<Utc>, timezone: &str) -> usize {
         let held = match self.queue.take_held().await {
             Ok(held) => held,
             Err(error) => {
@@ -168,22 +169,32 @@ impl NoticeFollowUp {
                 return 0;
             }
         };
-        let mut by_phone: Vec<(String, Vec<Notification>)> = Vec::new();
-        for notification in &held {
-            match by_phone
-                .iter_mut()
-                .find(|(phone, _)| *phone == notification.target)
-            {
-                Some((_, theirs)) => theirs.push(notification.clone()),
-                None => by_phone.push((notification.target.clone(), vec![notification.clone()])),
+        let mut by_phone: Vec<(String, Vec<HeldNotice>)> = Vec::new();
+        for notice in &held {
+            let target = &notice.notification.target;
+            match by_phone.iter_mut().find(|(phone, _)| phone == target) {
+                Some((_, theirs)) => theirs.push(notice.clone()),
+                None => by_phone.push((target.clone(), vec![notice.clone()])),
             }
         }
         for (phone, theirs) in &by_phone {
-            let mut morning = morning_notice(phone, theirs, now);
+            let mut morning = match theirs.as_slice() {
+                [only] => only.notification.clone(),
+                _ => morning_notice(phone, theirs, now, timezone),
+            };
             // Sent the moment quiet hours end; the mark keeps a clock a second behind from holding it.
             morning.data = marked(morning.data, QUIET_PASS_KEY);
-            if let Err(error) = self.sender.send(morning).await {
-                tracing::warn!(%error, phone, held = theirs.len(), "the notice for quiet hours could not be sent");
+            match self.sender.hand_over(morning).await {
+                Ok(()) => {
+                    tracing::info!(
+                        phone,
+                        held = theirs.len(),
+                        "handed over what quiet hours held"
+                    )
+                }
+                Err(error) => {
+                    tracing::warn!(%error, phone, held = theirs.len(), "the notice for quiet hours could not be sent")
+                }
             }
         }
         held.len()
@@ -194,7 +205,8 @@ impl NoticeFollowUp {
 mod tests {
     use super::*;
     use crate::mcp::domain::notice_delivery::{UnfetchedNotice, SPEAK_IF_UNFETCHED_KEY};
-    use crate::mcp::mocks::mock_notification_sender::MockNotificationSender;
+    use crate::mcp::domain::notification_history::NoticeReach;
+    use crate::mcp::mocks::mock_notification_sender::{Delivery, MockNotificationSender};
     use crate::user_data::domain::settings::Settings;
     use anyhow::Result;
     use async_trait::async_trait;
@@ -232,7 +244,7 @@ mod tests {
         async fn enqueue(&self, _: Notification) -> Result<()> {
             Ok(())
         }
-        async fn list_undelivered(&self, _: &str) -> Result<Vec<Notification>> {
+        async fn list_undelivered(&self, _: &str, _: NoticeReach) -> Result<Vec<Notification>> {
             Ok(Vec::new())
         }
         async fn mark_delivered(&self, _: &[String]) -> Result<()> {
@@ -244,8 +256,13 @@ mod tests {
         async fn acknowledge(&self, _: &str, _: &str) -> Result<bool> {
             Ok(false)
         }
-        async fn take_held(&self) -> Result<Vec<Notification>> {
-            Ok(std::mem::take(&mut *self.held.lock().unwrap()))
+        async fn take_held(&self) -> Result<Vec<HeldNotice>> {
+            let held = std::mem::take(&mut *self.held.lock().unwrap());
+            let household = |notification| HeldNotice {
+                notification,
+                household: true,
+            };
+            Ok(held.into_iter().map(household).collect())
         }
         async fn note_wake(&self, id: &str) -> Result<()> {
             self.wakes.lock().unwrap().push(id.to_string());
@@ -398,6 +415,7 @@ mod tests {
         let queue = Arc::new(Queue::default());
         let mut plain = reminder("x", "phone-a");
         plain.data = None;
+        let raised = (noon() - Duration::hours(9)).to_rfc3339();
         queue.held.lock().unwrap().extend([
             Notification {
                 id: "h1".into(),
@@ -413,6 +431,8 @@ mod tests {
                 id: "h3".into(),
                 target: "phone-b".into(),
                 title: "Schedule: movies".into(),
+                category: "action_required".into(),
+                timestamp: raised.clone(),
                 ..plain
             },
         ]);
@@ -426,7 +446,20 @@ mod tests {
         assert_eq!(sent[0].1.title, "2 notices from quiet hours");
         assert_eq!(sent[0].1.body, "Schedule: movies\nA suggestion");
         assert!(passes_quiet_hours(&sent[0].1));
+        assert!(
+            sent.iter().all(|(how, _)| *how == Delivery::HandOver),
+            "what was held is in the history already"
+        );
         assert_eq!(sent[1].1.target, "phone-b");
+        assert_eq!(
+            (sent[1].1.id.as_str(), sent[1].1.title.as_str()),
+            ("h3", "Schedule: movies")
+        );
+        assert_eq!(
+            sent[1].1.timestamp, raised,
+            "a notice held alone keeps its time"
+        );
+        assert_eq!(sent[1].1.category, "action_required", "and its category");
         assert_eq!(follow_up.pass(noon()).await.released, 0, "handed over once");
     }
 }

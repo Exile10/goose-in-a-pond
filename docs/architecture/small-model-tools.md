@@ -47,7 +47,7 @@ time, starting with knowledge: the group every factual question needs.
 
 | tool | argument | backend | result |
 |---|---|---|---|
-| `get_wikipedia_article` | `topic` (optional), `limit` (optional) | MediaWiki extract, exact title then search | card JSON + the first 4,000 bytes of the article + source |
+| `get_wikipedia_article` | `topic` (optional), `limit` (optional) | MediaWiki extract, exact title then search (an article only the search found is said to be the nearest, not the one asked for) | card JSON + the first 4,000 bytes of the article + source |
 | `compute_answer` | `query` (optional) | Wolfram\|Alpha Full Results API, needs an AppID | card JSON + up to 5 pods; **without an AppID it is withheld from the turn** (section 8.9; it used to return a setup message) |
 
 Found while mapping it, each confirmed against the code or a captured payload:
@@ -619,6 +619,23 @@ prompt with no restart. The handler re-checks the key at call time, which covers
 
    Quoted text never opens a card marker: `[[[` is written `[ [ [`.
 
+   When nothing that was read holds a name in the question, a line above the notice says so and
+   that a similar name's facts are not an answer (added 2026-12-24: a distance for Ndiru had been
+   given as Ndenderu's). The line speaks only of the text read, since extraction drops short blocks.
+   A name is a capitalised word of four letters or more that does not open its sentence; one letter
+   more or less is the same name, a changed letter or a longer word is another (Niger, Nigeria).
+   A word of the text under four letters never stands for a name ("may" is not Mary), nor do two
+   everyday words side by side ("to go" is not Togo). `NOT_NAMES` lists what a page may say
+   otherwise and still answer: days and months with their short forms, languages, peoples, titles,
+   words such as "Town", the words of a country a page gives by its initials (United Kingdom, UK),
+   a few headline words such as "Price", and the Swahili days, months, titles and countries that an
+   English page writes differently. A plural of a listed word counts as listed. Of names joined by
+   a hyphen, dash, slash, ampersand or comma without a space, each capitalised part is looked for.
+   The check is `passages::unmentioned_names`. It stays silent for a question all in lower case or
+   all in capitals, for a title whose only small words are ones such as "of" or the "es" of Dar es
+   Salaam, for acronyms, for a name that opens the question, and when the name was read but is not
+   in what is quoted.
+
 7. **Card.** The card goes in a separate content block annotated `audience: ["user"]` (Goose
    drops those before the provider). It carries the `[[[mcp-ui:search:{...}]]]` marker with
    `{query, results: [{title, url, domain, snippet}]}`. The goose adapter hands that block to the
@@ -929,7 +946,8 @@ turn cannot wait that long, and a timeout falls back (§8.10.4).
     source within 2,400 bytes; more give two within 2,200, each source's best passage first, so
     up to six sources are quoted (thirty within 20,000 bytes in a deep-research step).
   - No URLs and no Markdown (R4), and `[[[` is defanged. Every line is quoted text, a source
-    line or the `Places:` label, so nothing is copyable as an answer the tool did not find (R6).
+    line, the `Places:` label or the pond's own line about a name not in the text read, so nothing
+    is copyable as an answer the tool did not find (R6).
 
 #### 8.10.3 The card
 

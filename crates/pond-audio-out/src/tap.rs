@@ -36,7 +36,8 @@ pub fn spoken_tap() -> Option<SpokenTap> {
     SPOKEN.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-pub(crate) fn report_spoken(text: &str) {
+/// Tells the tap what is about to be said; whoever plays speech calls it before each unit.
+pub fn report_spoken(text: &str) {
     if let Some(tap) = spoken_tap() {
         tap(text);
     }

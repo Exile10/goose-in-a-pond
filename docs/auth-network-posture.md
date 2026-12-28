@@ -63,7 +63,7 @@ the rest (`crates/pond-api/src/host_guard.rs`, layered outermost on the dashboar
 | `POST /tts` | a valid bearer token, or the credential |
 | `POST /test/speak` | the credential, token or not |
 | `PUT /devices/{id}` on a paired client's row (`gotg`, `desktop`, `cli`) | that device's own token, or the credential (`device_edit::may_edit`) |
-| `/connections` writes | the credential, or the claimant's or a household member's device ([connections](architecture/pond-connections.md)) |
+| `/connections` writes | the credential, the claimant's device while the pond is being set up, or the device of a member who is not a guest ([connections](architecture/pond-connections.md)) |
 
 Where a route admits "a token or the credential" the handler checks the bearer itself
 (`routes.rs::bearer_or_host_credential`), because the middleware skips the token for a loopback
@@ -317,11 +317,11 @@ no `Origin`, so CORS does not apply to them.
 
 | Bucket | Limit | Covers | Loopback |
 |---|---|---|---|
-| General | 600 / 60 s per IP | everything except `/api/v1/handshake*` | exempt |
-| Pairing | 30 / 60 s per IP | every `/api/v1/handshake*` route, `spoken-code` included | exempt |
+| General | 600 / 60 s per IP | everything the pairing bucket does not cover | exempt |
+| Pairing | 30 / 60 s per IP | every `/api/v1/handshake*` route, `spoken-code` included, and `/devices/self/link/recover`, which takes the same recovery PIN | exempt |
 | Verify | 10 / 60 s per IP, shared by both verify routes | `/handshake/pake/verify`, `/handshake/verify` | **not exempt** |
 
-General and pairing are mutually exclusive (`lib.rs::rate_limit_with_limiter`, `is_handshake_path`)
+General and pairing are mutually exclusive (`lib.rs::rate_limit_with_limiter`, `uses_pairing_budget`)
 and answer through `AuthError::RateLimitExceeded` with a `Retry-After` header. Pairing has its own
 budget so a chatty client cannot lock a device out of `/handshake`, the recovery path. Verify is
 checked in the handler (`routes.rs::check_verify_limit`) and answers

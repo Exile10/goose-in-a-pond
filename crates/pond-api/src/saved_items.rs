@@ -1,6 +1,7 @@
 //! A member's saved cards for their screens: list and collections, keep one (such as an option a
 //! task found), edit it or share it with the household, delete it, and watch a saved listing's
-//! price. A member sees their own cards and the household's shared ones, and changes only their own.
+//! price. A member sees their own cards and the household's shared ones, a guest only their own, and
+//! each changes only their own.
 
 use std::sync::Arc;
 
@@ -221,11 +222,9 @@ pub async fn get(
     else {
         return unknown_caller();
     };
-    match repo(&state).get(&id).await {
-        Ok(Some(item)) if item.visible_to(&member) => {
-            Json(card_view(&item, &member)).into_response()
-        }
-        Ok(_) => answer(StatusCode::NOT_FOUND, "no such card"),
+    match repo(&state).get_visible(&member, &id).await {
+        Ok(Some(item)) => Json(card_view(&item, &member)).into_response(),
+        Ok(None) => answer(StatusCode::NOT_FOUND, "no such card"),
         Err(e) => failed(e),
     }
 }
@@ -343,9 +342,9 @@ pub async fn watch(
     else {
         return unknown_caller();
     };
-    let item = match repo(&state).get(&id).await {
-        Ok(Some(item)) if item.visible_to(&member) => item,
-        Ok(_) => return answer(StatusCode::NOT_FOUND, "no such card"),
+    let item = match repo(&state).get_visible(&member, &id).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return answer(StatusCode::NOT_FOUND, "no such card"),
         Err(e) => return failed(e),
     };
     let Some(link) = item.fields.link().map(str::to_string) else {

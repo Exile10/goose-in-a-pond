@@ -11,7 +11,8 @@ pub trait AgentNotesRepository: Send + Sync {
     async fn add(&self, note: AgentNote) -> Result<()>;
 
     /// The notes of one kind that `scope` reaches, newest first: a member's own and the
-    /// household's; every one for the household; none for a guest.
+    /// household's; every one for the household; none for an unidentified speaker. A member who is
+    /// a guest now reaches only their own.
     async fn list(&self, scope: &ProfileScope, kind: NoteKind) -> Result<Vec<AgentNote>>;
 
     /// One owner's notes of one kind, newest first; `None` is the household's own.

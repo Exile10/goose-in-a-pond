@@ -8,6 +8,7 @@
 
 import { useEffect, useState, type ReactElement } from "react";
 import { api } from "../../../api/PondApiClient";
+import { untilRead, useViewerTurn } from "../../../hooks/useViewer";
 import { dueTonight } from "../../state/routines";
 import { placeOnEvening, untilText } from "../../state/evening";
 import { useNow } from "../../state/useNow";
@@ -68,6 +69,7 @@ function Shell({
 
 export function TonightCard({ onNavigate }: TonightCardProps): ReactElement {
   const [schedules, setSchedules] = useState<Schedule[] | null>(null);
+  const turn = useViewerTurn();
   // Ticks, so the countdown, the line and the sky move on a dashboard nobody reloads.
   const clock = useNow();
   const now = clock.getTime();
@@ -76,20 +78,14 @@ export function TonightCard({ onNavigate }: TonightCardProps): ReactElement {
 
   useEffect(() => {
     let cancelled = false;
-    api
-      .listSchedules()
-      .then((list) => {
-        if (!cancelled) setSchedules(list);
-      })
-      .catch(() => {
-        // A widget that failed to load is not a claim that nothing is due, so it keeps the
-        // loading copy rather than a false "nothing left".
-        if (!cancelled) setSchedules(null);
-      });
+    // Until it answers the card keeps the loading copy: a failed read does not mean nothing is due.
+    void untilRead(() => api.listSchedules(), () => cancelled).then((list) => {
+      if (list) setSchedules(list);
+    });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [turn]);
 
   const link = (
     <button type="button" className="tonight__link" onClick={() => onNavigate("schedules")}>

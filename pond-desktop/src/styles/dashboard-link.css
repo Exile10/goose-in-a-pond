@@ -1,0 +1,36 @@
+/* A dashboard nobody owns says so, and offers whom to link it to: on Conversations and Devices. */
+.dlink { display: flex; flex-direction: column; gap: var(--space-2); margin-bottom: var(--space-4); }
+.dlink__text { margin: 0; color: var(--color-text-secondary); font-size: var(--text-base); }
+.dlink__members { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.dlink__member {
+  min-height: 36px;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  cursor: pointer;
+}
+/* Over the chip's own border, not a second ring around it. */
+.dlink__member:focus-visible { outline-offset: -2px; }
+.dlink__member:disabled { opacity: 0.5; cursor: default; }
+.dlink__usePin { align-self: flex-start; }
+.dlink__pinForm { display: flex; flex-direction: column; gap: var(--space-2); }
+/* Spaced as the pairing code is on Pairing, so the digits typed can be counted. */
+.dlink__pin {
+  width: 100%;
+  max-width: 16rem;
+  min-height: 44px;
+  padding: 0 var(--space-3);
+  border: 1.5px solid var(--color-text-secondary);
+  border-radius: 8px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-mono, monospace);
+  font-size: 20px;
+  letter-spacing: 0.18em;
+}
+/* One ring: the field's own border takes the focus colour. */
+.dlink__pin:focus-visible { outline: none; border-color: var(--focus-ring); }

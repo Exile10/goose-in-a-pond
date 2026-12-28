@@ -18,6 +18,8 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::format::home_stamp;
+
 // ── Parameter structs ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -219,7 +221,7 @@ impl SensorsMcpServer {
     async fn resolved_device(&self, reference: &str) -> String {
         match self.device_registry.list_devices().await {
             Ok(devices) => match crate::device_control::resolve_device(reference, &devices) {
-                crate::device_control::DeviceResolution::Resolved(id) => id,
+                crate::device_control::DeviceResolution::Resolved(device) => device.id.clone(),
                 _ => reference.to_string(),
             },
             Err(e) => {
@@ -336,12 +338,12 @@ impl SensorsMcpServer {
         {
             Ok(Some(r)) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 // Says STORED and how old, or a model relays it as the current reading.
-                "Last STORED {} reading from '{}': {} — recorded {}, {} ago. The device \
+                "Last STORED {} reading from '{}': {} — recorded {} home time, {} ago. The device \
                  could not be read just now, so this may no longer be true.",
                 r.sensor_type,
                 r.device_id,
                 render_reading(&r.sensor_type, r.value, &r.unit),
-                r.recorded_at.format("%Y-%m-%d %H:%M:%S UTC"),
+                home_stamp(r.recorded_at, crate::todo_tools::household_zone().await),
                 describe_age(Utc::now() - r.recorded_at),
             ))])),
             Ok(None) => Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -473,13 +475,13 @@ impl SensorsMcpServer {
                     .map(|r| {
                         format!(
                             "  {} — {}",
-                            r.recorded_at.format("%Y-%m-%d %H:%M"),
+                            home_stamp(r.recorded_at, tz),
                             render_reading(&r.sensor_type, r.value, &r.unit)
                         )
                     })
                     .collect();
                 format!(
-                    "{} history for '{}' ({} readings):\n{}",
+                    "{} history for '{}' ({} readings, times at home):\n{}",
                     sensor_type,
                     device_id,
                     readings.len(),

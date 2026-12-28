@@ -217,7 +217,7 @@ impl QuestionsMcpServer {
             return Ok(SPOKEN_REFUSAL.to_string());
         }
         let desk = self.desk.get().ok_or(Refusal::Unavailable)?;
-        let member = crate::session_meta::speaking_member(self.authority.get(), meta)
+        let member = crate::session_meta::speaking_member(self.authority.get(), None, meta)
             .await
             .map_err(|_| Refusal::NotAMember)?;
         let session =

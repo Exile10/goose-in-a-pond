@@ -34,7 +34,7 @@ loop itself, and the detector's knobs and live values, are in [Voice mode](devel
 
 Kokoro on the CPU takes a little longer to make speech than the speech lasts, so a briefing of
 eight units is two minutes of synthesis. On a Jetson with the GPU runtime installed
-(`giap.sh onnxruntime build`), long speech goes to the GPU instead.
+(`giap.sh onnxruntime install`, which `giap.sh install` runs), long speech goes to the GPU instead.
 
 - **What goes there.** A unit of `GPU_FROM_TOKENS` (100) phoneme tokens or more that is not the
   last of its speech starts the helper, and every later unit of that speech follows it, the last
@@ -87,7 +87,7 @@ Logs: `kind="kokoro_gpu_started"` (`load_ms`, `available_mb`), `kokoro_gpu_stopp
 ## When the GPU has no room for a transcription
 
 In-process Whisper (`pond-adapters-whisper`, built with its `cuda` feature on the Jetson) keeps the
-model weights on the GPU from startup, and keeps one `whisper_state` per decode profile (`Engine`
+model weights on the GPU while it is loaded, and keeps one `whisper_state` per decode profile (`Engine`
 in `in_process.rs`). The accurate profile's state is made at load and decodes a second of silence
 there, which sizes its beam-search cache and reserves GGML's CUDA scratch pool. The wake-word
 profile's state is made on its first use. After that a transcription allocates nothing, so a GPU
@@ -101,6 +101,17 @@ Pond down:
   `SIGBUS`. Fixed in the vendored source; see `vendor/whisper-rs-sys/POND-PATCH.md`.
 - **Reserving the scratch pool on a state's first decode** (`cuMemAddressReserve` in
   `ggml-cuda.cu`). GGML aborts there by design. A kept state reserves its pool once, at load.
+
+### Releasing Whisper while the model answers
+
+Whisper is released after five idle seconds, and at once when a turn begins or someone uses the
+app, so often while the language model is working. Until 2026-12-23 that could abort the Pond:
+freeing Whisper destroyed a cuBLAS handle, which breaks a CUDA graph llama.cpp is capturing at that
+moment. The handle is now kept and reused (`vendor/whisper-rs-sys/POND-PATCH.md`). The abort's last
+line is `CUDA error: operation failed due to a previous error during capture`, with
+`whisper_released` logged beside it. `operation not permitted when stream is capturing` is a
+different fault: the call that failed is the one that synchronized, which llama.cpp's scratch pool
+does when it runs out of room.
 
 ### What a state costs (measured on the Jetson with `base`, 2026-10-05)
 
@@ -133,3 +144,112 @@ Whisper does not fall back to the CPU. On the Orin the CPU and GPU share memory,
 competes for what just ran out, and a CPU-resident second context would hold its weights all the
 time to cover a failure that clears when the LLM's turn ends. If failures recur, shrink the LLM's
 context, not Whisper.
+
+## When the chat model hears the room
+
+A chat model with an audio encoder hears the recording itself, so the room transcribes nothing: the
+only Whisper left is the one that scans segments for a custom wake phrase. The ear's `Transcriber`
+answers `NotTranscribed` for audio nobody read, which is a different answer from no words
+(`Words("")`). Whether the model hears is asked again for every request
+(`Transcriber::model_hears`), so a chat model changed while the room runs takes effect at the next
+one: Whisper reads it if the new model cannot hear, however busy the pond is. The full model loads
+for it only when 700 MB are available, as for `/transcribe`; below that tiny.en reads it, not the
+wake-only copy, which hears only the first 7.7 s. Only the scan for a custom wake phrase waits for a
+quiet pond; the wake itself claims the model for its turn, so a request held to that rule was read
+by nobody.
+
+**What the ear does with an untranscribed wake** (`EarRig::listen`). The endpointer counts the
+voiced time of the request itself, in 32 ms steps: it leaves out the first 300 ms after the wake
+phrase, which is the phrase running on, and anything heard in the first 400 ms of a sound the pond
+began during the turn, which is the wake ping. Music that was already playing is not held against
+the person, nor is a sound that lasts longer than a ping. A reminder would be: its echo is speech
+too. So while somebody is listened to, the audio bus keeps announcements waiting and stops one that
+is playing, which picks up again after the turn (`AudioBus::attend`); a pairing code waits to start
+too. Once begun it goes on, and one cut off by the wake ping is read again from its start, all
+within 120 s. Whatever is queued behind either does not wait with it. The 2 s after a reply count as
+listening, since its follow-up starts a moment later. The hold lasts for as long as Whisper is still
+reading the request. Music paused for a request stays paused until the request ends. The wake phrase
+said again within the detector's 2 s cooldown is no second wake, but its speech (one second at most)
+is taken back off the count. That needs the detector to hear the second phrase too; one it misses
+still counts as speech.
+
+| Voiced after the phrase | What happens |
+|---|---|
+| 250 ms or more | The whole recording, wake phrase included, is the request |
+| Less | The ear listens on. The recording still starts at the wake, so it holds both parts, the 5 s wait for the request counts from now, and the voiced time of each part adds up |
+| Nothing more is said, and there were 100 ms or more | The short recording is the request |
+| Nothing more is said, and there was less | Back to the wake word, with no turn |
+
+So a short command in the wake's own breath ("hey goose, lights off") is sent after the 5 s wait, and
+a cough in that wait can be sent too. One word run into the phrase ("hey goose stop") can fall wholly
+inside the 300 ms and is then taken for the phrase alone.
+
+A segment, and a capture from outside the ear, have no place for the end of the phrase, so one second
+of their speech is taken to be the phrase. tiny.en reads a segment's first 6 s for the wake phrase; if
+that is all it could read, 500 ms or more of speech past the phrase still goes to the model as the
+request.
+
+**The wake word during a follow-up** opens a request of its own. The listen ends, and the loop
+collects the wake as it does any other, so the request is asked by whoever said it. With a custom
+phrase the ear does not look for the wake word while it listens, so another member must wait for the
+follow-up to end.
+
+**A voice that interrupts the reply** is recorded from its onset, though the reply was still playing
+then: the ear had already told it from the echo. The 300 ms that raised the interrupt count as speech.
+
+**When memory is short** the recording still goes to the model. The engine call
+(`call_with_room` in `crates/pond-adapters-goose/src/provider_shim.rs`) gives back the Memory model
+and the voice, tries again, drops earlier recordings, waits up to 20 s, and only then sends the
+recording as words from tiny.en, or as a note that asks the person to say it again. A recording whose
+words are already to hand (a custom phrase's scan) skips the 20 s wait. Once a recording has gone as
+words it stays words, for the turn's later calls and for later turns.
+
+**Follow-ups.** After a reply that asks something the room listens without the wake word. A model that
+could not make out a noise asks for it again, so noise could feed itself turns. Nothing in a wordless
+follow-up shows that it was understood unless the model called a tool, so those with no tool call are
+counted in a row, and the wake word is needed again after one that holds under 600 ms of voiced time,
+or after three. Words, a tool call or a wake start the count again. The cost: a short spoken answer
+that leads to no tool call ("yes" to "shall I tell you a story?") closes the mic if the reply asks
+something more, as does the third answer in a row of a quiz, and a television can take three turns.
+
+**What is stored.** The turn's row is `[Voice note]`, as for a phone voice note without words. History
+replay and summaries show it to the model as a recording heard in an earlier turn, and titles, memory
+extraction and research briefs leave it out. Older rows say `[spoken]`; they are read
+the same way, and clients are given `[Voice note]` for them. A wordless recording that no model can
+hear makes no turn.
+
+### What Goose heard
+
+A voice note the model hears as sound leaves no words, so a misheard name looks like a wrong answer.
+The chat shows words under a voice note only when the pond already has them: when memory was short and
+the model was given a transcription in place of the sound. The engine adapter looks them up
+(`Agent::words_used_for`), and they are kept in the message's note as `heard`, `by: whisper`. In a
+room they are also told as a `heard` event before `turn_complete`. No model is called and nothing waits
+for them. Any other voice note is shown as "Voice note", with nothing under it.
+
+The recording is not kept, so the desktop's Regenerate asks again with the typed text and these words, and
+is not offered for a voice note without them.
+
+**Asking the model afterwards was tried and dropped (2026-12-27).** The idea was to ask the model that
+heard the sound which words were in it, once its turn was over. Measured on six recordings with Gemma
+E4B, one quantisation, on a Mac:
+
+| How it was asked | Result |
+|---|---|
+| A question behind the turn's last call, with the sound still in the cache | Right on 1 of 6 |
+| The same with two other wordings | 0 of 6 for both: it says it cannot access voice messages |
+| The recording sent again with Google's documented transcription prompt | 5 of 6 finished: 3 right, 2 answered "no audio was provided". 24 to 166 s each |
+
+A wrong caption is worse than none, since it blames the hearing for an answer that heard correctly, and
+a minute of the model's time is too much for a caption. It was not tried on the Orin, or with another
+quantisation or model, so this says nothing about those.
+
+| `kind` | Meaning |
+|---|---|
+| `room_request_path` | What the ear did with what it heard (`path`, `voiced_ms`): `wake_recording`, `wake_words`, `wake_phrase_alone`, `wake_then_listening_on`, `short_request`, `recording`, `words`, `too_little_speech`, `only_noise`, `nothing_said`, `listen_ended`, and `capture_*` for a capture from outside the ear |
+| `room_wake_in_a_listen` | The wake word ended a listen under way; its request is a new one |
+| `room_listen_while_paused` | A listen asked for while the ear is paused ended at once |
+| `voice_note_words` | A transcription had stood in for a voice note, and its words were looked up to be kept (`chars`) |
+| `voice_turn_heard` | The model gets the recording (`seconds`, `voiced_ms`, `worded`) |
+| `voice_turn_unheard` | A wordless recording had no model to hear it, so no turn was made |
+| `voice_follow_up` | Whether the next listen is open (`listening`, `asked`, `unheard_follow_ups`) |

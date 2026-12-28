@@ -1057,6 +1057,38 @@ async fn recipes_full_lifecycle() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 }
 
+/// A second recipe of a name would otherwise take the place of the first, which is then gone.
+#[tokio::test]
+async fn a_recipe_never_takes_the_place_of_another_of_its_name() {
+    let (app, _tmp) = make_app().await;
+    let named_bins = |yaml: &str| {
+        post(
+            "/api/v1/recipes",
+            serde_json::json!({"name": "bins", "yaml": yaml}),
+        )
+    };
+    let first = "title: Bins\nprompt: Green bin on Mondays.";
+    let resp = app.clone().oneshot(named_bins(first)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let id = body_json(resp).await["id"].clone();
+
+    let second = "title: Bins\nprompt: Something else.";
+    let resp = app.clone().oneshot(named_bins(second)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let refused = body_json(resp).await;
+    let told = refused["error"].as_str().unwrap();
+    assert!(
+        told.contains("bins") && told.contains("already in use"),
+        "{told}"
+    );
+
+    let resp = app.oneshot(get("/api/v1/recipes")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let kept = body_json(resp).await;
+    assert_eq!(kept.as_array().unwrap().len(), 1);
+    assert_eq!((&kept[0]["id"], &kept[0]["yaml"]), (&id, &first.into()));
+}
+
 #[tokio::test]
 async fn recipe_update_missing_id_returns_404() {
     let (app, _tmp) = make_app().await;
@@ -1826,16 +1858,18 @@ async fn saying_who_you_are_cannot_displace_a_paired_device() {
         .await
         .unwrap();
 
-    let body = body_json(
-        app.oneshot(put(
+    let resp = app
+        .oneshot(put(
             "/api/v1/sessions/sess-1/user",
             serde_json::json!({ "profile_id": liz }),
         ))
         .await
-        .unwrap(),
-    )
-    .await;
-    assert_eq!(body["bound"], false);
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "Jerry's conversation reads as missing to anyone else"
+    );
 
     let identity = storage.get_session_identity("sess-1").await.unwrap();
     assert_eq!(
@@ -2056,6 +2090,16 @@ async fn profile_context_follows_the_identified_member_not_the_primary() {
     storage.create_session("sess-1".to_string()).await.unwrap();
 
     let jerry = seed_profile(&app, "Jerry").await;
+    // Jerry is primary, so the pond's own screen acts as him and sets up both members.
+    let named = app
+        .clone()
+        .oneshot(put(
+            "/api/v1/settings",
+            serde_json::json!({ "primary_profile_id": jerry }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(named.status(), StatusCode::OK, "naming Jerry failed");
     let liz = seed_profile(&app, "Liz").await;
     for (id, name) in [(&jerry, "Jay"), (&liz, "Lizzie")] {
         let resp = app
@@ -2066,6 +2110,10 @@ async fn profile_context_follows_the_identified_member_not_the_primary() {
                     .uri(format!("/api/v1/profiles/{id}"))
                     .header("Authorization", "Bearer test-token")
                     .header("Content-Type", "application/json")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [127, 0, 0, 1],
+                        40000,
+                    ))))
                     .body(Body::from(
                         serde_json::to_vec(
                             &serde_json::json!({ "preferences": { "preferred_name": name } }),
@@ -2079,34 +2127,27 @@ async fn profile_context_follows_the_identified_member_not_the_primary() {
         assert_eq!(resp.status(), StatusCode::OK, "preference write failed");
     }
 
-    // Jerry is primary, but Liz is the one talking.
-    app.clone()
-        .oneshot(put(
-            "/api/v1/settings",
-            serde_json::json!({ "primary_profile_id": jerry }),
-        ))
-        .await
-        .unwrap();
-    app.clone()
-        .oneshot(put(
-            "/api/v1/sessions/sess-1/user",
-            serde_json::json!({ "profile_id": liz }),
-        ))
-        .await
-        .unwrap();
+    // Liz is the one talking, and says so on the pond's own screen.
+    let mut said_here = put(
+        "/api/v1/sessions/sess-1/user",
+        serde_json::json!({ "profile_id": liz }),
+    );
+    said_here
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            40000,
+        ))));
+    let resp = app.clone().oneshot(said_here).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "naming the speaker failed");
 
     // The session resolves to Liz, which is what the prompt will be built from.
-    let body = body_json(
-        app.oneshot(get("/api/v1/sessions/sess-1/user"))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let identity = storage.get_session_identity("sess-1").await.unwrap();
     assert_eq!(
-        body["profile_id"], liz,
+        identity.profile_id.as_deref(),
+        Some(liz.as_str()),
         "the session must resolve to the member who identified, not the primary one"
     );
-    assert_ne!(body["profile_id"], jerry);
 }
 
 // ── The identity-assertion policy ───────────────────────────────────────────

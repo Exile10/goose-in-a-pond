@@ -3,7 +3,8 @@ import "./routines.css";
 import { HubIco } from "../primitives/HubIco";
 import { HP_PATHS } from "../primitives/icons";
 import type { RoutineId } from "../data/routines";
-import { useRoutines } from "../state/hubDataStore";
+import { useRoutines, useRoutinesViewer } from "../state/hubDataStore";
+import { keptLine } from "../../hooks/useViewer";
 import { api } from "../../api/PondApiClient";
 import { RecipeBuilderModal } from "./RecipeBuilderModal";
 
@@ -23,6 +24,7 @@ async function executeRoutine(name: string): Promise<void> {
 
 export function RoutinesView() {
   const routines = useRoutines();
+  const routinesKept = keptLine(useRoutinesViewer(), "routinesNotShown");
   const [running, setRunning] = useState<RoutineId | null>(null);
   const [builderOpen, setBuilderOpen] = useState(false);
 
@@ -49,6 +51,8 @@ export function RoutinesView() {
           + New routine
         </button>
       </header>
+
+      {routinesKept && <p className="view-sub">{routinesKept}</p>}
 
       <div className="rt__grid">
         {routines.map((routine) => {

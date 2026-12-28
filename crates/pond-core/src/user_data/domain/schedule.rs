@@ -67,9 +67,24 @@ pub fn routine_summary(actions: &[TriggerAction]) -> String {
         .join(", ")
 }
 
-/// Why a routine can't be stored, or `None` when it can. An `agent_prompt` action needs the
-/// LLM, which is what a prompt schedule is for.
+/// Why a routine can't be stored, or `None` when it can: it could not run, or a notice of its says
+/// nothing. One read by a visitor has its words blanked, and saved back that way it would lose them.
 pub fn routine_rejection(actions: &[TriggerAction]) -> Option<&'static str> {
+    routine_cannot_run(actions).or_else(|| {
+        actions
+            .iter()
+            .any(|a| {
+                matches!(a, TriggerAction::Notify { title, body }
+                    if title.trim().is_empty() && body.trim().is_empty())
+            })
+            .then_some("a notification needs a title or a body")
+    })
+}
+
+/// Why a stored routine can't run, or `None` when it can. An `agent_prompt` action needs the LLM,
+/// which is what a prompt schedule is for. A wordless notice stored before [`routine_rejection`]
+/// refused it does not keep the lights off.
+pub fn routine_cannot_run(actions: &[TriggerAction]) -> Option<&'static str> {
     if actions.is_empty() {
         return Some("a routine needs at least one action");
     }
@@ -431,7 +446,16 @@ pub struct Schedule {
     /// The missed fire time waiting for an answer, if any.
     #[serde(default)]
     pub missed_run: Option<MissedRun>,
+    /// The member who made it: they and the owner may change it. `None` is the household's, as
+    /// is every schedule from before this was kept. It does not decide whose memories a run
+    /// reads; only [`TaskKind::MemberReminder`] runs as someone. A guest's run may command only
+    /// the devices that guest may use.
+    #[serde(default)]
+    pub made_by: Option<String>,
 }
+
+/// What the id of a timer set in chat starts with.
+pub const TIMER_ID_PREFIX: &str = "timer-";
 
 /// Why a missed run did not happen, as its `Skipped` run's result says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,6 +502,51 @@ pub struct MissedRun {
 }
 
 impl Schedule {
+    /// Whether this is a countdown set in chat, which anyone who hears it may stop.
+    pub fn is_timer(&self) -> bool {
+        self.is_one_shot() && self.id.starts_with(TIMER_ID_PREFIX)
+    }
+
+    /// The member it takes, or the owner, to change this. A timer is nobody's to keep, though
+    /// `made_by` says who set it, which decides what its run may do.
+    pub fn keeper(&self) -> Option<&str> {
+        self.made_by.as_deref().filter(|_| !self.is_timer())
+    }
+
+    /// Whether `member` made this, or it is their own private reminder.
+    pub fn belongs_to(&self, member: Option<&str>) -> bool {
+        member.is_some() && (self.made_by.as_deref() == member || self.kind.member() == member)
+    }
+
+    /// Takes out what this says, asks and calls, who it is by and when it last ran: what a visitor
+    /// sees of a schedule that is not theirs. Its name, its time, whether it is paused and which
+    /// devices it switches stay.
+    pub fn withhold_words(&mut self) {
+        self.made_by = None;
+        self.last_run = None;
+        match &mut self.kind {
+            TaskKind::AgentPrompt { prompt } => prompt.clear(),
+            TaskKind::Webhook { webhook_url } => webhook_url.clear(),
+            TaskKind::MemberReminder { profile_id, prompt } => {
+                profile_id.clear();
+                prompt.clear();
+            }
+            TaskKind::SensorTrigger(SensorTriggerSpec { actions, .. })
+            | TaskKind::Routine { actions } => {
+                for action in actions {
+                    match action {
+                        TriggerAction::AgentPrompt { prompt } => prompt.clear(),
+                        TriggerAction::Notify { title, body } => {
+                            title.clear();
+                            body.clear();
+                        }
+                        TriggerAction::DevicePower { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+
     /// Fires once, then deletes itself. Not a `TaskKind` variant: what and when are orthogonal.
     pub fn is_one_shot(&self) -> bool {
         self.fire_at.is_some()
@@ -567,6 +636,52 @@ mod tests {
     }
 
     #[test]
+    fn a_withheld_schedule_keeps_its_name_its_time_and_its_devices_and_loses_every_word() {
+        let of = |kind: serde_json::Value| -> Schedule {
+            serde_json::from_value(serde_json::json!({
+                "id": "s", "label": "Morning", "cron": "0 30 6 * * *", "timezone": "UTC",
+                "kind": kind, "paused": true, "currently_running": false,
+                "last_run": "2026-12-01T06:30:00Z", "next_run": "2026-12-02T06:30:00Z",
+                "created_at": "2026-10-01T00:00:00Z", "made_by": "liz",
+            }))
+            .unwrap()
+        };
+        let actions = serde_json::json!([
+            {"type": "notify", "title": "a secret", "body": "a secret"},
+            {"type": "device_power", "device_id": "lamp", "on": true},
+            {"type": "agent_prompt", "prompt": "a secret"},
+        ]);
+        for kind in [
+            serde_json::json!({"type": "agent_prompt", "prompt": "a secret"}),
+            serde_json::json!({"type": "webhook", "webhook_url": "http://hook.test/a secret"}),
+            serde_json::json!({"type": "member_reminder", "profile_id": "liz", "prompt": "a secret"}),
+            serde_json::json!({"type": "routine", "actions": actions}),
+            serde_json::json!({"type": "sensor_trigger", "source": {"kind": "sensor"}, "actions": actions}),
+        ] {
+            let whole = of(kind);
+            assert!(whole.belongs_to(Some("liz")));
+            assert!(!whole.belongs_to(Some("ada")) && !whole.belongs_to(None));
+
+            let mut seen = whole.clone();
+            seen.withhold_words();
+            let text = serde_json::to_string(&seen).unwrap();
+            assert!(
+                !text.contains("a secret") && !text.contains("liz"),
+                "{text}"
+            );
+            assert_eq!((seen.made_by, seen.last_run), (None, None));
+            assert_eq!(seen.label, whole.label);
+            assert_eq!(seen.cron, whole.cron);
+            assert_eq!(seen.next_run, whole.next_run);
+            assert!(seen.paused);
+            assert_eq!(
+                text.contains("lamp"),
+                serde_json::to_string(&whole).unwrap().contains("lamp")
+            );
+        }
+    }
+
+    #[test]
     fn a_schedule_from_before_missed_runs_reads_as_never_asking() {
         let stored = serde_json::json!({
             "id": "s", "label": "Morning", "cron": "0 30 6 * * *", "timezone": "UTC",
@@ -638,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn a_routine_needs_actions_and_no_assistant() {
+    fn a_routine_needs_actions_no_assistant_and_a_title_on_every_notice() {
         let lights = TriggerAction::DevicePower {
             device_id: "kitchen-lights".into(),
             on: true,
@@ -648,14 +763,31 @@ mod tests {
             body: "Lights on".into(),
         };
         assert_eq!(routine_rejection(&[lights.clone(), note]), None);
-        assert!(routine_rejection(&[]).is_some());
-        assert!(routine_rejection(&[
-            lights,
+        let asks = vec![
+            lights.clone(),
             TriggerAction::AgentPrompt {
-                prompt: "say good morning".into()
-            }
-        ])
-        .is_some());
+                prompt: "say good morning".into(),
+            },
+        ];
+        for bad in [Vec::new(), asks] {
+            assert!(routine_rejection(&bad).is_some());
+            assert!(routine_cannot_run(&bad).is_some());
+        }
+        for (title, body, stored) in [("", "Lights on", true), ("", "", false), (" ", " ", false)] {
+            let notice = [
+                lights.clone(),
+                TriggerAction::Notify {
+                    title: title.into(),
+                    body: body.into(),
+                },
+            ];
+            assert_eq!(
+                routine_rejection(&notice).is_none(),
+                stored,
+                "{title:?} {body:?}"
+            );
+            assert_eq!(routine_cannot_run(&notice), None, "one stored still runs");
+        }
     }
 
     #[test]

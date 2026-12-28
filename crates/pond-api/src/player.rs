@@ -436,7 +436,9 @@ const SPOTIFY_NOT_CONNECTED: &str =
 /// a service whose SDK signs in with the person's own token, not a developer key. For the paired
 /// page only: an extension holds the internal token, which is not a session and is refused here by
 /// the same rule as the developer token. Renewal goes through the same gate as every other
-/// outbound call, so `network_mode = offline` refuses it and the page says so.
+/// outbound call, so `network_mode = offline` refuses it and the page says so. The token is the
+/// household's own account, so `audience::MEMBERS` keeps it from a guest's phone and one linked to
+/// nobody.
 pub async fn user_token_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<UserTokenQuery>,

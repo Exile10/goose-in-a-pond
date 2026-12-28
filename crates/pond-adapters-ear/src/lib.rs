@@ -28,25 +28,41 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use pond_audio::MicHandle;
 use pond_core::models::ports::interrupt::{Interrupt, InterruptWatch};
-use pond_core::models::ports::voice_input::{VoiceInput, UNWORDED_SPEECH};
+use pond_core::models::ports::voice_input::{HeardAudio, VoiceInput, UNWORDED_SPEECH};
 use pond_core::models::ports::wake_word::{StreamingWakeWordDetector, WakeWordActivation};
 use pond_core::shared::domain::agent::{ThrottledAudioLevelSink, WorkflowState};
 use pond_core::shared::services::chat::{SpokenObserver, StateObserver};
+use pond_ear::ear::endpoint::{SEGMENT_MIN_SPEECH_MS, WAKE_PHRASE_MS};
 use pond_ear::ear::WakeConfig;
 use pond_ear::Ear;
 use tokio::sync::oneshot;
 
 use worker::{Cmd, Heard, ListenFrom, RefChunk, Segment, Woke, Worker, WorkerState};
 
+/// What a [`Transcriber`] made of some audio.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Transcript {
+    /// What was read, empty when the audio holds no words.
+    Words(String),
+    /// Nobody read the audio, so it says nothing about what was said.
+    NotTranscribed,
+}
+
 /// Speech-to-text for what the ear endpoints.
 pub trait Transcriber: Send + Sync {
     /// 16 kHz mono f32 to text, Whisper's artifacts stripped and the wake phrase left in; blocking.
-    fn transcribe(&self, pcm: &[f32]) -> Result<String>;
+    fn transcribe(&self, pcm: &[f32]) -> Result<Transcript>;
 
     /// A segment's opening, read for the wake phrase: most segments are a room's other talk, so
     /// this may be cheaper than `transcribe`.
-    fn scan(&self, pcm: &[f32]) -> Result<String> {
+    fn scan(&self, pcm: &[f32]) -> Result<Transcript> {
         self.transcribe(pcm)
+    }
+
+    /// Whether the chat model hears recordings itself, so one nobody worded is still worth
+    /// sending; blocking. Asked every time: the model can change while the ear runs.
+    fn model_hears(&self) -> bool {
+        false
     }
 }
 
@@ -72,6 +88,9 @@ pub struct EarPart {
 /// Played when the wake word is heard.
 pub type Cue = Arc<dyn Fn() + Send + Sync>;
 
+/// Told, again and again while somebody is being listened to, for how long that may last.
+pub type Attending = Arc<dyn Fn(Duration) + Send + Sync>;
+
 /// Mono f32 at a sample rate, as `pond_audio_out::PlaybackTap` delivers it.
 pub type Tap = Arc<dyn Fn(&[f32], u32) + Send + Sync>;
 
@@ -90,6 +109,7 @@ pub struct EarConfig {
     /// canceller's delay search covers the rest, but only after the stamp, never before.
     pub output_latency_ms: u32,
     pub cue: Option<Cue>,
+    pub attending: Option<Attending>,
     pub audio_level: Option<Arc<ThrottledAudioLevelSink>>,
     /// Voice Match's speaker model (`.vmw`); without it nobody is recognised.
     pub speaker: Option<ModelFile>,
@@ -103,6 +123,7 @@ impl EarConfig {
             prompt: prompt.into(),
             output_latency_ms: 10,
             cue: None,
+            attending: None,
             audio_level: None,
             speaker: None,
         }
@@ -137,6 +158,7 @@ enum Primed {
 pub struct EarRig {
     cmds: Sender<Cmd>,
     refs: Sender<RefChunk>,
+    engaged: Arc<worker::Engaged>,
     triggers: Vec<String>,
     prompt: String,
     transcriber: Arc<dyn Transcriber>,
@@ -146,10 +168,9 @@ pub struct EarRig {
     /// Who Voice Match heard wake the pond; a follow-up must be their voice too.
     waker: Mutex<Option<String>>,
     spoken: Arc<Mutex<Spoken>>,
-    /// The recording behind the words `listen` last returned, for a model that hears.
-    heard_audio: Mutex<Option<Vec<f32>>>,
-    /// The model hears recordings, so speech the transcriber cannot word still reaches it.
-    forward_unworded: std::sync::atomic::AtomicBool,
+    /// The recording behind what `listen` last returned, for a model that hears, and how many
+    /// samples of it are speech.
+    heard_audio: Mutex<Option<(Vec<f32>, usize)>>,
 }
 
 impl EarRig {
@@ -187,6 +208,13 @@ impl EarRig {
         Ok(rig)
     }
 
+    /// How long nobody has been speaking, nor a request been endpointed, matched or answered. A
+    /// request is under way from its first word, long before the loop hears of the wake that opened
+    /// it, and whoever was answered may well go on.
+    pub fn quiet_for(&self) -> std::time::Duration {
+        self.engaged.quiet_for()
+    }
+
     /// What each part of the ear holds, as it started.
     pub fn parts(&self) -> Vec<EarPart> {
         self.parts.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -200,6 +228,7 @@ impl EarRig {
     ) -> Result<Arc<EarRig>> {
         let (cmds, cmd_rx) = std::sync::mpsc::channel();
         let (refs, ref_rx) = std::sync::mpsc::channel();
+        let engaged = Arc::new(worker::Engaged::new());
         let segments = match cfg.wake {
             WakeMode::Segments => {
                 let runtime = tokio::runtime::Handle::try_current()
@@ -208,6 +237,7 @@ impl EarRig {
                 runtime.spawn(worker::match_segments(
                     rx,
                     cmds.clone(),
+                    engaged.clone(),
                     transcriber.clone(),
                     cfg.triggers.clone(),
                 ));
@@ -224,7 +254,9 @@ impl EarRig {
             segments,
             latency: (cfg.output_latency_ms as usize) * reference::RATE as usize / 1000,
             cue: cfg.cue,
+            attending: cfg.attending,
             audio_level: cfg.audio_level,
+            engaged: engaged.clone(),
             state: WorkerState::new(spoken.clone()),
         };
         std::thread::Builder::new()
@@ -234,6 +266,7 @@ impl EarRig {
         Ok(Arc::new(EarRig {
             cmds,
             refs,
+            engaged,
             triggers: cfg.triggers,
             prompt: cfg.prompt,
             transcriber,
@@ -243,7 +276,6 @@ impl EarRig {
             waker: Mutex::new(None),
             spoken,
             heard_audio: Mutex::new(None),
-            forward_unworded: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -316,29 +348,61 @@ impl EarRig {
         }
     }
 
-    /// Let speech the transcriber cannot word reach a model that hears it, as [`UNWORDED_SPEECH`].
-    pub fn set_forward_unworded(&self, on: bool) {
-        self.forward_unworded
-            .store(on, std::sync::atomic::Ordering::Relaxed);
+    /// Whether a recording with no words goes to the model, which needs `least` of its samples to
+    /// be speech: its length says nothing, since it can hold seconds of quiet around a click.
+    async fn forwards_unworded(&self, voiced: usize, least: usize) -> bool {
+        if voiced < least {
+            return false;
+        }
+        let transcriber = self.transcriber.clone();
+        tokio::task::spawn_blocking(move || transcriber.model_hears())
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "ear: could not ask whether the model hears");
+                false
+            })
     }
 
-    fn forwards_unworded(&self, pcm: &[f32]) -> bool {
-        self.forward_unworded
-            .load(std::sync::atomic::Ordering::Relaxed)
-            && pcm.len() >= MIN_UNWORDED_SAMPLES
+    /// Ends a listen nothing more came to. A request too short to send while more could follow
+    /// goes now, if there was any speech past the wake phrase.
+    async fn give_up(&self, path: &'static str, begun: Option<Begun>) -> Result<Option<String>> {
+        let begun = begun.unwrap_or_default();
+        if self
+            .forwards_unworded(begun.voiced, MIN_SHORT_REQUEST)
+            .await
+        {
+            log_path("short_request", begun.voiced);
+            return self.kept(UNWORDED_SPEECH.to_string(), begun.pcm, begun.voiced);
+        }
+        log_path(path, begun.voiced);
+        Ok(Some(String::new()))
     }
 
     /// `command`, with `pcm` kept as the recording it came from.
-    fn kept(&self, command: String, pcm: Vec<f32>) -> Result<Option<String>> {
-        *self.heard_audio.lock().unwrap_or_else(|e| e.into_inner()) = Some(pcm);
+    fn kept(&self, command: String, pcm: Vec<f32>, voiced: usize) -> Result<Option<String>> {
+        *self.heard_audio.lock().unwrap_or_else(|e| e.into_inner()) = Some((pcm, voiced));
         Ok(Some(command))
     }
 
-    async fn transcribe(&self, pcm: Vec<f32>) -> Result<String> {
+    /// The words already read from `pcm`, else what the transcriber makes of it now.
+    async fn read(&self, transcript: Option<String>, pcm: &[f32]) -> Result<Transcript> {
+        match transcript {
+            Some(words) => Ok(Transcript::Words(words)),
+            None => self.transcribe(pcm.to_vec()).await,
+        }
+    }
+
+    async fn transcribe(&self, pcm: Vec<f32>) -> Result<Transcript> {
         let transcriber = self.transcriber.clone();
-        tokio::task::spawn_blocking(move || transcriber.transcribe(&pcm))
-            .await
-            .context("transcription panicked")?
+        let mut reading = tokio::task::spawn_blocking(move || transcriber.transcribe(&pcm));
+        loop {
+            match tokio::time::timeout(STILL_READING_EVERY, &mut reading).await {
+                Ok(read) => return read.context("transcription panicked")?,
+                Err(_) => {
+                    let _ = self.cmds.send(Cmd::Reading);
+                }
+            }
+        }
     }
 
     async fn heard(&self, from: ListenFrom) -> Result<Heard> {
@@ -356,13 +420,48 @@ impl Drop for EarRig {
     }
 }
 
+/// How often the worker is told a request is still being read, well within what one word of it
+/// holds (`QUIET_UNTIL_THE_TURN`).
+const STILL_READING_EVERY: Duration = Duration::from_secs(1);
 /// The wake phrase alone this many times over ends a listen: a second is the person repeating it.
 const WAKE_ALONE_ROUNDS: usize = 2;
 /// How long noise may keep a listen going: the reply's tail, still in the ring when the follow-up
 /// starts, arrives as several blips at once, and none of them is the person.
 const NOISE_PATIENCE: Duration = Duration::from_secs(8);
-/// Shorter speech than this, with no words in it, is taken for noise even when the model hears.
-const MIN_UNWORDED_SAMPLES: usize = reference::RATE as usize * 6 / 10;
+/// Less speech than this, with no words read in it, is taken for noise even when the model hears.
+/// Voiced time: a spoken "yes" holds about 300 ms.
+const MIN_UNWORDED_VOICED: usize = reference::RATE as usize * SEGMENT_MIN_SPEECH_MS / 1000;
+/// What is left of a wake's speech once the phrase is taken off must reach this before it is a
+/// request the scan could not read: a phrase said slowly, or twice, runs over too.
+const MIN_UNREAD_REQUEST: usize = reference::RATE as usize / 2;
+/// The least speech after a wake that is sent when nothing follows it: a click is under 100 ms, a
+/// short word ("stop") about 200.
+const MIN_SHORT_REQUEST: usize = reference::RATE as usize / 10;
+const WAKE_PHRASE_VOICED: usize = reference::RATE as usize * WAKE_PHRASE_MS / 1000;
+
+/// A request a wake opened that nobody has read and that holds too little speech to send yet.
+#[derive(Default)]
+struct Begun {
+    /// Where it began in the ear's own ring, which the next recording reaches back to.
+    start: Option<usize>,
+    /// What came before it from outside that ring.
+    capture: Vec<f32>,
+    /// All of it so far.
+    pcm: Vec<f32>,
+    voiced: usize,
+}
+
+/// One line for each way a listen settles what was said.
+fn log_path(path: &'static str, voiced: usize) {
+    tracing::info!(
+        target: "giap::trace",
+        kind = "room_request_path",
+        path,
+        voiced_ms = voiced * 1000 / reference::RATE as usize,
+        "what the ear did with what it heard"
+    );
+}
+
 /// Where a recording's loudest sample is brought before the model hears it.
 const HEARD_PEAK: f32 = 0.7;
 /// At most 30 dB: more raises the room's noise floor as much as the voice.
@@ -392,23 +491,35 @@ pub(crate) fn wake_in(
         .pcm
         .len()
         .min(WAKE_SCAN_SECONDS * reference::RATE as usize);
-    let opening = transcriber.scan(&segment.pcm[..scan])?;
+    let Transcript::Words(opening) = transcriber.scan(&segment.pcm[..scan])? else {
+        tracing::debug!("ear: a segment nobody read cannot wake the pond");
+        return Ok(None);
+    };
     if !pond_voice::text::heard_wake(&opening, triggers) {
         tracing::debug!(heard = %opening, "ear: segment without the wake phrase");
         return Ok(None);
     }
-    let transcript = if scan < segment.pcm.len() {
-        transcriber.transcribe(&segment.pcm)?
-    } else {
-        opening
+    // The opening's words are not the whole request, so they never stand in for it.
+    let transcript = match scan < segment.pcm.len() {
+        true => match transcriber.transcribe(&segment.pcm)? {
+            Transcript::Words(words) => Some(words),
+            Transcript::NotTranscribed => None,
+        },
+        false => Some(opening.clone()),
     };
-    tracing::info!(heard = %transcript, "ear: wake phrase in a segment");
+    tracing::info!(
+        heard = %transcript.as_deref().unwrap_or(&opening),
+        whole = transcript.is_some(),
+        "ear: wake phrase in a segment"
+    );
     Ok(Some(Woke {
         start: segment.start,
         end: segment.end,
         pcm: segment.pcm,
+        voiced: segment.voiced.saturating_sub(WAKE_PHRASE_VOICED),
         speaker: None,
-        transcript: Some(transcript),
+        transcript,
+        opening: Some(opening),
         cut: segment.cut,
     }))
 }
@@ -457,25 +568,82 @@ impl VoiceInput for EarRig {
         // A follow-up with no wake of its own: an identified waker's must be in their voice.
         let follow_up = primed.is_none();
         let mut from = ListenFrom::Now;
+        let mut begun: Option<Begun> = None;
         match primed {
             // The ear is already endpointing the whole request from the wake's start.
-            Some(Primed::Woke(woke)) if woke.cut => from = ListenFrom::At(woke.start),
-            Some(Primed::Woke(woke)) => {
-                let raw = match woke.transcript {
-                    Some(t) => t,
-                    None => self.transcribe(woke.pcm.clone()).await?,
-                };
-                let command = self.command(&raw);
-                if !command.is_empty() {
-                    return self.kept(command, woke.pcm);
+            Some(Primed::Woke(woke)) if woke.cut => {
+                from = ListenFrom::At {
+                    sample: woke.start,
+                    asked: true,
                 }
-                // The wake phrase alone: the request comes after it.
-                from = ListenFrom::At(woke.end);
             }
+            Some(Primed::Woke(woke)) => match self.read(woke.transcript, &woke.pcm).await? {
+                Transcript::Words(raw) => {
+                    let command = self.command(&raw);
+                    if !command.is_empty() {
+                        log_path("wake_words", woke.voiced);
+                        return self.kept(command, woke.pcm, woke.voiced);
+                    }
+                    if self
+                        .forwards_unworded(woke.voiced, MIN_UNREAD_REQUEST)
+                        .await
+                    {
+                        log_path("wake_recording", woke.voiced);
+                        return self.kept(UNWORDED_SPEECH.to_string(), woke.pcm, woke.voiced);
+                    }
+                    // The wake phrase alone: the request comes after it.
+                    log_path("wake_phrase_alone", woke.voiced);
+                    from = ListenFrom::At {
+                        sample: woke.end,
+                        asked: true,
+                    };
+                }
+                Transcript::NotTranscribed => {
+                    if self
+                        .forwards_unworded(woke.voiced, MIN_UNWORDED_VOICED)
+                        .await
+                    {
+                        log_path("wake_recording", woke.voiced);
+                        return self.kept(UNWORDED_SPEECH.to_string(), woke.pcm, woke.voiced);
+                    }
+                    log_path("wake_then_listening_on", woke.voiced);
+                    from = ListenFrom::GoingOn {
+                        start: woke.start,
+                        after: woke.end,
+                    };
+                    begun = Some(Begun {
+                        start: Some(woke.start),
+                        capture: Vec::new(),
+                        pcm: woke.pcm,
+                        voiced: woke.voiced,
+                    });
+                }
+            },
             Some(Primed::Audio(pcm)) => {
-                let command = self.command(&self.transcribe(pcm.clone()).await?);
-                if !command.is_empty() {
-                    return self.kept(command, pcm);
+                let speech = pond_ear::dsp::quality(&pcm).speech_s * reference::RATE as f32;
+                let voiced = (speech as usize).saturating_sub(WAKE_PHRASE_VOICED);
+                match self.read(None, &pcm).await? {
+                    Transcript::Words(raw) => {
+                        let command = self.command(&raw);
+                        if !command.is_empty() {
+                            log_path("capture_words", voiced);
+                            return self.kept(command, pcm, voiced);
+                        }
+                        log_path("wake_phrase_alone", voiced);
+                    }
+                    Transcript::NotTranscribed => {
+                        if self.forwards_unworded(voiced, MIN_UNWORDED_VOICED).await {
+                            log_path("capture_recording", voiced);
+                            return self.kept(UNWORDED_SPEECH.to_string(), pcm, voiced);
+                        }
+                        log_path("capture_then_listening_on", voiced);
+                        begun = Some(Begun {
+                            start: None,
+                            capture: pcm.clone(),
+                            pcm,
+                            voiced,
+                        });
+                    }
                 }
             }
             Some(Primed::Onset(onset)) => from = ListenFrom::Since(onset),
@@ -484,15 +652,20 @@ impl VoiceInput for EarRig {
         let listening_since = Instant::now();
         let mut wake_alone = 0;
         loop {
-            let Heard::Utterance {
-                end,
-                pcm,
-                transcript,
-                speaker,
-                ..
-            } = self.heard(from).await?
-            else {
-                return Ok(Some(String::new()));
+            let (start, end, pcm, voiced, transcript, speaker) = match self.heard(from).await? {
+                Heard::Utterance {
+                    start,
+                    end,
+                    pcm,
+                    voiced,
+                    transcript,
+                    speaker,
+                } => (start, end, pcm, voiced, transcript, speaker),
+                Heard::Silence => return self.give_up("nothing_said", begun).await,
+                Heard::Ended => {
+                    log_path("listen_ended", 0);
+                    return Ok(Some(String::new()));
+                }
             };
             let waker = self.waker.lock().unwrap_or_else(|e| e.into_inner()).clone();
             // Only another enrolled member's voice ends it: a short follow-up is often too little
@@ -514,24 +687,59 @@ impl VoiceInput for EarRig {
                     _ => {}
                 }
             }
-            let raw = match transcript {
-                Some(t) => t,
-                None => self.transcribe(pcm.clone()).await?,
+            let (pcm, voiced) = match &begun {
+                Some(begun) => ([&begun.capture[..], &pcm].concat(), begun.voiced + voiced),
+                None => (pcm, voiced),
+            };
+            let raw = match self.read(transcript, &pcm).await? {
+                Transcript::Words(raw) => raw,
+                Transcript::NotTranscribed => {
+                    if self.forwards_unworded(voiced, MIN_UNWORDED_VOICED).await {
+                        log_path("recording", voiced);
+                        return self.kept(UNWORDED_SPEECH.to_string(), pcm, voiced);
+                    }
+                    let waited_enough = listening_since.elapsed() >= NOISE_PATIENCE;
+                    if follow_up {
+                        // Nothing of a noise is kept: only a wake promises a request.
+                        if waited_enough {
+                            return self.give_up("only_noise", None).await;
+                        }
+                        log_path("too_little_speech", voiced);
+                        from = ListenFrom::At {
+                            sample: end,
+                            asked: false,
+                        };
+                        continue;
+                    }
+                    let mut so_far = begun.take().unwrap_or_default();
+                    let start = *so_far.start.get_or_insert(start);
+                    so_far.pcm = pcm;
+                    so_far.voiced = voiced;
+                    if waited_enough {
+                        return self.give_up("only_noise", Some(so_far)).await;
+                    }
+                    log_path("too_little_speech", voiced);
+                    begun = Some(so_far);
+                    from = ListenFrom::GoingOn { start, after: end };
+                    continue;
+                }
             };
             let cleaned = pond_voice::text::strip_whisper_artifacts(&raw);
             let command = self.command(&cleaned);
-            if command.is_empty()
-                && !pond_voice::text::heard_wake(&raw, &self.triggers)
-                && self.forwards_unworded(&pcm)
-            {
+            let wake = pond_voice::text::heard_wake(&raw, &self.triggers);
+            let least = match wake {
+                true => MIN_UNREAD_REQUEST,
+                false => MIN_UNWORDED_VOICED,
+            };
+            if command.is_empty() && self.forwards_unworded(voiced, least).await {
+                log_path("recording", voiced);
                 tracing::info!(
                     raw = %raw,
                     "ear: speech the transcriber could not word goes to the model as a recording"
                 );
-                return self.kept(UNWORDED_SPEECH.to_string(), pcm);
+                return self.kept(UNWORDED_SPEECH.to_string(), pcm, voiced);
             }
             if command.is_empty() {
-                let wake = pond_voice::text::heard_wake(&raw, &self.triggers);
                 if follow_up && wake {
                     return Ok(Some(String::new()));
                 }
@@ -550,7 +758,10 @@ impl VoiceInput for EarRig {
                         "ear: only noise or filler hallucination heard, ignored; still listening"
                     );
                 }
-                from = ListenFrom::At(end);
+                from = ListenFrom::At {
+                    sample: end,
+                    asked: !follow_up,
+                };
                 continue;
             }
             let is_echo = self.spoken.lock().unwrap().echo_of(&cleaned).is_some()
@@ -563,7 +774,8 @@ impl VoiceInput for EarRig {
                 );
                 return Ok(Some(String::new()));
             }
-            return self.kept(command, pcm);
+            log_path("words", voiced);
+            return self.kept(command, pcm, voiced);
         }
     }
 
@@ -597,8 +809,8 @@ impl VoiceInput for EarRig {
         *self.primed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Primed::Onset(onset));
     }
 
-    fn take_heard_audio(&self) -> Option<Vec<u8>> {
-        let pcm = self
+    fn take_heard_audio(&self) -> Option<HeardAudio> {
+        let (pcm, voiced) = self
             .heard_audio
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -611,7 +823,10 @@ impl VoiceInput for EarRig {
             gain_db = 20.0 * gain.log10(),
             "the recording's level as the room heard it, and the gain it was given"
         );
-        Some(pond_ear::wav::encode_wav16(&raised, reference::RATE))
+        Some(HeardAudio {
+            wav: pond_ear::wav::encode_wav16(&raised, reference::RATE),
+            voiced_ms: Some((voiced * 1000 / reference::RATE as usize) as u32),
+        })
     }
 }
 

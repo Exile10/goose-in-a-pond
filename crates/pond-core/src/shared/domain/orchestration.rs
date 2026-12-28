@@ -563,6 +563,11 @@ pub struct DelegationAuthority {
     /// Single tools from [`HOUSEHOLD_READ_TOOLS`] a child may hold though their group is denied.
     read_tools: BTreeSet<String>,
     depth: DelegationDepth,
+    unattended: bool,
+    /// The turn came from a visitor's device (`AgentRequest::from_visitor`).
+    from_visitor: bool,
+    /// The phone that sent the turn was locked (`AgentRequest::device_locked`).
+    device_locked: bool,
 }
 
 impl DelegationAuthority {
@@ -579,7 +584,45 @@ impl DelegationAuthority {
             tool_groups,
             read_tools: BTreeSet::new(),
             depth: DelegationDepth::ROOT,
+            unattended: false,
+            from_visitor: false,
+            device_locked: false,
         }
+    }
+
+    /// Mark the turn as one the scheduler started. It comes from `AgentRequest::unattended`, never
+    /// from the session id, which a chat caller chooses.
+    pub fn started_unattended(mut self, unattended: bool) -> Self {
+        self.unattended = unattended;
+        self
+    }
+
+    /// Whether the scheduler started this turn; no child inherits it.
+    pub fn is_unattended(&self) -> bool {
+        self.unattended
+    }
+
+    /// Marks the turn as a visitor's, for the tools that name the household.
+    pub fn with_visitor(mut self, from_visitor: bool) -> Self {
+        self.from_visitor = from_visitor;
+        self
+    }
+
+    /// Whether the turn was sent from a guest's device or one linked to nobody, or is a run a guest
+    /// left behind. Never true of a voice in the room or the household's own schedules.
+    pub fn from_visitor(&self) -> bool {
+        self.from_visitor
+    }
+
+    /// Marks the turn as sent from a locked phone, for the tool that says who is asking.
+    pub fn with_device_locked(mut self, device_locked: bool) -> Self {
+        self.device_locked = device_locked;
+        self
+    }
+
+    /// Whether the turn came from a locked phone, so nothing says who holds it.
+    pub fn device_locked(&self) -> bool {
+        self.device_locked
     }
 
     /// Let children hold these read-only tools when their role asks for the tool's group. Only
@@ -674,6 +717,7 @@ impl DelegationAuthority {
             prefill_rebuild: false,
             persona: role.instructions.clone(),
             nudge: None,
+            from_visitor: self.from_visitor,
         })
     }
 }
@@ -787,6 +831,8 @@ pub struct TaskSpec {
     /// The role's own instructions, examples included: the child's persona in its preamble.
     persona: String,
     nudge: Option<ReportNudge>,
+    /// The parent's: a visitor's helper is shown no more of the household than their own turn.
+    from_visitor: bool,
 }
 
 /// One more turn for a child that stopped with turns left but never reported: in its own session
@@ -839,6 +885,11 @@ impl TaskSpec {
 
     pub fn depth(&self) -> DelegationDepth {
         self.depth
+    }
+
+    /// Whether a visitor's turn asked for the run ([`DelegationAuthority::from_visitor`]).
+    pub fn from_visitor(&self) -> bool {
+        self.from_visitor
     }
 
     pub fn max_turns(&self) -> u32 {
@@ -941,6 +992,9 @@ impl TaskSpec {
             tool_groups: self.tool_groups.clone(),
             read_tools: self.read_tools.clone(),
             depth: self.depth,
+            unattended: false,
+            from_visitor: self.from_visitor,
+            device_locked: false,
         }
     }
 }
@@ -1122,6 +1176,19 @@ mod depth_tests {
                 cap: MAX_DELEGATION_DEPTH
             }
         );
+    }
+
+    #[test]
+    fn a_visitors_child_is_a_visitors_too() {
+        let groups: BTreeSet<String> = ["giap-weather".to_string()].into_iter().collect();
+        let role = weather_role();
+        for from_visitor in [true, false] {
+            let root = DelegationAuthority::root("s1", ProfileScope::Household, groups.clone())
+                .with_visitor(from_visitor);
+            let spec = root.delegate(&role, request("researcher", "go")).unwrap();
+            assert_eq!(spec.from_visitor(), from_visitor);
+            assert_eq!(spec.child_authority("c").from_visitor(), from_visitor);
+        }
     }
 
     #[test]

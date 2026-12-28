@@ -3,6 +3,7 @@
 // and a household notice from the Pond, styled by its own category.
 
 import type { ScheduleRunNotification } from "../../api/types";
+import type { NoticeTarget } from "../../state/householdNotices";
 
 /** `schedule` and `routine` are run cards; the rest are a household notice's own category. */
 export type NotificationCategory =
@@ -17,15 +18,13 @@ export function noticeCategory(category: string): NotificationCategory {
   return category === "alert" || category === "action_required" ? category : "info";
 }
 
-export type NotificationAction = {
+/** A press's destination: a section, and for a notice the one thing it names there. */
+export type NotificationAction = Omit<NoticeTarget, "label" | "section"> & {
+  /** The words on the button. */
   label: string;
   route: string;
   /** Carried when route is "canvas" and the notification comes from a schedule run. */
   run?: ScheduleRunNotification;
-  /** Carried when route is "chat" and the notice names the conversation it is about. */
-  sessionId?: string;
-  /** Carried when route is "watches" and the notice names the watch it is about. */
-  watchId?: string;
 };
 
 export interface Notification {
@@ -64,7 +63,7 @@ export const CATEGORY_COLOR: Record<NotificationCategory, string> = {
 export type NoticeIcon =
   | "unlocked" | "schedule" | "routine" | "download" | "downloadFailed" | "disk" | "diskLow"
   | "extensions" | "offline" | "online" | "signIn" | "deviceRemoved" | "devices" | "chat"
-  | "watch" | "models" | "remote" | "todos" | "news" | "cart"
+  | "watch" | "models" | "remote" | "todos" | "news" | "cart" | "camera"
   | "info" | "alert" | "request";
 
 /** By what the notice is about: the most specific picture there is. */
@@ -96,6 +95,7 @@ const ICON_FOR_OPEN: Record<string, NoticeIcon> = {
   todos: "todos",
   news: "news",
   cart: "cart",
+  vision_events: "camera",
 };
 
 const ICON_FOR_CATEGORY: Record<NotificationCategory, NoticeIcon> = {
@@ -127,6 +127,16 @@ export interface NotificationRow {
 }
 
 /**
+ * Whether two notices lead to the same thing. The run or the task behind each is one occurrence of
+ * it, so it does not count: an alert that went off all night stays one row, which opens the newest.
+ */
+function sameTarget(a: NotificationAction | undefined, b: NotificationAction | undefined): boolean {
+  const target = (action: NotificationAction | undefined) =>
+    JSON.stringify(action, (key, value) => (key === "runId" || key === "taskId" ? undefined : value));
+  return target(a) === target(b);
+}
+
+/**
  * Folds notices that say the same thing one after another ("My Pond unlocked", five times) into one
  * row, so a repeated alert reads as one thing that happened several times. Schedule runs never fold:
  * each run is its own result. The list is newest first, and so is each row's `members`.
@@ -142,9 +152,7 @@ export function foldRepeats(items: Notification[]): NotificationRow[] {
       n.category === last.notification.category &&
       n.title === last.notification.title &&
       n.body === last.notification.body &&
-      n.action?.route === last.notification.action?.route &&
-      n.action?.sessionId === last.notification.action?.sessionId &&
-      n.action?.watchId === last.notification.action?.watchId;
+      sameTarget(n.action, last.notification.action);
     if (same) last.members.push(n);
     else rows.push({ notification: n, members: [n] });
   }
@@ -179,8 +187,9 @@ export function groupNotifications(
   return groups;
 }
 
+/** The day on the reader's own clock, not UTC's: at 02:00 in Nairobi it is already today. */
 function toDateStr(d: Date): string {
-  return d.toISOString().slice(0, 10);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 }
 
 // ─── Relative time formatter ──────────────────────────────────────────────────

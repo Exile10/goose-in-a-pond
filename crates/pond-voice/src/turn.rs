@@ -104,7 +104,7 @@ pub fn next(state: VoiceState, event: VoiceEvent) -> Transition {
             Transition::to(S::Listen, vec![A::Finalize, A::StartCapture])
         }
         (S::Think, E::BargedIn) | (S::Speak, E::BargedIn) => {
-            // No Finalize: an interrupted turn persists nothing.
+            // No Finalize: an interrupted turn is kept as cut short, never as a finished one.
             Transition::to(S::Listen, vec![A::StopSpeaking, A::StartCapture])
         }
         (S::Think, E::Dismissed) | (S::Speak, E::Dismissed) => {
@@ -211,7 +211,7 @@ mod tests {
             assert!(t.actions.contains(&StopSpeaking));
             assert!(
                 !t.actions.contains(&Finalize),
-                "an interrupted turn must persist nothing (from {from:?})"
+                "an interrupted turn must not be saved as finished (from {from:?})"
             );
         }
     }

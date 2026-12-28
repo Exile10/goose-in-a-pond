@@ -151,17 +151,19 @@ impl OpenMeteoWeatherAdapter {
             self.base_url, lat, lon,
         );
 
-        tracing::debug!("weather: fetching current for {name} ({lat}, {lon})");
+        tracing::debug!("weather: fetching current for {name}");
 
         let resp = crate::traced_send(self.client.get(&url).timeout(Duration::from_secs(10)), &url)
             .await
             .context("weather API request failed")?
             .error_for_status()
+            .map_err(reqwest::Error::without_url)
             .context("weather API returned error status")?;
 
         let api: CurrentApiResponse = resp
             .json()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("failed to parse weather response")?;
         let c = api.current;
 
@@ -214,17 +216,19 @@ impl OpenMeteoWeatherAdapter {
             self.base_url, lat, lon, days,
         );
 
-        tracing::debug!("weather: fetching {days}-day forecast for {name} ({lat}, {lon})");
+        tracing::debug!("weather: fetching {days}-day forecast for {name}");
 
         let resp = crate::traced_send(self.client.get(&url).timeout(Duration::from_secs(10)), &url)
             .await
             .context("forecast API request failed")?
             .error_for_status()
+            .map_err(reqwest::Error::without_url)
             .context("forecast API returned error status")?;
 
         let api: ForecastApiResponse = resp
             .json()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("failed to parse forecast response")?;
         let d = api.daily;
 
@@ -520,6 +524,45 @@ mod tests {
 
         let adapter = make_adapter(&server).await;
         assert!(adapter.current().await.is_err());
+    }
+
+    /// The request's URL holds the household's coordinates, and callers show these errors.
+    #[tokio::test]
+    async fn no_failure_says_where_the_household_is() {
+        let refused = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&refused)
+            .await;
+        let garbled = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&garbled)
+            .await;
+        let unreachable = OpenMeteoWeatherAdapter::with_base_url(
+            -1.286,
+            36.817,
+            "Nairobi, KE",
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+        );
+
+        for (what, adapter) in [
+            ("refused", make_adapter(&refused).await),
+            ("garbled", make_adapter(&garbled).await),
+            ("unreachable", unreachable),
+        ] {
+            for error in [
+                adapter.current().await.unwrap_err(),
+                adapter.forecast(3).await.unwrap_err(),
+                adapter.current_for("Kisumu").await.unwrap_err(),
+            ] {
+                let said = format!("{error:#}");
+                for told in ["1.286", "36.817", "latitude", "Kisumu"] {
+                    assert!(!said.contains(told), "{what} says {told}: {said}");
+                }
+            }
+        }
     }
 
     // ── Forecast tests ───────────────────────────────────────────────────

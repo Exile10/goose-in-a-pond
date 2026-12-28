@@ -1,7 +1,8 @@
 """The pairing lock against the scratch, onboarded, no-bypass server in live-test.sh.
 
 A phone that pairs while the lock holds gets no tokens: it waits for the main member's yes, is
-turned away by a no, or lets itself in with the recovery PIN. Phones pair with CPace as a real
+turned away by a no, or lets itself in with the recovery PIN. The same PIN links a dashboard to a
+member, and its wrong tries are counted together. Phones pair with CPace as a real
 one does (`pond_cpace.py`). Credentials come from real pairing and are never printed. The lock
 and the PIN are put back as they were found.
 """
@@ -57,9 +58,9 @@ def run():
                 time.sleep(int(busy.args[0]) + 1)
         raise AssertionError("the pairing limiter never cleared")
 
-    def pair_dashboard(client):
+    def pair_dashboard(client, body=None):
         def once():
-            code = call("POST", "/handshake/pairing-code", None, extra=host_only)["code"]
+            code = call("POST", "/handshake/pairing-code", body, extra=host_only)["code"]
             challenge = call("POST", "/handshake/init", {"client_id": client, "client_type": "desktop", "client_version": "lock-live"})
             mac = hmac.new(code.encode(), base64.b64decode(challenge["challenge"]) + client.encode(), hashlib.sha256).hexdigest()
             result = call("POST", "/handshake/verify", {"challenge_id": challenge["challenge_id"], "mac": mac, "device_name": client})
@@ -150,9 +151,30 @@ def run():
     assert status == 403 and answer["error"] == "wrong_pin" and answer["tries_left"] >= 1, (status, answer)
     status, answer = send("POST", "/handshake/pairing-request/recover", {**lost, "pin": "246810"})
     assert status == 200 and answer["status"] == "paired" and answer["session_token"], (status, sorted(answer or {}))
+    print("PASS  the recovery PIN lets the main member's new phone in; a wrong one says how many tries are left")
+
+    wall = pair_dashboard("lock-live-wall", {"unattributed": True})
+    found = call("GET", "/devices/self/link", token=wall)
+    assert found["linked_to"] is None and found["has_recovery_pin"] is True, found
+    assert found["main_member"]["id"] == member, found
+    by_pin = lambda pin: send("POST", "/devices/self/link/recover", {"profile_id": member, "pin": pin}, wall)
+    other = ask("lock-live-other-phone")
+    status, wrong = by_pin("135790")
+    assert status == 403 and wrong["error"] == "wrong_pin", (status, wrong)
+    status, next_wrong = send("POST", "/handshake/pairing-request/recover", {**other, "pin": "135790"})
+    assert status == 403 and next_wrong["tries_left"] == wrong["tries_left"] - 1, (status, wrong, next_wrong)
+    status, linked = by_pin("246810")
+    assert status == 200 and linked["approved"] is True, (status, linked)
+    assert call("GET", "/devices/self/link", token=wall)["linked_to"]["id"] == member
+    told = [n["title"] for n in call("GET", "/notifications/pending", token=main)["notifications"]]
+    assert "A dashboard was linked with the recovery PIN" in told, told
+    status, again = by_pin("246810")
+    assert status == 409 and again["error"] == "already_linked", (status, again)
+    call("POST", "/pairing/requests/%s/decline" % other["request_id"], token=main)
+    print("PASS  the same PIN links a dashboard, on the same count of wrong tries, and the main member is told")
+
     call("DELETE", "/pairing/recovery-pin", token=main)
     assert call("GET", "/pairing/lock", token=main)["has_recovery_pin"] is False
-    print("PASS  the recovery PIN lets the main member's new phone in; a wrong one says how many tries are left")
 
     call("PUT", "/pairing/lock", {"locked": False}, token=main)
     walked_in = pair_phone("lock-live-open")
@@ -161,7 +183,7 @@ def run():
     assert call("GET", "/pairing/lock", token=main)["enforced"] is True
     print("PASS  unlocked, a phone with the code pairs at once; the lock is put back on")
 
-    for token in (let_in["session_token"], answer["session_token"], walked_in["session_token"], main, desk):
+    for token in (let_in["session_token"], answer["session_token"], walked_in["session_token"], wall, main, desk):
         call("POST", "/handshake/revoke", token=token)
 
 

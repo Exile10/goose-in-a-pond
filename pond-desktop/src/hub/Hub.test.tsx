@@ -20,6 +20,17 @@ vi.mock("./views/DashboardGrid", () => ({
   ),
 }));
 
+vi.mock("./views/Notifications", () => ({
+  NotificationsView: ({ go }: { go: (s: string) => void }) => (
+    <div>
+      {["schedules", "logs", "settings", "chat", "extensions", "mygoose"].map((s) => (
+        <button key={s} type="button" onClick={() => go(s)}>{`notice ${s}`}</button>
+      ))}
+    </div>
+  ),
+}));
+vi.mock("../mygoose/MyGooseScreen", () => ({ MyGooseScreen: () => null }));
+
 vi.mock("./overlays/HubOverlay", () => ({ HubOverlay: () => null }));
 
 import { Hub } from "./Hub";
@@ -51,5 +62,25 @@ describe("in-content navigation out of Home", () => {
 
     expect(dispatch).not.toHaveBeenCalledWith({ type: "SET_SECTION", payload: "settings" });
     expect(localStorage.getItem("goosehub_route")).toBe("settings");
+  });
+});
+
+describe("a notice's screen", () => {
+  beforeEach(() => localStorage.setItem("goosehub_route", "notifications"));
+
+  it.each(["schedules", "logs", "settings", "chat", "extensions"])(
+    "opens %s in the classic shell, which holds what the notice is about",
+    (section) => {
+      render(<Hub />);
+      fireEvent.click(screen.getByText(`notice ${section}`));
+      expect(dispatch).toHaveBeenCalledWith({ type: "SET_SECTION", payload: section });
+    },
+  );
+
+  it("keeps My Goose in the hub", () => {
+    render(<Hub />);
+    fireEvent.click(screen.getByText("notice mygoose"));
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(localStorage.getItem("goosehub_route")).toBe("mygoose");
   });
 });

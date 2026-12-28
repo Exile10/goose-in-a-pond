@@ -2,7 +2,7 @@
 
 import React, { useState, useCallback, useEffect } from "react";
 import type { OnboardingDraft } from "./onboarding.types";
-import { DEFAULT_DRAFT } from "./onboarding.constants";
+import { DEFAULT_DRAFT, SETUP_LANGUAGE_KEY } from "./onboarding.constants";
 import { OnboardingContext } from "./onboarding.context";
 import { api } from "../../api/PondApiClient";
 
@@ -45,6 +45,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
           slowSpeech: profile.slowSpeech ?? DEFAULT_DRAFT.slowSpeech,
           highContrast: profile.highContrast ?? DEFAULT_DRAFT.highContrast,
           reduceMotion: profile.reduceMotion ?? DEFAULT_DRAFT.reduceMotion,
+          language: localStorage.getItem(SETUP_LANGUAGE_KEY) || DEFAULT_DRAFT.language,
           timezone: settings.timezone || DEFAULT_DRAFT.timezone,
           locationName: settings.weather_location_name || DEFAULT_DRAFT.locationName,
           enableWeather: settings.weather_enabled ?? DEFAULT_DRAFT.enableWeather,

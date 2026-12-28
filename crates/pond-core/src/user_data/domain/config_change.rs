@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use crate::security::domain::event::{Event, EventCategory, PrivacySensitivity};
+use crate::security::domain::event::{AttributeValue, Event, EventCategory, PrivacySensitivity};
 
 /// Longest value, in characters, a log line or activity event carries before it is cut.
 pub const MAX_LOGGED_VALUE_CHARS: usize = 120;
@@ -21,6 +21,10 @@ const PERSONAL_KEYS: &[&str] = &[
     "voice_wake_word_transcriptions",
     "custom_system_prompt",
     "prompt_addendum",
+    // They can hold a camera's login, in forms that `strip_url_userinfo` does not know.
+    "vision_camera_url",
+    "vision_audio_url",
+    "vision_extra_cameras",
 ];
 
 /// Settings that are credentials however their name reads.
@@ -168,6 +172,20 @@ impl ConfigChange {
     }
 }
 
+/// `event` without the values its setting now withholds: one recorded before the setting was withheld
+/// still holds them.
+pub fn without_withheld_values(mut event: Event) -> Event {
+    let withheld = event.action == ConfigChangeKind::Setting.action()
+        && matches!(event.attributes.get("key"), Some(AttributeValue::Text(key))
+            if Disclosure::for_key(key).withholds_values());
+    if withheld {
+        event.attributes.remove("from");
+        event.attributes.remove("to");
+        event = event.attr("redacted", true);
+    }
+    event
+}
+
 /// A value as it may appear in a log: URL credentials removed, then cut to
 /// [`MAX_LOGGED_VALUE_CHARS`] with a trailing `...`.
 pub fn loggable_value(value: &str) -> String {
@@ -233,7 +251,6 @@ fn render(value: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::domain::event::AttributeValue;
     use serde_json::json;
 
     #[test]
@@ -313,6 +330,32 @@ mod tests {
         let event = change.to_event();
         assert_eq!(event.privacy_sensitivity, PrivacySensitivity::Sensitive);
         assert!(!event.attributes.contains_key("to"));
+    }
+
+    /// Every paired phone reads the activity list, a guest's too.
+    #[test]
+    fn a_cameras_address_is_in_no_event_not_even_an_older_one() {
+        let address = "http://cam/snap?pwd=duck";
+        let change = |key: &str| {
+            ConfigChange::new(ConfigChangeKind::Setting, key, None, Some(address.into())).to_event()
+        };
+        for key in [
+            "vision_camera_url",
+            "vision_audio_url",
+            "vision_extra_cameras",
+        ] {
+            assert!(!change(key).attributes.contains_key("to"), "{key}");
+        }
+
+        let older = change("vision_camera_url").attr("to", address);
+        let served = without_withheld_values(older);
+        assert!(!served.attributes.contains_key("to"));
+        assert_eq!(
+            served.attributes.get("redacted"),
+            Some(&AttributeValue::Bool(true))
+        );
+        let plain = without_withheld_values(change("matter_ws_url"));
+        assert!(plain.attributes.contains_key("to"));
     }
 
     #[test]

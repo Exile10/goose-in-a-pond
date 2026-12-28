@@ -15,6 +15,7 @@ use pond_core::mcp::ports::notification::{Notification, OpenScreen};
 use pond_core::shared::domain::long_task::{LongTask, LongTaskState, PlanStep, StepOutcome};
 use pond_core::shared::domain::orchestration::{AgentRole, RolePersonalData};
 use pond_core::shared::domain::role_block::BeforeHook;
+use pond_core::shared::domain::todo::plain_name;
 use pond_core::shared::ports::event_bus::{BusEvent, EventBus};
 use pond_core::shared::ports::long_task::LongTaskRepository;
 use pond_core::shared::services::agent_activations::{
@@ -26,6 +27,7 @@ use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::ports::recipe::AgentRecipeRepository;
 use pond_core::user_data::ports::scheduler::SchedulerPort;
 use pond_core::user_data::ports::settings::SettingsRepository;
+use pond_core::user_data::services::run_say::held_to_a_guest;
 use pond_infra::broadcast_notification_sender::BroadcastNotificationSender;
 
 /// How often schedules and daily times are checked; a run may start up to this late.
@@ -243,6 +245,13 @@ async fn queue(
         FiringReason::Schedule { .. } | FiringReason::Daily { .. } => None,
     };
     let owner = activations::activation_owner(member.as_deref(), agent.owner_profile_id.as_deref());
+    // The run says what a camera, a sensor or a device just did, which a guest is not told. The
+    // agent may be from when its owner lived here.
+    if let (FiringReason::Event(matched), Some(owner)) = (&firing.reason, owner.as_deref()) {
+        if matched.source.is_some() && held_to_a_guest(owner, Some(deps.profiles.as_ref())).await {
+            return;
+        }
+    }
     let members = match deps.profiles.list().await {
         Ok(members) => members,
         Err(e) => {
@@ -323,6 +332,17 @@ pub struct BeforeHookSources {
 }
 
 impl BeforeHookSources {
+    /// The home's time zone, UTC when the settings cannot be read.
+    pub async fn timezone(&self) -> String {
+        match self.settings.get().await {
+            Ok(settings) => settings.timezone,
+            Err(error) => {
+                tracing::warn!(%error, "settings unreadable; a run is told the time in UTC");
+                "UTC".to_string()
+            }
+        }
+    }
+
     /// The block `role`'s before hooks add to a step's brief for a run of a task at `scope`;
     /// empty without hooks, so a role that declares none pays no reads.
     pub async fn block_for(
@@ -351,12 +371,7 @@ impl BeforeHookSources {
         scope: &ProfileScope,
         now: DateTime<Utc>,
     ) -> BeforeHookContext {
-        let timezone = self
-            .settings
-            .get()
-            .await
-            .map(|s| s.timezone)
-            .unwrap_or_else(|_| "UTC".to_string());
+        let timezone = self.timezone().await;
         // Not read at all for a run that may not see it.
         let private = scope.excludes_everything();
         let mut context = BeforeHookContext::default();
@@ -370,7 +385,15 @@ impl BeforeHookSources {
             context.weather = self.weather_line().await;
         }
         if hooks.contains(&BeforeHook::Presence) && !private {
-            context.presence = self.presence_lines(&timezone, now).await;
+            context.presence_withheld = match scope {
+                ProfileScope::Owner(member) => {
+                    held_to_a_guest(member, Some(self.profiles.as_ref())).await
+                }
+                ProfileScope::Household | ProfileScope::Guest => false,
+            };
+            if !context.presence_withheld {
+                context.presence = self.presence_lines(&timezone, now).await;
+            }
         }
         context
     }
@@ -590,9 +613,12 @@ pub fn agent_notification(task: &LongTask, agent: &str, summary: &str) -> Notifi
         id: format!("agent-run-{}", task.id()),
         target: String::new(),
         category: "info".to_string(),
-        title: format!("From {agent}"),
+        title: plain_name(agent),
         body: summary.to_string(),
         timestamp: Utc::now().to_rfc3339(),
         data: Some(OpenScreen::chat(task.origin_session_id()).merged_into(fields)),
     }
 }
+
+#[cfg(test)]
+mod tests;

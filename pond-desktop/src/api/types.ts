@@ -472,6 +472,8 @@ export interface Schedule {
   last_run?: string;
   next_run?: string;
   created_at?: string;
+  /** The profile id of the member who made it; null when it is the household's. */
+  made_by?: string | null;
   /** Ask before running a fire time missed while the Pond was down. */
   ask_if_missed?: boolean;
   /** The missed fire time waiting for an answer. */
@@ -988,6 +990,12 @@ export interface PromptTemplate {
   /** Built-in template generation; an edited row keeps the one it was forked from. */
   factory_version?: number;
   updated_at?: string;
+}
+
+/** True when the pond kept the household's text from a visitor: `content` is then the shipped text,
+ *  or blank for a template of their own. A blank `updated_at` is how it says so. */
+export function promptTemplateIsKept(t: PromptTemplate): boolean {
+  return t.updated_at === "";
 }
 
 /** Mirrors `FACTORY_VERSION` in pond-core `user_data/domain/prompt_template.rs`; bump both. */
@@ -1701,6 +1709,10 @@ export interface MessageNote {
   from?: { kind: NoteFromKind; label: string; ref_id?: string };
   receipts?: NoteReceipt[];
   suggestion?: NoteSuggestion;
+  /** The turn was ended before its reply was heard out. */
+  interrupted?: boolean;
+  /** The words the pond's transcriber made out in a voice note stored without any. */
+  heard?: { text: string };
 }
 
 export interface OfferAnswer {
@@ -1730,8 +1742,19 @@ export interface PairingRequest {
 }
 
 // ── Reliability (My Pond) ─────────────────────────────────────
+/** One power or internet cut that is over. */
+export interface PastOutage {
+  kind: "power" | "internet";
+  /** When the Pond was back. */
+  ended_at: string;
+  /** Null when nothing timed it. */
+  lasted_secs: number | null;
+}
+
 export interface ReliabilityReport {
   days: number;
+  /** Newest first. Absent on a Pond from before it kept them. */
+  outages?: PastOutage[];
   notices: {
     queued: number;
     woken: number;
@@ -2440,10 +2463,20 @@ export interface NgrokTunnelState {
 // ── Household roles & guest device access ───────────────────────
 export type HouseholdRole = "owner" | "member" | "guest" | "developer";
 
+/** `GET /devices/self`: the calling device, the member it is linked to and the role the pond gives it. */
+export interface DeviceSelf {
+  device_id: string;
+  profile: { id: string; display_name: string } | null;
+  /** Null for a device linked to nobody in a home of several; absent from an older pond. */
+  role?: HouseholdRole | null;
+}
+
 export interface HouseholdProfile {
   id: string;
   display_name: string;
   avatar_emoji: string;
+  /** The version of their picture; null without one, absent from a Pond that keeps none. */
+  picture?: string | null;
   preferences: Record<string, string>;
   role: HouseholdRole;
   /** Only meaningful for `role: "guest"`; `null` means access never expires on its own. */
@@ -2824,3 +2857,38 @@ export interface Intention {
   created_at: string;
   settled_at: string | null;
 }
+
+/** A household member a dashboard may be linked to. */
+export interface LinkableMember {
+  id: string;
+  name: string;
+}
+
+/** `GET /api/v1/devices/self/link`: whose this dashboard is, and any link it waits on. */
+export interface DashboardLink {
+  device_id: string;
+  name: string;
+  device_type: string;
+  linked_to: { id: string; name: string | null } | null;
+  pending: { request_id: string; profile_id: string; name: string | null; expires_at: string } | null;
+  /** Who else may accept it, and whose answer the recovery PIN stands for. */
+  main_member: { id: string; name: string | null } | null;
+  has_recovery_pin: boolean;
+  /** Offered only while the dashboard is nobody's; guests never are. */
+  members: LinkableMember[];
+}
+
+/** One person who may accept a dashboard's request, and whether their phone was told. */
+export interface DashboardLinkTold {
+  profile_id: string;
+  name: string | null;
+  delivery: "reached" | "no_phone" | "failed";
+}
+
+/** `POST /api/v1/devices/self/link`: the member asked for, then the main member if another person. */
+export interface DashboardLinkRequested {
+  request_id: string;
+  expires_at: string;
+  told: DashboardLinkTold[];
+}
+

@@ -25,6 +25,7 @@ import {
   type ContextItem,
   type ContextSource,
   type Device,
+  type DeviceSelf,
   type DiskUsage,
   type DownloadControlResult,
   type DownloadEntry,
@@ -91,6 +92,8 @@ import {
   type ProposalList,
   type SuggestionList,
   type SessionSummary,
+  type DashboardLink,
+  type DashboardLinkRequested,
   type MusicControlAction,
   type NowPlayingApiResponse,
   type Settings,
@@ -752,6 +755,11 @@ export class PondApiClient {
     );
   }
 
+  /** 404 for a caller that is no paired device, such as the pond's own screen. */
+  deviceSelf(): Promise<DeviceSelf> {
+    return this.get("/api/v1/devices/self");
+  }
+
   registerDevice(req: {
     name: string;
     device_type: string;
@@ -963,6 +971,7 @@ export class PondApiClient {
             last_run: t.last_run as string | undefined,
             next_run: t.next_run as string | undefined,
             created_at: t.created_at as string | undefined,
+            made_by: t.made_by as string | null | undefined,
           };
         }),
     );
@@ -1700,6 +1709,23 @@ export class PondApiClient {
       session_id: sessionId,
       decision,
     });
+  }
+
+  // ── Linking this dashboard to its member ─────────────────
+
+  /** Whose this dashboard is, any link it waits on, and whom it may ask while it is nobody's. */
+  dashboardLink(): Promise<DashboardLink> {
+    return this.get<DashboardLink>("/api/v1/devices/self/link");
+  }
+
+  /** Ask to become `profileId`'s; that member or the main member approves on a phone of theirs. */
+  requestDashboardLink(profileId: string): Promise<DashboardLinkRequested> {
+    return this.post<DashboardLinkRequested>("/api/v1/devices/self/link", { profile_id: profileId });
+  }
+
+  /** Become `profileId`'s with the pairing lock's recovery PIN, in place of the main member's answer. */
+  linkDashboardWithPin(profileId: string, pin: string): Promise<void> {
+    return this.post("/api/v1/devices/self/link/recover", { profile_id: profileId, pin });
   }
 
   // ── Sessions ──────────────────────────────────────────────
@@ -2593,6 +2619,22 @@ export class PondApiClient {
 
   listProfiles(): Promise<{ profiles: HouseholdProfile[] }> {
     return this.get("/api/v1/profiles");
+  }
+
+  /** Fetched here because the route needs the bearer token, which an `<img>` can't send. */
+  async getProfilePicture(profileId: string, version: string): Promise<Blob> {
+    const id = encodeURIComponent(profileId);
+    const res = await this.send("GET", `/api/v1/profiles/${id}/picture?v=${encodeURIComponent(version)}`);
+    return res.blob();
+  }
+
+  /** `image` is a JPEG, PNG or WebP in base64. 403 unless it is the caller's own, or the caller is the owner. */
+  setProfilePicture(profileId: string, image: string): Promise<{ picture: string }> {
+    return this.put(`/api/v1/profiles/${encodeURIComponent(profileId)}/picture`, { image });
+  }
+
+  removeProfilePicture(profileId: string): Promise<{ picture: null }> {
+    return this.del(`/api/v1/profiles/${encodeURIComponent(profileId)}/picture`);
   }
 
   /** Owner-only; 409 if it would leave the household with no owner. */

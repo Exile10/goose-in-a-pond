@@ -456,8 +456,12 @@ impl GiapProviderShim {
                 }
                 Peeked::NoRoom { needed_mb, error } => (needed_mb, error),
             };
-            step = match step {
-                Step::AsAsked => {
+            let dropped = match step {
+                Step::RoomMade => media_room::drop_earlier_media(&asked),
+                _ => None,
+            };
+            step = match (step, dropped) {
+                (Step::AsAsked, _) => {
                     say(media_room::making_room_line(&asked));
                     let freed = media_room::make_room().await;
                     tracing::info!(
@@ -469,33 +473,30 @@ impl GiapProviderShim {
                     );
                     Step::RoomMade
                 }
-                Step::RoomMade => match media_room::drop_earlier_media(&asked) {
-                    Some(dropped) => {
-                        if let Some(s) = session {
-                            s.note_earlier_media_dropped();
-                        }
-                        asked = std::borrow::Cow::Owned(dropped);
-                        Step::EarlierDropped
+                (_, Some(dropped)) => {
+                    if let Some(s) = session {
+                        s.note_earlier_media_dropped();
                     }
-                    None => {
-                        say(media_room::STILL_MAKING_ROOM);
-                        media_room::wait_for_room(needed_mb).await;
-                        Step::Waited
-                    }
-                },
-                Step::EarlierDropped => {
+                    asked = std::borrow::Cow::Owned(dropped);
+                    Step::EarlierDropped
+                }
+                (Step::RoomMade | Step::EarlierDropped, None)
+                    if !media_room::words_in_hand(&asked) =>
+                {
                     say(media_room::STILL_MAKING_ROOM);
                     media_room::wait_for_room(needed_mb).await;
                     Step::Waited
                 }
-                Step::Waited => match media_room::as_words(&asked).await {
-                    Some(worded) => {
-                        asked = std::borrow::Cow::Owned(worded);
-                        Step::AsWords
+                (Step::RoomMade | Step::EarlierDropped | Step::Waited, None) => {
+                    match media_room::as_words(&asked).await {
+                        Some(worded) => {
+                            asked = std::borrow::Cow::Owned(worded);
+                            Step::AsWords
+                        }
+                        None => return Err(error),
                     }
-                    None => return Err(error),
-                },
-                Step::AsWords => return Err(error),
+                }
+                (Step::AsWords, None) => return Err(error),
             };
             tracing::info!(
                 target: "giap::trace",
@@ -2440,10 +2441,18 @@ mod tests {
     }
 
     async fn reply_of(shim: &GiapProviderShim, messages: &[Message]) -> Result<String, String> {
+        reply_offering(shim, messages, &[]).await
+    }
+
+    async fn reply_offering(
+        shim: &GiapProviderShim,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<String, String> {
         use futures::StreamExt;
         goose::session_context::with_session_id(Some("s1".to_string()), async {
             let mut stream = shim
-                .stream(&ModelConfig::new("m"), "sys", messages, &[])
+                .stream(&ModelConfig::new("m"), "sys", messages, tools)
                 .await
                 .map_err(|e| e.to_string())?;
             let mut said = String::new();
@@ -2544,6 +2553,73 @@ mod tests {
             ]
         );
         assert_eq!(session.image_failures(), 0);
+    }
+
+    /// A room turn nobody put into words, held by reference with empty ones, as the chat sends it:
+    /// tools and all, or the shim takes the call for a side call that reads notes.
+    #[tokio::test]
+    async fn an_unworded_recording_short_of_room_is_asked_as_sound_then_worded_once_for_the_turn() {
+        use crate::held_recordings::{hold_heard, HELD_RECORDING_MIME};
+        const WORDS: &str = "water the tomatoes";
+        let data = crate::media_room::testing::recording_of(WORDS);
+        let held = hold_heard(&data, "audio/wav", Some(""));
+        let turn = Message::user()
+            .with_text("")
+            .with_audio(held, HELD_RECORDING_MIME);
+        let tools = [tool("giap-devices__turn_on")];
+        let (shim, _session, _waits, seen) = short_of_room(u32::MAX);
+        assert_eq!(
+            reply_offering(&shim, std::slice::from_ref(&turn), &tools).await,
+            Ok("heard it".into())
+        );
+        {
+            let seen = seen.lock().unwrap();
+            let sound = seen[0][0].content.iter().any(|part| {
+                matches!(part, goose::conversation::message::MessageContent::Audio(a) if a.data == data)
+            });
+            assert!(sound, "the recording itself was tried first");
+            let last = seen.last().unwrap();
+            assert!(!with_media(last));
+            assert!(last[0].as_concat_text().contains(WORDS), "{:?}", last[0]);
+        }
+
+        // The turn's next call, after a tool: the words again, with no second wait for room.
+        seen.lock().unwrap().clear();
+        let after_a_tool = [turn, tool_text_response("call-1", "done")];
+        assert_eq!(
+            reply_offering(&shim, &after_a_tool, &tools).await,
+            Ok("heard it".into())
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the sound is not asked for again");
+        assert!(seen[0][0].as_concat_text().contains(WORDS));
+        assert_eq!(crate::media_room::testing::times_worded(WORDS), 1);
+    }
+
+    /// Words the client or the wake scan already read are not worth a wait to hear the sound.
+    #[tokio::test]
+    async fn a_recording_with_its_words_in_hand_goes_as_them_without_waiting_for_room() {
+        use crate::held_recordings::{hold_heard, HELD_RECORDING_MIME};
+        const WORDS: &str = "close the garage";
+        let data = crate::media_room::testing::recording_of(WORDS);
+        let held = hold_heard(&data, "audio/wav", Some(WORDS));
+        let turn = Message::user()
+            .with_text("")
+            .with_audio(held, HELD_RECORDING_MIME);
+        let (shim, _session, mut waits, seen) = short_of_room(u32::MAX);
+        let tools = [tool("giap-devices__turn_on")];
+        assert_eq!(
+            reply_offering(&shim, &[turn], &tools).await,
+            Ok("heard it".into())
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "as asked, after making room, then as words");
+        assert!(seen[2][0].as_concat_text().contains(WORDS));
+        assert_eq!(crate::media_room::testing::times_worded(WORDS), 0);
+        let lines: Vec<String> = std::iter::from_fn(|| waits.try_recv().ok())
+            .map(|(_, line)| line)
+            .collect();
+        assert!(!lines.contains(&crate::media_room::STILL_MAKING_ROOM.to_string()));
     }
 
     #[tokio::test]

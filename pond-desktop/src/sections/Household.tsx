@@ -5,6 +5,7 @@ import { Users, RefreshCw, Plus } from "lucide-react";
 import { api } from "../api/PondApiClient";
 import { ApiError } from "../api/types";
 import type { Device, HouseholdProfile, HouseholdRole } from "../api/types";
+import { MemberPicture, MemberPictureButtons } from "../household/MemberPicture";
 import { PageHeader, Section, Row, EmptyState, ErrorBanner, SkeletonList, useDialogFocusTrap } from "../components/shared";
 
 // ─── Role display ───────────────────────────────────────────────
@@ -133,7 +134,10 @@ function RoleModal({ profile, onClose, onSaved }: RoleModalProps) {
       >
         <div>
           <h2 id={titleId} style={modalStyles.title}>
-            {profile.avatar_emoji} {profile.display_name}
+            <span className="household-face household-face--small">
+              <MemberPicture member={profile}>{profile.avatar_emoji}</MemberPicture>
+            </span>{" "}
+            {profile.display_name}
           </h2>
           <p style={modalStyles.sub}>Choose what this person may do in the household.</p>
         </div>
@@ -285,7 +289,10 @@ function DeviceAccessModal({ profile, onClose, onFlash }: DeviceAccessModalProps
       >
         <div>
           <h2 id={titleId} style={modalStyles.title}>
-            {profile.avatar_emoji} {profile.display_name}'s devices
+            <span className="household-face household-face--small">
+              <MemberPicture member={profile}>{profile.avatar_emoji}</MemberPicture>
+            </span>{" "}
+            {profile.display_name}'s devices
           </h2>
           <p style={modalStyles.sub}>Only these devices will answer to {profile.display_name}.</p>
         </div>
@@ -467,6 +474,10 @@ export function Household() {
     showFlash(`${updated.display_name} is now ${ROLE_LABEL[updated.role]}.`, true);
   }
 
+  function setPicture(id: string, picture: string | null) {
+    setProfiles((prev) => prev.map((p) => (p.id === id ? { ...p, picture } : p)));
+  }
+
   function handleCreated(displayName: string) {
     loadProfiles();
     showFlash(`${displayName} added to the household.`, true);
@@ -547,7 +558,9 @@ export function Household() {
                     borderRadius: "var(--radius-card, 14px)",
                   }}
                 >
-                  <span style={{ fontSize: 36, lineHeight: 1 }}>{p.avatar_emoji}</span>
+                  <span className="household-face">
+                    <MemberPicture member={p}>{p.avatar_emoji}</MemberPicture>
+                  </span>
                   <span style={{ fontWeight: 600, fontSize: "var(--text-sm)", color: "var(--color-text)" }}>
                     {p.display_name}
                   </span>
@@ -577,6 +590,7 @@ export function Household() {
                       width: "100%",
                     }}
                   >
+                    <MemberPictureButtons member={p} onChanged={(picture) => setPicture(p.id, picture)} />
                     <Button size="sm" variant="secondary" onPress={() => setEditing(p)}>
                       Edit role
                     </Button>

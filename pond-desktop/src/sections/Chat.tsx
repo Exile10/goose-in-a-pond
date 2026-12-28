@@ -3,6 +3,7 @@ import { WarmupBanner } from "../components/WarmupBanner";
 import { ArrowLeft, ArrowUp, Check, Copy, Loader2, Pencil, PenSquare, PlayCircle, RefreshCw, ThumbsDown, ThumbsUp, Wand2, Wrench, X } from "lucide-react";
 import { api } from "../api/PondApiClient";
 import { useAppState, useAppDispatch } from "../state/useAppContext";
+import { useViewerRestarts, useViewerTurn, viewerTurn } from "../hooks/useViewer";
 import {
   useChatRun,
   getChatRun,
@@ -21,7 +22,8 @@ import { ToolCallChip } from "../components/ToolCallChip";
 import { AskQuestionsCard } from "../components/AskQuestionsCard";
 import { ASK_TOOL } from "../mygoose/questionShape";
 import { KeptResultNote } from "../components/KeptResultNote";
-import { NoteFromLine, ReceiptChips, SuggestionOffer } from "../components/MessageNoteView";
+import { HeardLine, InterruptedLine, NoteFromLine, ReceiptChips, SuggestionOffer, VoiceNoteText } from "../components/MessageNoteView";
+import { askAgainText, typedWithVoiceNote } from "../state/messageNote";
 import { ChatHistory, type OpenOrigin } from "./ChatHistory";
 import { WaitingLine } from "../components/WaitingLine";
 import { ThinkingPlaceholder } from "../components/ThinkingPlaceholder";
@@ -66,6 +68,10 @@ export function Chat() {
 
   // Turn state lives in `state/chatRunStore`: any sidebar press unmounts Chat, and the turn must survive it.
   const run = useChatRun();
+  /** Rises when this browser becomes someone else's: the lists are read again. */
+  const turn = useViewerTurn();
+  /** Rises when that someone may not have what is here. The shell starts every other page over then. */
+  const restarts = useViewerRestarts();
   const { messages, busy, queued, turnSeed, loadingSession } = run;
   const [ideas, setIdeas] = useState<Array<{
     id: string;
@@ -81,7 +87,7 @@ export function Chat() {
       if (active) setIdeas(res.cards ?? []);
     }).catch(() => {});
     return () => { active = false; };
-  }, [state.serverOnline, loadingSession, messages.length]);
+  }, [state.serverOnline, loadingSession, messages.length, turn]);
 
   const startedTasks = useMemo(() => messages.flatMap((m) => m.longTaskIds ?? []), [messages]);
   const startedTaskSet = useMemo(() => new Set(startedTasks), [startedTasks]);
@@ -262,43 +268,69 @@ export function Chat() {
   useEffect(() => {
     const before = lastSessionRef.current;
     lastSessionRef.current = run.sessionId;
-    if (before !== undefined && before !== run.sessionId) leaveResearch();
+    if (before === undefined || before === run.sessionId) return;
+    leaveResearch();
+    // The box holds the name of the conversation that was left.
+    setEditingTitle(false);
   }, [run.sessionId, leaveResearch]);
 
   const refreshSessions = useCallback(() => {
-    api.listSessions().then(setSessions).catch(() => {});
+    const askedFor = viewerTurn();
+    api.listSessions()
+      .then((list) => {
+        if (viewerTurn() === askedFor) setSessions(list);
+      })
+      .catch(() => {});
   }, []);
+
+  // Everything here of the last person's, but not the message being written.
+  const shownFor = useRef(restarts);
+  useEffect(() => {
+    if (shownFor.current === restarts) return;
+    shownFor.current = restarts;
+    setIdeas([]);
+    setSessions([]);
+    setUserName("");
+    setEditingTitle(false);
+    // Undecided again, so the wall waits for this person's list and never says there is none.
+    setView((v) => (v === "history" ? null : v));
+  }, [restarts]);
 
   useEffect(() => {
     if (!state.serverOnline) return;
+    let live = true;
     api.getSettings().then((s) => {
+      if (!live) return;
       setShowTurnStats(s.show_turn_stats ?? false);
       setUserName(s.user_name ?? "");
     }).catch(() => {});
-  }, [state.serverOnline]);
+    return () => { live = false; };
+  }, [state.serverOnline, turn]);
 
   // Opens on the wall, even mid-conversation; an empty pond opens a new chat instead. Only a live or
   // unseen turn overrides it, via `view`'s initialiser and the early return.
   useEffect(() => {
     if (!state.serverOnline || view !== null) return;
+    let live = true;
     api.listSessions()
       .then((list) => {
+        if (!live) return;
         setSessions(list);
         // Unless something opened a screen meanwhile, such as a notification's conversation.
         setView((v) => v ?? (list.length > 0 ? "history" : "thread"));
       })
       .catch((err) => {
         console.warn("Could not list conversations (non-fatal):", err);
-        setView((v) => v ?? "thread");
+        if (live) setView((v) => v ?? "thread");
       });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.serverOnline]);
+    return () => { live = false; };
+  }, [state.serverOnline, view, turn]);
 
   // Fetched whichever screen opened, so "All chats" always has a list behind it.
   useEffect(() => {
     if (!state.serverOnline) return;
     refreshSessions();
-  }, [state.serverOnline, refreshSessions]);
+  }, [state.serverOnline, refreshSessions, turn]);
 
   // Acknowledge a shown turn, or `hasLiveThread` stays true and every visit reopens it.
   useEffect(() => {
@@ -508,7 +540,7 @@ export function Chat() {
 
   const startEditing = useCallback((msg: Message) => {
     setEditingId(msg.id);
-    setEditText(msg.text);
+    setEditText(typedWithVoiceNote(msg.text) ?? msg.text);
   }, []);
 
   const cancelEditing = useCallback(() => {
@@ -523,13 +555,24 @@ export function Chat() {
     void truncateAndResend(msg, trimmed);
   }, [editText, truncateAndResend]);
 
+  const precedingUser = useCallback((agentMsg: Message) => {
+    const idx = messages.findIndex((m) => m.id === agentMsg.id);
+    return idx === -1 ? undefined : [...messages.slice(0, idx)].reverse().find((m) => m.role === "user");
+  }, [messages]);
+
   // Regenerates from the preceding user message, so the old pair is replaced by one fresh pair.
   const refreshResponse = useCallback((agentMsg: Message) => {
-    const idx = messages.findIndex((m) => m.id === agentMsg.id);
-    const precedingUser = idx === -1 ? undefined : [...messages.slice(0, idx)].reverse().find((m) => m.role === "user");
-    if (!precedingUser) return;
-    void truncateAndResend(precedingUser, precedingUser.text);
-  }, [messages, truncateAndResend]);
+    const asked = precedingUser(agentMsg);
+    const text = asked && askAgainText(asked.text, asked.note);
+    if (!asked || text == null) return;
+    void truncateAndResend(asked, text);
+  }, [precedingUser, truncateAndResend]);
+
+  // A voice note without words cannot be asked again: the pond does not keep the recording.
+  const canRefresh = (agentMsg: Message) => {
+    const asked = precedingUser(agentMsg);
+    return !asked || askAgainText(asked.text, asked.note) !== null;
+  };
 
   // Clicking the active thumb clears the vote (`null`). Optimistic; reverted if the PUT fails.
   const setFeedback = useCallback((msg: Message, liked: boolean) => {
@@ -598,11 +641,13 @@ export function Chat() {
     // While `view` is null, the wall's skeleton avoids a flash of new chat before the wall.
     view !== "thread" ? (
       <ChatHistory
+        key={restarts}
         sessions={sessions}
         loading={view === null}
         onOpen={openConversation}
         onNewChat={newConversation}
         onDelete={deleteSession}
+        onLinked={refreshSessions}
       />
     ) : (
     <div
@@ -741,7 +786,7 @@ export function Chat() {
           const hasCards    = (msg.cards?.length ?? 0) > 0;
           const hasThinking = (msg.thinkingBlocks?.length ?? 0) > 0;
           const hasTasks    = (msg.longTaskIds?.length ?? 0) > 0;
-          if (msg.role === "agent" && !hasText && !hasCards && !hasThinking && !hasTasks && !msg.streaming) return null;
+          if (msg.role === "agent" && !hasText && !hasCards && !hasThinking && !hasTasks && !msg.streaming && !msg.note?.interrupted && !msg.note?.receipts?.length) return null;
           return (
             <div key={msg.id} className={`ch-row ${msg.role === "user" ? "ch-row--user" : "ch-row--goose"}`}>
               <div className="ch-bubble-wrap">
@@ -840,6 +885,8 @@ export function Chat() {
                   ) : (
                     msg.role === "agent" && msg.text && !msg.error
                       ? <MarkdownText source={msg.text} />
+                      : msg.role === "user" && typedWithVoiceNote(msg.text) !== null
+                      ? <VoiceNoteText text={msg.text} />
                       : msg.text || (msg.streaming
                       ? msg.waiting && msg.status
                         ? <WaitingLine message={msg.status} />
@@ -850,13 +897,15 @@ export function Chat() {
                   )}
                 </div>
                 {msg.role === "agent" && <ReceiptChips note={msg.note} />}
+                {msg.role === "user" && <HeardLine note={msg.note} />}
+                <InterruptedLine note={msg.note} answered={msg.role === "agent"} />
                 {msg.role === "agent" && !msg.streaming && (
                   <SuggestionOffer localId={msg.id} messageId={msg.backendId} sessionId={run.sessionId} note={msg.note} />
                 )}
-                {/* Copy / edit — user messages only */}
-                {msg.role === "user" && editingId !== msg.id && (
+                {/* Copy / edit — user messages only, and not a voice note with nothing typed */}
+                {msg.role === "user" && editingId !== msg.id && typedWithVoiceNote(msg.text) !== "" && (
                   <div className="ch-bubble__actions" role="group" aria-label="Message actions">
-                    <button type="button" className="ch-bubble__action" title="Copy" onClick={() => copyMessageText(msg.text)}>
+                    <button type="button" className="ch-bubble__action" title="Copy" onClick={() => copyMessageText(typedWithVoiceNote(msg.text) ?? msg.text)}>
                       <Copy size={13} aria-hidden />
                     </button>
                     <button
@@ -876,15 +925,17 @@ export function Chat() {
                     <button type="button" className="ch-bubble__action" title="Copy" onClick={() => copyMessageText(msg.text)}>
                       <Copy size={13} aria-hidden />
                     </button>
-                    <button
-                      type="button"
-                      className="ch-bubble__action"
-                      title="Regenerate response"
-                      disabled={!msg.backendId || busy}
-                      onClick={() => refreshResponse(msg)}
-                    >
-                      <RefreshCw size={13} aria-hidden />
-                    </button>
+                    {canRefresh(msg) && (
+                      <button
+                        type="button"
+                        className="ch-bubble__action"
+                        title="Regenerate response"
+                        disabled={!msg.backendId || busy}
+                        onClick={() => refreshResponse(msg)}
+                      >
+                        <RefreshCw size={13} aria-hidden />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className={`ch-bubble__action${msg.liked === true ? " ch-bubble__action--liked" : ""}`}

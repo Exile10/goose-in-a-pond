@@ -11,12 +11,14 @@ use base64::Engine as _;
 use futures::stream::BoxStream;
 use pond_api::{build_router, AppState};
 use pond_core::models::domain::audio_input::HearingRoom;
+use pond_core::models::domain::message::AudioAttachment;
 use pond_core::models::domain::model_record::{ModelCategory, ModelRecord};
 use pond_core::models::domain::vision_encoder::EncoderState;
 use pond_core::models::ports::agent::{Agent, WarmupPhase};
 use pond_core::models::ports::model_repository::ModelRepository;
 use pond_core::shared::domain::agent::{AgentRequest, AgentResponse, AgentStreamEvent};
 use pond_core::shared::mocks::mock_agent::MockAgent;
+use pond_core::user_data::domain::message_note::{Heard, HeardBy};
 use pond_core::user_data::domain::onboarding::OnboardingStep;
 use pond_core::user_data::mocks::mock_memory::MockMemoryRepository;
 use pond_core::user_data::mocks::mock_profile::MockProfileRepository;
@@ -45,6 +47,8 @@ struct VisionAgent {
     /// `audio_input_state` per model; absent = unknown.
     hearing: Mutex<HashMap<String, EncoderState>>,
     room: Mutex<HearingRoom>,
+    /// The words its model was given in place of a recording, by the recording's base64.
+    worded: Mutex<HashMap<String, Heard>>,
     asked: Mutex<Vec<(String, String)>>,
     prepared: Mutex<Vec<String>>,
     prewarms: AtomicUsize,
@@ -58,6 +62,7 @@ impl Default for VisionAgent {
             table: Mutex::default(),
             hearing: Mutex::default(),
             room: Mutex::new(HearingRoom::Unknown),
+            worded: Mutex::default(),
             asked: Mutex::default(),
             prepared: Mutex::default(),
             prewarms: AtomicUsize::new(0),
@@ -120,6 +125,10 @@ impl Agent for VisionAgent {
 
     fn hearing_room(&self, _provider: &str, _model: &str) -> HearingRoom {
         *self.room.lock().unwrap()
+    }
+
+    fn words_used_for(&self, recording: &AudioAttachment) -> Option<Heard> {
+        self.worded.lock().unwrap().get(&recording.data).cloned()
     }
 
     fn prepare_model(&self, model: &str) {
@@ -1197,7 +1206,7 @@ async fn a_voice_note_with_no_message_reaches_the_engine_and_saves_a_marker() {
     let pond = pond(VisionAgent::hearing(E2B, READY), "local", E2B).await;
     let note = wav(16_000, 1_500);
 
-    let (status, _) = send(
+    let (status, body) = send(
         &pond,
         request(
             "POST",
@@ -1207,6 +1216,11 @@ async fn a_voice_note_with_no_message_reaches_the_engine_and_saves_a_marker() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let frames = String::from_utf8(body).unwrap();
+    assert!(
+        frames.contains(r#""hearing":false"#),
+        "the model heard the sound, so there are no words to look for: {frames}"
+    );
 
     let sent = pond.agent.inner.last_request().unwrap();
     assert_eq!(sent.message, "");
@@ -1220,6 +1234,7 @@ async fn a_voice_note_with_no_message_reaches_the_engine_and_saves_a_marker() {
 
     let saved = pond.sessions.get_messages("heard").await.unwrap();
     assert_eq!(saved[0].message.content, "[Voice note]");
+    assert_eq!(saved[0].note, None);
     assert!(
         pond.sessions
             .list_session_attachments("heard")
@@ -1228,6 +1243,59 @@ async fn a_voice_note_with_no_message_reaches_the_engine_and_saves_a_marker() {
             .is_empty(),
         "the pond never keeps the recording"
     );
+}
+
+/// Sends a wordless note to `route`, whose model is given words in its place, and checks that the
+/// last frame points at the saved message and that the words are in it.
+async fn words_used_for_a_note_are_in_the_message_the_last_frame_names(route: &str) {
+    let agent = VisionAgent::hearing(E2B, READY);
+    let note = wav(16_000, 1_500);
+    let words = Heard {
+        text: "how far is Ndenderu".to_string(),
+        by: HeardBy::Whisper,
+    };
+    agent
+        .worded
+        .lock()
+        .unwrap()
+        .insert(b64(&note), words.clone());
+    let pond = pond(agent, "local", E2B).await;
+
+    let (status, body) = send(
+        &pond,
+        request(
+            "POST",
+            route,
+            Some(voice_turn("worded", &note, "audio/wav")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{route}");
+    let frames = String::from_utf8(body).unwrap();
+    let done = frames
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|frame| frame["done"] == json!(true))
+        .unwrap_or_else(|| panic!("{route} sent no last frame: {frames}"));
+    assert_eq!(done["hearing"], json!(true), "{route}: {done}");
+
+    let saved = pond.sessions.get_messages("worded").await.unwrap();
+    assert_eq!(saved[0].message.content, "[Voice note]", "{route}");
+    assert_eq!(done["user_message_id"], json!(saved[0].id), "{route}");
+    let kept = saved[0].note.clone().and_then(|n| n.heard);
+    assert_eq!(kept, Some(words), "{route}");
+}
+
+#[tokio::test]
+async fn the_chat_route_names_the_message_that_holds_a_notes_words() {
+    words_used_for_a_note_are_in_the_message_the_last_frame_names("/api/v1/chat/stream").await;
+}
+
+#[tokio::test]
+async fn the_agent_route_names_the_message_that_holds_a_notes_words() {
+    words_used_for_a_note_are_in_the_message_the_last_frame_names("/api/v1/agent/chat/stream")
+        .await;
 }
 
 #[tokio::test]

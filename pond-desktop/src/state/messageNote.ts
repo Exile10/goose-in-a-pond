@@ -24,6 +24,25 @@ export function readReceipt(raw: unknown): NoteReceipt | null {
   };
 }
 
+/** What the pond stores as the text of a spoken message nobody wrote down. */
+const WORDLESS = ["[Voice note]", "[spoken]"];
+
+/** What was typed with a spoken message nobody wrote down, "" for nothing; null when it is no such message. */
+export function typedWithVoiceNote(messageText: string): string | null {
+  const lines = messageText.trim().split("\n");
+  return WORDLESS.includes(lines.pop()?.trim() ?? "") ? lines.join("\n").trim() : null;
+}
+
+/** The words that ask for a stored message again: null for a voice note the pond has no words for, whose
+ *  recording it did not keep. */
+export function askAgainText(messageText: string, note: MessageNote | undefined): string | null {
+  const typed = typedWithVoiceNote(messageText);
+  if (typed === null) return messageText;
+  const heard = note?.heard?.text.trim();
+  if (!heard) return null;
+  return typed ? `${typed}\n${heard}` : heard;
+}
+
 /** Defensive: a row's note is stored data, and a malformed one must not break the thread. */
 export function readNote(raw: unknown): MessageNote | undefined {
   if (typeof raw !== "object" || raw === null) return undefined;
@@ -55,7 +74,11 @@ export function readNote(raw: unknown): MessageNote | undefined {
     };
   }
 
-  return note.from || note.receipts || note.suggestion ? note : undefined;
+  const h = n.heard as Record<string, unknown> | undefined;
+  if (h && text(h.text)) note.heard = { text: h.text as string };
+  if (n.interrupted === true) note.interrupted = true;
+
+  return note.from || note.receipts || note.suggestion || note.interrupted || note.heard ? note : undefined;
 }
 
 /** One chip per call: the same receipt arriving twice, as a replayed frame would, shows once. */

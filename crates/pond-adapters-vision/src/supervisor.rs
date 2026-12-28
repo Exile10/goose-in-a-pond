@@ -1,24 +1,29 @@
-//! Keeps one capture pipeline matched to the stored settings: starts it, restarts it when a
-//! capture setting changes or the stream dies, and stops it when vision or camera consent is off.
+//! Keeps a capture pipeline per camera matched to the stored settings: starts it, restarts it
+//! when a capture setting changes or the stream dies, and stops it when vision or camera consent
+//! is off. The main camera (`vision_camera_url`, else one discovered) owns the vision status;
+//! each of `vision_extra_cameras` runs beside it and stops when it leaves the list.
 
+use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use pond_core::shared::ports::event_bus::EventBus;
 use pond_core::user_data::domain::settings::Settings;
 use pond_core::user_data::domain::vision as policy;
 use pond_core::user_data::ports::camera_storage::CameraStorage;
 use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::ports::settings::SettingsRepository;
-use pond_core::user_data::ports::vision::VisionClassifier;
+use pond_core::user_data::ports::vision::{ParcelJudge, VisionClassifier};
 use pond_core::user_data::services::face_recognition_slot::FaceRecognitionSlot;
 
 use crate::annotate::KnownPerson;
 use crate::capture::{OpenFuture, OpenedSource};
 use crate::ffmpeg_source::CaptureConfig;
-use crate::live_feed::{LiveCameraRegistry, SourceKind, VisionState};
+use crate::live_feed::{CapturePath, LiveCameraRegistry, SourceKind, VisionState};
 use crate::motion::MotionConfig;
+use crate::outage::Outage;
 use crate::pipeline::{run_vision_pipeline, VisionPipelineConfig};
 use crate::snapshot::SnapshotConfig;
 
@@ -68,7 +73,11 @@ impl CaptureSpec {
         }
     }
 
-    fn pipeline_config(&self, snapshots: Option<SnapshotConfig>) -> VisionPipelineConfig {
+    fn pipeline_config(
+        &self,
+        snapshots: Option<SnapshotConfig>,
+        parcel_judge: Option<Arc<dyn ParcelJudge>>,
+    ) -> VisionPipelineConfig {
         VisionPipelineConfig {
             camera_id: self.camera_id.clone(),
             motion: MotionConfig {
@@ -78,6 +87,7 @@ impl CaptureSpec {
             },
             min_event_interval: None,
             snapshots,
+            parcel_judge,
         }
     }
 }
@@ -125,6 +135,41 @@ pub fn desired_capture(
         source,
         source_kind,
         camera_id: policy::camera_id(settings),
+        fps: policy::clamp_fps(settings.vision_fps),
+        motion_threshold: policy::clamp_motion_threshold(settings.vision_motion_threshold),
+    })
+}
+
+/// Which camera a supervisor loop keeps running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CameraSlot {
+    /// `vision_camera_url`, else a discovered camera; it alone reports the vision status.
+    Main,
+    /// One of `vision_extra_cameras`, by its id.
+    Extra(String),
+}
+
+/// What the settings ask of extra camera `id`: [`DesiredCapture::NoCamera`] once it has left the
+/// list. Consent and the vision switch govern it as they do the main camera; it shares the main
+/// camera's frame rate and motion sensitivity.
+pub(crate) fn desired_extra_capture(settings: &Settings, id: &str) -> DesiredCapture {
+    if !settings.cameras_enabled {
+        return DesiredCapture::ConsentOff;
+    }
+    if !settings.vision_enabled {
+        return DesiredCapture::VisionOff;
+    }
+    let extras = policy::normalize_extra_cameras(
+        &settings.vision_extra_cameras,
+        &policy::camera_id(settings),
+    );
+    let Some(camera) = extras.into_iter().find(|c| c.id == id) else {
+        return DesiredCapture::NoCamera;
+    };
+    DesiredCapture::Capture(CaptureSpec {
+        source: camera.url,
+        source_kind: SourceKind::Configured,
+        camera_id: camera.id,
         fps: policy::clamp_fps(settings.vision_fps),
         motion_threshold: policy::clamp_motion_threshold(settings.vision_motion_threshold),
     })
@@ -197,17 +242,151 @@ pub fn capture_change(running: &CaptureSpec, desired: &DesiredCapture) -> Option
     }
 }
 
-/// `rtsp://user:pass@host/x` becomes `rtsp://***@host/x`; anything without credentials is kept.
+/// What a stream address's settings may be called and still be shown; any other may be a login.
+const SHOWN_PARAMS: [&str; 8] = [
+    "ch",
+    "channel",
+    "stream",
+    "subtype",
+    "resolution",
+    "width",
+    "height",
+    "fps",
+];
+
+/// Whether `param` may be shown as it is: a stream's own setting, with a value too plain to hold
+/// another one.
+fn is_shown(param: &str) -> bool {
+    param.split_once('=').is_some_and(|(name, value)| {
+        SHOWN_PARAMS.contains(&name.to_ascii_lowercase().as_str())
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    })
+}
+
+/// What `param` holds after its name, or `None` when it has no name: base64 ends in `=` too.
+fn value_of(param: &str) -> Option<(&str, &str)> {
+    param
+        .split_once('=')
+        .filter(|(_, value)| value.chars().any(|c| c != '='))
+}
+
+/// `name=value` with the value hidden, unless it [`is_shown`]; hidden whole when nothing names it.
+fn redact_param(param: &str) -> String {
+    match value_of(param) {
+        _ if param.is_empty() || is_shown(param) => param.to_string(),
+        Some((name, _)) => format!("{name}=***"),
+        None => "***".to_string(),
+    }
+}
+
+/// `source` as its scheme with the slashes after it, however many were typed, and the rest. `None`
+/// for a device or a file, which has no login.
+fn address_parts(source: &str) -> Option<(&str, &str)> {
+    let is_scheme = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    };
+    let slashes = match source.find(":/") {
+        Some(at) if is_scheme(&source[..at]) => at + 1,
+        // Typed without its scheme, which the camera refuses and which is stored all the same.
+        _ if source.starts_with('/') && !source.starts_with("//") => return None,
+        _ => 0,
+    };
+    let rest = source[slashes..].trim_start_matches('/');
+    Some((&source[..source.len() - rest.len()], rest))
+}
+
+/// Where the login at the start of `rest` ends, at its `@`. A login may hold `/`, `?` and `#`
+/// unescaped, so it ends at the last `@` when there could be one at all. What follows a `:` may be
+/// a port or the start of a password, and is taken for the password.
+fn login_ends(rest: &str) -> Option<usize> {
+    let at = rest.rfind('@')?;
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let has_login = authority.contains('@') || (!rest.starts_with('[') && rest[..at].contains(':'));
+    has_login.then_some(at)
+}
+
+/// Whether `source` holds a login that [`redact_source`] hid, so it is no whole address. A
+/// password with stars in it is one.
+pub fn hides_a_login(source: &str) -> bool {
+    source
+        .split(['/', '?', '#', '&', '=', '@', ':'])
+        .any(|part| part == "***")
+}
+
+/// A camera's address without its login: `rtsp://user:pass@host/x` becomes `rtsp://***@host/x`, and
+/// a login among the settings after `?`, or in a part of the path that holds settings, is hidden. An
+/// address with nothing to hide is kept, and one whose login cannot be told from its settings is
+/// hidden whole. A login that is a plain part of the path cannot be told from the stream's name, and
+/// stays.
 pub fn redact_source(source: &str) -> String {
-    let Some((scheme, rest)) = source.split_once("://") else {
+    let Some((scheme, rest)) = address_parts(source) else {
         return source.to_string();
     };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    match authority.rfind('@') {
-        Some(at) => format!("{scheme}://***@{}{tail}", &authority[at + 1..]),
-        None => source.to_string(),
+    let (login, rest) = match login_ends(rest) {
+        // The last `@` may be a setting's own, and what follows it the end of a password.
+        Some(at) if rest[..at].contains('=') => return format!("{scheme}***"),
+        Some(at) => ("***@", &rest[at + 1..]),
+        None => ("", rest),
+    };
+    let query_at = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (path, query) = rest.split_at(query_at);
+    let path: Vec<String> = path
+        .split('/')
+        .map(|part| match part.contains('=') {
+            true => part
+                .split('&')
+                .map(redact_param)
+                .collect::<Vec<_>>()
+                .join("&"),
+            false => part.to_string(),
+        })
+        .collect();
+    let mut shown = format!("{scheme}{login}{}", path.join("/"));
+    if let Some(mark) = query.get(..1) {
+        let params: Vec<String> = query[1..].split('&').map(redact_param).collect();
+        shown.push_str(mark);
+        shown.push_str(&params.join("&"));
     }
+    shown
+}
+
+/// Everything [`redact_source`] hides in `source`, which a tool may repeat in its own words;
+/// longest first, so that hiding one leaves no end of another.
+pub(crate) fn secrets_in(source: &str) -> Vec<String> {
+    let Some((_, rest)) = address_parts(source) else {
+        return Vec::new();
+    };
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    // Where the login ends to a tool that takes its marks as they stand, and where it was meant to.
+    let ends = [authority.rfind('@'), login_ends(rest)];
+    let logins = ends.into_iter().flatten().map(|at| &rest[..at]);
+    // A shorter one would blank out ordinary words in the message.
+    let long_enough = |value: &&str| value.len() >= 3;
+    let (path, query) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    // A part of the path that names nothing is shown.
+    let in_path = path.split(['/', '&']).filter(|part| part.contains('='));
+    let mut secrets: Vec<String> = logins
+        .flat_map(|login| {
+            let password = login.split_once(':').map(|(_, password)| password);
+            [Some(login), password.filter(long_enough)]
+        })
+        .flatten()
+        .chain(
+            in_path
+                .chain(query.split(['?', '#', '&']))
+                .filter(|param| !is_shown(param))
+                .map(|param| value_of(param).map_or(param, |(_, value)| value))
+                .filter(long_enough),
+        )
+        .map(str::to_string)
+        .collect();
+    secrets.retain(|s| !s.is_empty());
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    secrets
 }
 
 pub struct VisionSupervisor {
@@ -219,6 +398,7 @@ pub struct VisionSupervisor {
     face_recognizer: Option<Arc<FaceRecognitionSlot>>,
     profiles: Option<Arc<dyn ProfileRepository>>,
     snapshots: Option<SnapshotConfig>,
+    parcel_judge: Option<Arc<dyn ParcelJudge>>,
     open_source: SourceOpener,
     discover: CameraDiscovery,
     timing: SupervisorTiming,
@@ -246,6 +426,7 @@ impl VisionSupervisor {
             face_recognizer: None,
             profiles: None,
             snapshots: None,
+            parcel_judge: None,
             open_source: Arc::new(|cfg| Box::pin(crate::capture::open_capture(cfg))),
             discover: Arc::new(|| {
                 crate::discovery::default_camera_source().map(|p| p.to_string_lossy().into_owned())
@@ -256,6 +437,12 @@ impl VisionSupervisor {
 
     pub fn with_classifier(mut self, classifier: Option<Arc<dyn VisionClassifier>>) -> Self {
         self.classifier = classifier;
+        self
+    }
+
+    /// The picture model that looks at each parcel candidate before it is announced.
+    pub fn with_parcel_judge(mut self, judge: Arc<dyn ParcelJudge>) -> Self {
+        self.parcel_judge = Some(judge);
         self
     }
 
@@ -291,36 +478,96 @@ impl VisionSupervisor {
         self
     }
 
-    /// Runs for the life of the process.
+    /// Runs for the life of the process: the main camera here, each extra camera in its own task.
     pub async fn run(self) {
         let classifier_available = self.classifier.is_some();
         self.registry
             .update_status(|s| s.classifier_available = classifier_available);
-        let mut backoff = self.timing.backoff_min;
+        let me = Arc::new(self);
+        tokio::spawn(me.clone().keep_extras_running());
+        me.run_slot(CameraSlot::Main).await;
+    }
+
+    /// Starts a loop for each extra camera the settings list that has none; a loop ends itself
+    /// when its camera leaves the list or vision or consent goes off.
+    async fn keep_extras_running(self: Arc<Self>) {
+        let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+        loop {
+            running.retain(|_, task| !task.is_finished());
+            if let Ok(settings) = self.settings.get().await {
+                if settings.cameras_enabled && settings.vision_enabled {
+                    let main = policy::camera_id(&settings);
+                    for camera in
+                        policy::normalize_extra_cameras(&settings.vision_extra_cameras, &main)
+                    {
+                        if running.contains_key(&camera.id) {
+                            continue;
+                        }
+                        let me = self.clone();
+                        let slot = CameraSlot::Extra(camera.id.clone());
+                        running.insert(
+                            camera.id,
+                            tokio::spawn(async move { me.run_slot(slot).await }),
+                        );
+                    }
+                }
+            }
+            self.wait_for_settings().await;
+        }
+    }
+
+    fn desired_for(&self, settings: &Settings, slot: &CameraSlot) -> DesiredCapture {
+        match slot {
+            CameraSlot::Main => desired_capture(settings, || (self.discover)()),
+            CameraSlot::Extra(id) => desired_extra_capture(settings, id),
+        }
+    }
+
+    /// Keeps one camera's pipeline running; returns only for an extra camera that is no longer
+    /// wanted.
+    async fn run_slot(&self, slot: CameraSlot) {
+        let main = slot == CameraSlot::Main;
+        let mut outage = Outage::default();
+        let mut last: Option<CaptureSpec> = None;
 
         loop {
             let Some(settings) = self.read_settings().await else {
                 self.wait_for_settings().await;
                 continue;
             };
-            let desired = desired_capture(&settings, || (self.discover)());
+            let desired = self.desired_for(&settings, &slot);
+            // A change that lands as one try ends and the next begins is seen by neither's watch.
+            let missed = last.as_ref().and_then(|was| capture_change(was, &desired));
+            if let Some(change) = missed {
+                self.log_change(&mut last, change);
+            }
             let spec = match desired {
                 DesiredCapture::Capture(spec) => spec,
                 idle => {
+                    if let CameraSlot::Extra(id) = &slot {
+                        tracing::info!(camera = %id, "vision supervisor stopped an extra camera");
+                        self.registry.clear_camera(id);
+                        return;
+                    }
                     self.mark_idle(&idle, &settings);
-                    backoff = self.timing.backoff_min;
+                    outage = Outage::default();
                     self.wait_for_settings().await;
                     continue;
                 }
             };
 
-            self.mark_starting(&spec);
-            let shown = redact_source(&spec.source);
+            // What was lost is no longer what is asked for, so a new wrong address is said too.
+            if last.as_ref() != Some(&spec) {
+                outage = Outage::default();
+                last = Some(spec.clone());
+            }
+            if main {
+                self.mark_starting(&spec);
+            }
             let opened = tokio::select! {
                 opened = (self.open_source)(spec.capture_config()) => opened,
-                change = self.watch_for_change(&spec) => {
-                    self.log_change(&spec, change);
-                    backoff = self.timing.backoff_min;
+                change = self.watch_for_change(&spec, &slot) => {
+                    self.log_change(&mut last, change);
                     continue;
                 }
             };
@@ -331,18 +578,21 @@ impl VisionSupervisor {
                 Ok(opened) => opened,
                 Err(e) => {
                     let error = format!("{e:#}");
-                    tracing::warn!(camera = %spec.camera_id, source = %shown, %error, retry_in = ?backoff, "camera unavailable; retrying");
-                    self.mark_reconnecting(error);
-                    match self.wait_out(backoff, &spec).await {
-                        Some(change) => self.log_change(&spec, change),
-                        None => backoff = (backoff * 2).min(self.timing.backoff_max),
+                    self.log_failure(&spec, &error, &mut outage);
+                    if main {
+                        self.mark_reconnecting(error);
                     }
+                    self.wait_out(&mut last, &spec, &slot, &outage).await;
                     continue;
                 }
             };
 
-            self.registry.update_status(|s| s.capture = Some(capture));
-            tracing::info!(camera = %spec.camera_id, source = %shown, fps = spec.fps, capture = capture.as_str(), "vision supervisor started the camera pipeline");
+            if main {
+                self.registry.update_status(|s| s.capture = Some(capture));
+            }
+            if !outage.is_on() {
+                tracing::info!(camera = %spec.camera_id, source = %redact_source(&spec.source), fps = spec.fps, capture = capture.as_str(), "vision supervisor started the camera pipeline");
+            }
             let started = Utc::now();
             let outcome = tokio::select! {
                 ended = run_vision_pipeline(
@@ -352,42 +602,38 @@ impl VisionSupervisor {
                     self.storage.clone(),
                     self.bus.clone(),
                     &self.registry,
-                    spec.pipeline_config(self.snapshots.clone()),
+                    spec.pipeline_config(self.snapshots.clone(), self.parcel_judge.clone()),
                 ) => RunOutcome::Ended(ended),
-                change = self.watch_for_change(&spec) => RunOutcome::Changed(change),
+                change = self.watch_for_change(&spec, &slot) => RunOutcome::Changed(change),
+                never = self.watch_for_return(&spec, started, capture, &mut outage) => match never {},
             };
             // The next open of the same camera would find it still held.
             source.close().await;
-            self.registry.update_status(|s| s.capture = None);
+            if main {
+                self.registry.update_status(|s| s.capture = None);
+            }
 
             match outcome {
                 RunOutcome::Changed(change) => {
-                    self.log_change(&spec, change);
-                    if change.restarts() {
+                    self.log_change(&mut last, change);
+                    if main && change.restarts() {
                         self.registry.update_status(|s| s.restarts += 1);
                     }
-                    backoff = self.timing.backoff_min;
                 }
                 RunOutcome::Ended(ended) => {
-                    let produced = self
-                        .registry
-                        .last_frame_at(&spec.camera_id)
-                        .is_some_and(|at| at >= started);
-                    if produced {
-                        backoff = self.timing.backoff_min;
+                    if self.delivered_since(&spec, started) {
+                        log_return(&spec, capture, &mut outage);
                     }
                     let error = match ended {
                         Ok(()) => "camera stream ended".to_string(),
                         Err(e) => format!("{e:#}"),
                     };
-                    tracing::warn!(camera = %spec.camera_id, source = %shown, %error, retry_in = ?backoff, "camera stream stopped; vision supervisor will reconnect");
-                    self.mark_reconnecting(error);
-                    self.registry.update_status(|s| s.restarts += 1);
-                    match self.wait_out(backoff, &spec).await {
-                        Some(change) => self.log_change(&spec, change),
-                        None if !produced => backoff = (backoff * 2).min(self.timing.backoff_max),
-                        None => {}
+                    self.log_failure(&spec, &error, &mut outage);
+                    if main {
+                        self.mark_reconnecting(error);
+                        self.registry.update_status(|s| s.restarts += 1);
                     }
+                    self.wait_out(&mut last, &spec, &slot, &outage).await;
                 }
             }
         }
@@ -440,28 +686,77 @@ impl VisionSupervisor {
     }
 
     /// Returns the first settings change that affects `running`; never returns otherwise.
-    async fn watch_for_change(&self, running: &CaptureSpec) -> CaptureChange {
+    async fn watch_for_change(&self, running: &CaptureSpec, slot: &CameraSlot) -> CaptureChange {
         loop {
             self.wait_for_settings().await;
             let Some(settings) = self.read_settings().await else {
                 continue;
             };
-            let desired = desired_capture(&settings, || (self.discover)());
+            let desired = self.desired_for(&settings, slot);
             if let Some(change) = capture_change(running, &desired) {
                 return change;
             }
         }
     }
 
-    /// Sleeps `backoff`, cut short by a settings change that affects `spec`.
-    async fn wait_out(&self, backoff: Duration, spec: &CaptureSpec) -> Option<CaptureChange> {
-        tokio::select! {
-            _ = tokio::time::sleep(backoff) => None,
-            change = self.watch_for_change(spec) => Some(change),
+    /// Whether a picture from `spec`'s camera has arrived since `started`.
+    fn delivered_since(&self, spec: &CaptureSpec, started: DateTime<Utc>) -> bool {
+        self.registry
+            .last_frame_at(&spec.camera_id)
+            .is_some_and(|at| at >= started)
+    }
+
+    /// Ends `outage` once the pipeline begun at `started` has a picture; runs beside it.
+    async fn watch_for_return(
+        &self,
+        spec: &CaptureSpec,
+        started: DateTime<Utc>,
+        capture: CapturePath,
+        outage: &mut Outage,
+    ) -> Infallible {
+        while !self.delivered_since(spec, started) {
+            tokio::time::sleep(self.timing.poll).await;
+        }
+        log_return(spec, capture, outage);
+        std::future::pending().await
+    }
+
+    /// Counts a failed try and warns when its reason is new to the outage; a try that fails as
+    /// the last one did is no news.
+    fn log_failure(&self, spec: &CaptureSpec, error: &str, outage: &mut Outage) {
+        let new = outage.failed(error);
+        let source = redact_source(&spec.source);
+        let retry_in = self.retry_in(outage);
+        if new {
+            tracing::warn!(camera = %spec.camera_id, %source, %error, "camera lost; trying again until it is back");
+        } else {
+            tracing::debug!(camera = %spec.camera_id, %source, %error, ?retry_in, "camera still lost");
         }
     }
 
-    fn log_change(&self, spec: &CaptureSpec, change: CaptureChange) {
+    fn retry_in(&self, outage: &Outage) -> Duration {
+        outage.wait(self.timing.backoff_min, self.timing.backoff_max)
+    }
+
+    /// Waits before the next try, cut short by a settings change that affects `spec`.
+    async fn wait_out(
+        &self,
+        last: &mut Option<CaptureSpec>,
+        spec: &CaptureSpec,
+        slot: &CameraSlot,
+        outage: &Outage,
+    ) {
+        tokio::select! {
+            _ = tokio::time::sleep(self.retry_in(outage)) => {}
+            change = self.watch_for_change(spec, slot) => self.log_change(last, change),
+        }
+    }
+
+    /// Says once why what was `last` asked for stopped, and forgets it.
+    fn log_change(&self, last: &mut Option<CaptureSpec>, change: CaptureChange) {
+        let Some(spec) = last.take() else {
+            return;
+        };
         if change.clears_feed() {
             self.registry.clear_camera(&spec.camera_id);
         }
@@ -511,10 +806,16 @@ impl VisionSupervisor {
     }
 }
 
+/// Ends `outage`, with one line when there was one.
+fn log_return(spec: &CaptureSpec, capture: CapturePath, outage: &mut Outage) {
+    if let Some(back) = outage.over() {
+        tracing::info!(camera = %spec.camera_id, capture = capture.as_str(), gone_secs = back.gone_secs, failed_tries = back.failures, "camera is back");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::live_feed::CapturePath;
     use async_trait::async_trait;
     use pond_core::shared::services::in_process_event_bus::InProcessEventBus;
     use pond_core::user_data::domain::vision::{CapturedFrame, Frame};
@@ -689,6 +990,66 @@ mod tests {
             "an @ in the path is not a credential"
         );
         assert_eq!(redact_source("/dev/video0"), "/dev/video0");
+        for (address, shown) in [
+            // Marks a login should have escaped.
+            ("rtsp://ann:a/b?c#d@cam/live", "rtsp://***@cam/live"),
+            ("rtsp://ann:a@b/c@cam/live", "rtsp://***@cam/live"),
+            // Logins carried as settings.
+            (
+                "http://cam:80/video.cgi?usr=amina&pwd=duck&channel=2",
+                "http://cam:80/video.cgi?usr=***&pwd=***&channel=2",
+            ),
+            ("http://cam/snap?duck", "http://cam/snap?***"),
+            (
+                "rtsp://cam:554/user=amina&password=duck&channel=1&stream=0.sdp",
+                "rtsp://cam:554/user=***&password=***&channel=1&stream=0.sdp",
+            ),
+            (
+                "rtsp://cam/user=amina_password=duck_channel=1",
+                "rtsp://cam/user=***",
+            ),
+            ("rtsp://cam:554/h264/ch1", "rtsp://cam:554/h264/ch1"),
+            // An @ that ends no login.
+            ("rtsp://[fe80::1]/live@1", "rtsp://[fe80::1]/live@1"),
+            // A port, or a password that starts with digits.
+            ("rtsp://cam:554/live@1", "rtsp://***@1"),
+            ("rtsp://ann:123/duck@cam/live", "rtsp://***@cam/live"),
+            ("rtsp://ann/b:duck@cam/live", "rtsp://***@cam/live"),
+            ("rtsp://ann:123#duck@cam/live", "rtsp://***@cam/live"),
+            // Too few slashes, too many, and no scheme before them.
+            ("rtsp:/ann:duck@cam/live", "rtsp:/***@cam/live"),
+            ("rtsp:///ann:duck@cam/live", "rtsp:///***@cam/live"),
+            ("//ann:duck@cam/live", "//***@cam/live"),
+            (
+                "cam/live?pwd=duck&from=rtsp://x",
+                "cam/live?pwd=***&from=***",
+            ),
+            // A login in base64.
+            ("http://cam/snap?YW5uOmR1Y2s=", "http://cam/snap?***"),
+            (
+                "http://cam:80/video.cgi?usr=ann&pwd=duck@pond",
+                "http://***",
+            ),
+            ("rtsp://ann:duck@cam/x?password=duck@pond", "rtsp://***"),
+            // A setting that is shown, with a login joined to it.
+            (
+                "rtsp://cam/channel=1_password=duck",
+                "rtsp://cam/channel=***",
+            ),
+            (
+                "http://cam/v?channel=1;pwd=duck",
+                "http://cam/v?channel=***",
+            ),
+            ("http://cam/v?ch=1#pwd=duck", "http://cam/v?ch=***"),
+            // Typed without its scheme.
+            ("ann:duck@cam:554/live", "***@cam:554/live"),
+        ] {
+            assert_eq!(redact_source(address), shown);
+            assert_eq!(hides_a_login(shown), address != shown, "{shown}");
+            for secret in secrets_in(address) {
+                assert!(!shown.contains(&secret), "{secret} in {shown}");
+            }
+        }
     }
 
     /// A source that yields a frame every few milliseconds until dropped.
@@ -728,6 +1089,90 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("timed out waiting for: {what}");
+    }
+
+    fn with_gate(settings: Settings, url: &str) -> Settings {
+        Settings {
+            vision_extra_cameras: vec![policy::CameraSource {
+                id: "gate".into(),
+                url: url.into(),
+                audio_url: String::new(),
+                listen_for_deliveries: false,
+            }],
+            ..settings
+        }
+    }
+
+    #[test]
+    fn an_extra_camera_obeys_consent_and_goes_when_it_leaves_the_list() {
+        match desired_extra_capture(&with_gate(enabled(), "/dev/video2"), "gate") {
+            DesiredCapture::Capture(spec) => {
+                assert_eq!(spec.camera_id, "gate");
+                assert_eq!(spec.source, "/dev/video2");
+                assert_eq!(spec.source_kind, SourceKind::Configured);
+            }
+            other => panic!("expected a capture, got {other:?}"),
+        }
+        let off = Settings {
+            cameras_enabled: false,
+            ..with_gate(enabled(), "/dev/video2")
+        };
+        assert_eq!(
+            desired_extra_capture(&off, "gate"),
+            DesiredCapture::ConsentOff
+        );
+        assert_eq!(
+            desired_extra_capture(&enabled(), "gate"),
+            DesiredCapture::NoCamera
+        );
+    }
+
+    #[tokio::test]
+    async fn extra_cameras_run_beside_the_main_one_and_stop_when_removed() {
+        let settings = Arc::new(MockSettingsRepository::new());
+        settings
+            .update(&with_gate(enabled(), "/dev/video2"))
+            .await
+            .unwrap();
+        let registry = LiveCameraRegistry::new();
+        let sources = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = sources.clone();
+        let supervisor = VisionSupervisor::new(
+            settings.clone(),
+            Arc::new(MockCameraStorage::new()),
+            Arc::new(InProcessEventBus::new()),
+            registry.clone(),
+        )
+        .with_timing(fast())
+        .with_discovery(Arc::new(|| None))
+        .with_source_opener(Arc::new(move |cfg| {
+            seen.lock().unwrap().push(cfg.input.clone());
+            open_as(EndlessSource, CapturePath::Software)
+        }));
+        let task = tokio::spawn(supervisor.run());
+
+        wait_until("both live", || {
+            registry.is_live("porch") && registry.is_live("gate")
+        })
+        .await;
+        assert_eq!(
+            registry.status().camera_id.as_deref(),
+            Some("porch"),
+            "the main camera keeps the status"
+        );
+
+        settings.update(&enabled()).await.unwrap();
+        wait_until("gate gone", || !registry.is_live("gate")).await;
+        assert!(registry.is_live("porch"));
+        assert!(sources.lock().unwrap().contains(&"/dev/video2".to_string()));
+
+        // Back on the list, it starts again.
+        settings
+            .update(&with_gate(enabled(), "/dev/video2"))
+            .await
+            .unwrap();
+        wait_until("gate back", || registry.is_live("gate")).await;
+        task.abort();
     }
 
     #[tokio::test]

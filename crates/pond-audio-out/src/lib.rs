@@ -15,7 +15,9 @@ pub mod tap;
 pub use announce::Announcer;
 pub use bus::{bus, AudioBus, BusState, Claim, Floor, TurnFloor};
 pub use route::{output_device, set_output_device};
-pub use tap::{set_playback_tap, set_spoken_tap, spoken_tap, PlaybackTap, SpokenTap};
+pub use tap::{
+    report_spoken, set_playback_tap, set_spoken_tap, spoken_tap, PlaybackTap, SpokenTap,
+};
 
 const TONE_RATE: u32 = 22_050;
 /// One breath of the tone: a soft chime, then silence, then repeat.

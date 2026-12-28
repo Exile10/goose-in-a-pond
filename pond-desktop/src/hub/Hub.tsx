@@ -3,6 +3,7 @@ import type { ComponentType } from "react";
 import { HubDrawer, type DrawerNav } from "./HubDrawer";
 import { ShellBar } from "./ShellBar";
 import { useAppState, useAppDispatch } from "../state/useAppContext";
+import { useViewerRestarts } from "../hooks/useViewer";
 import type { GuiSection } from "../desktopState";
 import type { ScheduleRunNotification } from "../api/types";
 import { HomeView } from "./views/Home";
@@ -74,6 +75,19 @@ const SECTION_FOR_HUB_ROUTE: Record<string, GuiSection> = {
   logs:          "logs",
 };
 
+/**
+ * Sections a notice opens in the classic shell, since the hub's screen of that name does not hold
+ * what the notice is about: its routines are recipes, its logs the server's, its settings have no
+ * remote access, its chat does not open a named conversation, and its extensions have no sign-in.
+ */
+const CLASSIC_FOR_NOTICES: ReadonlySet<GuiSection> = new Set([
+  "schedules",
+  "logs",
+  "settings",
+  "chat",
+  "extensions",
+]);
+
 // ─── Detail screen registry ───────────────────────────────────
 type DetailComponent = ComponentType<{ go: (r: string) => void }>;
 
@@ -121,6 +135,7 @@ function writeStoredRoute(route: string): void {
 export function Hub() {
   const [route, setRoute] = useState<string>(readStoredRoute);
   const [menuOpen, setMenuOpen] = useState(false);
+  const restarts = useViewerRestarts();
   const appState = useAppState();
   const dispatch = useAppDispatch();
 
@@ -156,6 +171,10 @@ export function Hub() {
   /** A notification's call to action, keeping the run "View on Canvas" needs. */
   function openFromNotification(section: string, run?: ScheduleRunNotification) {
     if (run) dispatch({ type: "SET_DEBRIEF_CONTEXT", payload: { type: "debrief", run } });
+    if (CLASSIC_FOR_NOTICES.has(section as GuiSection)) {
+      dispatch({ type: "SET_SECTION", payload: section as GuiSection });
+      return;
+    }
     goToSection(section as GuiSection);
   }
 
@@ -170,7 +189,7 @@ export function Hub() {
     if (route === "routines")      return <RoutinesView />;
     if (route === "agents")        return <AgentsView go={go} />;
     if (route === "settings")      return <SettingsHubView go={go} />;
-    if (route === "notifications") return <NotificationsView go={openFromNotification} />;
+    if (route === "notifications") return <NotificationsView go={openFromNotification} variant="hub" />;
 
     // Settings sub-routes
     if (SETTINGS_ROUTE_IDS.includes(route as SettingsRowId)) {
@@ -188,7 +207,8 @@ export function Hub() {
         onBell={() => go("notifications")}
         unread={centreUnreadCount(appState.scheduleRuns, appState.householdNotices)}
       />
-      <main className="ghub__main" key={route}>
+      {/* Starts over as GuiMode's pages do; Chat clears its own. */}
+      <main className="ghub__main" key={route === "chat" ? route : `${route} ${restarts}`}>
         {renderView()}
       </main>
       <HubDrawer
@@ -197,7 +217,7 @@ export function Hub() {
         active={drawerActive}
         onNavigate={navigate}
       />
-      <HubOverlay />
+      <HubOverlay key={restarts} />
     </div>
   );
 }

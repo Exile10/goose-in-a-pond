@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { EngineJobSummary } from "../api/types";
+import { useViewerTurn, viewerTurn } from "../hooks/useViewer";
 import { isNotServed, isUnknownCaller } from "./problems";
 
 export type Loaded<T> =
@@ -37,6 +38,7 @@ export function useLoaded<T>(load: () => Promise<T>, pollMs: (value: T) => numbe
   const refused = useContext(RefusalContext);
   const [state, setState] = useState<Loaded<T>>({ status: "loading" });
   const [round, setRound] = useState(0);
+  const turn = useViewerTurn();
   // Held in refs so a caller's inline closures do not restart the load every render.
   const loadRef = useRef(load);
   loadRef.current = load;
@@ -65,14 +67,21 @@ export function useLoaded<T>(load: () => Promise<T>, pollMs: (value: T) => numbe
       live = false;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [round, refused]);
+  }, [round, refused, turn]);
 
   const reload = useCallback(() => setRound((n) => n + 1), []);
   const retry = useCallback(() => {
     setState({ status: "loading" });
     setRound((n) => n + 1);
   }, []);
-  const replace = useCallback((value: T) => setState({ status: "ready", value }), []);
+  const replace = useCallback(
+    (value: T) => {
+      // Made from what the viewer before was shown: ask again instead.
+      if (viewerTurn() !== turn) setRound((n) => n + 1);
+      else setState({ status: "ready", value });
+    },
+    [turn],
+  );
 
   return { state, reload, retry, replace };
 }

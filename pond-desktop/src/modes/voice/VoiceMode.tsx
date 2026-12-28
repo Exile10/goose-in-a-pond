@@ -10,7 +10,8 @@ import { TranscriptFeed } from "../../components/TranscriptFeed";
 import { VoiceSwitcher } from "../../components/VoiceSwitcher";
 import { useAppState, useAppDispatch } from "../../state/useAppContext";
 import { useVoicePipeline } from "./useVoicePipeline";
-import { useVoiceSession } from "./useVoiceSession";
+import { leaveVoiceSession, useVoiceSession } from "./useVoiceSession";
+import { viewerRestarts } from "../../hooks/useViewer";
 import { isDesktopShell } from "../../shell";
 
 // ── CountdownRing (inline SVG) ─────────────────────────────
@@ -108,6 +109,7 @@ function VoiceModeChildProcess() {
   }, [state.sessionId, turnCount]);
 
   useEffect(() => {
+    const begunFor = viewerRestarts();
     if (pendingStopRef.current !== null) {
       // Remounted before the deferred stop fired: keep the running session.
       clearTimeout(pendingStopRef.current);
@@ -117,6 +119,11 @@ function VoiceModeChildProcess() {
     }
 
     return () => {
+      if (viewerRestarts() !== begunFor) {
+        // Not deferred: it would stop the session that starts now for the next viewer.
+        leaveVoiceSession();
+        return;
+      }
       pendingStopRef.current = setTimeout(() => {
         pendingStopRef.current = null;
         session.stopSession();

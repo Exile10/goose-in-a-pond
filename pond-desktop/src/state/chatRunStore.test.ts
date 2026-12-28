@@ -257,6 +257,26 @@ describe("a turn waiting on its questions", () => {
     await held.end();
   });
 
+  it.each(["found open", "found closed", "not found out"])("queues nothing once a new chat was started, with the questions %s", async (how) => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const held = deferredStream();
+    vi.mocked(api.chatStream).mockReturnValueOnce(held.gen as never);
+    let settle: () => void = () => {};
+    vi.mocked(api.listQuestionBatches).mockReturnValue(new Promise((resolve, reject) => {
+      settle = () => (how === "not found out" ? reject(new Error("offline")) : resolve((how === "found open" ? OPEN : []) as never));
+    }));
+    sendTurn({ text: "plan a trip" });
+    await held.push({ type: "run_started", run_id: "r-1", session_id: "s-1", epoch: "e" } as ChatEvent);
+    await held.push(ASK);
+    sendTurn({ text: "my clinic is on Monday" });
+    resetConversation();
+    settle();
+    await flush();
+    expect(getChatRun().queued).toEqual([]);
+    expect(api.chatStream).toHaveBeenCalledTimes(1);
+    await held.end();
+  });
+
   it("drops the bubbles of a send the pond read as an answer", async () => {
     vi.mocked(api.chatStream).mockReturnValue(
       stream([
@@ -568,6 +588,45 @@ describe("a refused turn", () => {
     expect(run.messages[1].error).toBe(true);
     expect(run.completedTurns).toBe(1);
     expect(takeRefusedDraft()).toBeNull();
+  });
+});
+
+/** The pond answers a conversation this screen may not read as it answers a deleted one. */
+describe("a conversation the pond says is not there", () => {
+  const missing = () => new ApiError(404, "Session not found: s-theirs");
+
+  it.each([
+    ["opened from the wall", openSession],
+    ["followed from a link", followExternalSession],
+  ])("is let go and explained when %s", async (_how, open) => {
+    const b = bridge();
+    setChatRunBridge(b);
+    vi.mocked(api.getSessionMessages).mockRejectedValue(missing());
+    await open("s-theirs");
+
+    const run = getChatRun();
+    expect(run.sessionId).toBeUndefined();
+    // Voice mode sends its turns with the app's own copy of the id.
+    expect(b.onSessionId).toHaveBeenLastCalledWith(null);
+    expect(run.messages).toHaveLength(1);
+    expect(run.messages[0]).toMatchObject({ role: "agent", error: true });
+    expect(run.messages[0].text).toContain("isn't available on this screen");
+  });
+
+  it("hands the message back and starts afresh when it refuses a turn", async () => {
+    vi.mocked(api.getSessionMessages).mockResolvedValue([
+      { id: "m1", session_id: "s-theirs", role: "user", content: "kept", created_at: "" },
+    ] as never);
+    await openSession("s-theirs");
+    vi.mocked(api.chatStream).mockReturnValue(rejectedStream(missing()) as never);
+    sendTurn({ text: "and now?", attachments: [] });
+    await flush();
+
+    expect(getChatRun().messages).toEqual([]);
+    expect(getChatRun().sessionId).toBeUndefined();
+    const draft = takeRefusedDraft();
+    expect(draft?.text).toBe("and now?");
+    expect(draft?.message).toContain("starts a new one");
   });
 });
 

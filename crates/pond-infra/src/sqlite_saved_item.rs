@@ -9,6 +9,8 @@ use sqlx::{Pool, Row, Sqlite};
 use pond_core::shared::domain::saved_item::{collection_name, SavedFields, SavedItem};
 use pond_core::shared::ports::saved_item::{SavedEdit, SavedItemRepository};
 
+use crate::notice_reach::is_a_guest;
+
 pub struct SqliteSavedItemRepository {
     pool: Pool<Sqlite>,
 }
@@ -22,8 +24,15 @@ impl SqliteSavedItemRepository {
 const COLUMNS: &str = "id, profile_id, kind, title, fields, body, collection, shared, sources, \
      session_id, created_at, updated_at";
 
-/// Rows a member can see: their own, and the household's shared ones.
-const VISIBLE: &str = "(profile_id = ? OR shared = 1)";
+/// Rows the member bound next can see: their own, and unless they are a guest, as recall has it
+/// (`sqlite_vector_index.rs`), what members shared with the household.
+fn visible() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM (SELECT ? AS id) me \
+         WHERE saved_items.profile_id = me.id OR (saved_items.shared = 1 AND NOT {}))",
+        is_a_guest("", "me.id")
+    )
+}
 
 fn time(raw: &str) -> Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw)
@@ -62,8 +71,9 @@ impl SqliteSavedItemRepository {
     /// The member's spelling of a collection they already have, so "cars" joins "Cars".
     async fn existing_collection(&self, member: &str, name: &str) -> Result<String> {
         let found: Option<(String,)> = sqlx::query_as(&format!(
-            "SELECT collection FROM saved_items WHERE {VISIBLE} AND collection = ? COLLATE NOCASE \
-             ORDER BY created_at LIMIT 1"
+            "SELECT collection FROM saved_items WHERE {} AND collection = ? COLLATE NOCASE \
+             ORDER BY created_at LIMIT 1",
+            visible()
         ))
         .bind(member)
         .bind(name)
@@ -108,13 +118,25 @@ impl SavedItemRepository for SqliteSavedItemRepository {
         row.as_ref().map(item_of).transpose()
     }
 
+    async fn get_visible(&self, member: &str, id: &str) -> Result<Option<SavedItem>> {
+        let row = sqlx::query(&format!(
+            "SELECT {COLUMNS} FROM saved_items WHERE {} AND id = ?",
+            visible()
+        ))
+        .bind(member)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(item_of).transpose()
+    }
+
     async fn list_visible(
         &self,
         member: &str,
         collection: Option<&str>,
         kind: Option<&str>,
     ) -> Result<Vec<SavedItem>> {
-        let mut sql = format!("SELECT {COLUMNS} FROM saved_items WHERE {VISIBLE}");
+        let mut sql = format!("SELECT {COLUMNS} FROM saved_items WHERE {}", visible());
         if collection.is_some() {
             sql.push_str(" AND collection = ? COLLATE NOCASE");
         }
@@ -135,7 +157,7 @@ impl SavedItemRepository for SqliteSavedItemRepository {
 
     async fn search(&self, member: &str, query: &str, limit: usize) -> Result<Vec<SavedItem>> {
         let words: Vec<&str> = query.split_whitespace().take(8).collect();
-        let mut sql = format!("SELECT {COLUMNS} FROM saved_items WHERE {VISIBLE}");
+        let mut sql = format!("SELECT {COLUMNS} FROM saved_items WHERE {}", visible());
         for _ in &words {
             sql.push_str(
                 " AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\' \
@@ -166,9 +188,10 @@ impl SavedItemRepository for SqliteSavedItemRepository {
 
     async fn collections(&self, member: &str) -> Result<Vec<(String, usize)>> {
         let rows: Vec<(String, i64)> = sqlx::query_as(&format!(
-            "SELECT MIN(collection), COUNT(*) FROM saved_items WHERE {VISIBLE} \
+            "SELECT MIN(collection), COUNT(*) FROM saved_items WHERE {} \
              AND collection IS NOT NULL GROUP BY collection COLLATE NOCASE \
-             ORDER BY MIN(collection) COLLATE NOCASE"
+             ORDER BY MIN(collection) COLLATE NOCASE",
+            visible()
         ))
         .bind(member)
         .fetch_all(&self.pool)
@@ -322,6 +345,38 @@ mod tests {
         assert_eq!(got.fields.kind(), "recipe");
         assert!(!repo.delete("amina", "b1").await.unwrap());
         assert!(repo.delete("baraka", "b1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_guest_sees_their_own_cards_and_none_a_member_shared() {
+        let (repo, _tmp) = repo().await;
+        repo.create(&card("a1", "amina", "Pilau", Some("Dinners"), "gate code"))
+            .await
+            .unwrap();
+        repo.create(&card("b1", "baraka", "Chapati", Some("Breads"), "soft"))
+            .await
+            .unwrap();
+        let shared = SavedEdit {
+            shared: Some(true),
+            ..Default::default()
+        };
+        assert!(repo.edit("amina", "a1", &shared).await.unwrap());
+
+        for (role, reads) in [("member", true), ("guest", false), ("member", true)] {
+            crate::notice_reach::fixtures::set_role(&repo.pool, "baraka", role).await;
+            let seen = repo.list_visible("baraka", None, None).await.unwrap();
+            assert_eq!(seen.iter().any(|c| c.id == "a1"), reads, "{role}");
+            assert!(seen.iter().any(|c| c.id == "b1"), "{role}");
+            let named = repo.collections("baraka").await.unwrap();
+            assert_eq!(named.iter().any(|(c, _)| c == "Dinners"), reads, "{role}");
+            assert!(named.iter().any(|(c, _)| c == "Breads"), "{role}");
+            let found = repo.search("baraka", "gate", 5).await.unwrap();
+            assert_eq!(!found.is_empty(), reads, "{role}");
+            let one = repo.get_visible("baraka", "a1").await.unwrap();
+            assert_eq!(one.is_some(), reads, "{role}");
+            assert!(repo.get_visible("baraka", "b1").await.unwrap().is_some());
+        }
+        assert!(repo.get_visible("amina", "b1").await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -1,7 +1,11 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from "vitest";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SuggestionQueue } from "./SuggestionQueue";
 import { api } from "../../api/PondApiClient";
+import { __resetViewerForTests, readViewer } from "../../hooks/useViewer";
 import type { Proposal, Suggestion } from "../../api/types";
 
 vi.mock("../../api/PondApiClient", () => ({
@@ -9,6 +13,7 @@ vi.mock("../../api/PondApiClient", () => ({
     listProposals: vi.fn(),
     decideProposal: vi.fn(),
     listSuggestions: vi.fn(),
+    deviceSelf: vi.fn(),
   },
 }));
 
@@ -25,6 +30,13 @@ function proposal(summary: string): Proposal {
     proposed_action: { type: "agent_prompt", prompt: summary },
     trigger: { kind: "sensor", source_id: "s1", signal: "idle", observed_at: "2026-09-15T07:59:00Z" },
   };
+}
+
+/** The pond first says who is looking, so all is read again. */
+async function learnWho() {
+  vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "member" });
+  await act(readViewer);
+  await act(async () => {});
 }
 
 const QUEUE = ["AAA", "BBB", "CCC", "DDD"].map(proposal);
@@ -301,5 +313,175 @@ describe("SuggestionQueue offers", () => {
 
     await waitFor(() => expect(vi.mocked(api.listSuggestions)).toHaveBeenCalled());
     expect(document.querySelector(".sq__error")).toBeNull();
+  });
+});
+
+describe("a suggestion a notice asked for", () => {
+  it("is the one open", async () => {
+    render(<SuggestionQueue sessionId="s-1" askedId="p-CCC" />);
+    await screen.findByRole("heading", { name: "CCC" });
+    expect(openCard()).toBe("CCC");
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("is said to be gone once answered or lapsed", async () => {
+    render(<SuggestionQueue sessionId="s-1" askedId="p-old" />);
+    expect((await screen.findByRole("status")).textContent).toContain("no longer waiting");
+    expect(openCard()).toBe("AAA");
+  });
+
+  /** What holds Home's column open on a wide window, from the rule that closes it. */
+  const HOLDS_OPEN = /\.dash__aside:not\(:has\(([^)]*)\)\)/.exec(
+    readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../views/dashboard-grid.css"), "utf8"),
+  )![1];
+
+  it("is said to be gone in a column kept open for it when nothing else waits", async () => {
+    vi.mocked(api.listProposals).mockResolvedValue({ proposals: [], profile_id: null });
+    render(<SuggestionQueue sessionId="s-1" askedId="p-old" />);
+    const said = await screen.findByText(/no longer waiting/);
+    expect(said.matches(HOLDS_OPEN)).toBe(true);
+  });
+
+  it("is said to be unreadable when the Pond does not answer, and opens on another try", async () => {
+    vi.mocked(api.listProposals).mockRejectedValueOnce(new Error("down")).mockRejectedValueOnce(new Error("down"));
+    render(<SuggestionQueue sessionId="s-1" askedId="p-CCC" />);
+    const said = await screen.findByText(/could not be read/);
+    expect(said.getAttribute("role")).toBe("status");
+    expect(said.matches(HOLDS_OPEN)).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(screen.getByRole("status").textContent).toBe("Reading the suggestion again…");
+    expect(document.querySelector(HOLDS_OPEN)).not.toBeNull();
+    await screen.findByText(/could not be read/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByRole("heading", { name: "CCC" });
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(api.listProposals).toHaveBeenCalledTimes(3);
+  });
+
+  it("is scrolled to once there is something of it to see", async () => {
+    const seen: string[] = [];
+    Element.prototype.scrollIntoView = function (this: Element) {
+      seen.push(this.textContent ?? "");
+    };
+    onTestFinished(() => {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    });
+    vi.mocked(api.listProposals).mockResolvedValue({ proposals: [], profile_id: null });
+    render(<SuggestionQueue sessionId="s-1" askedId="p-old" />);
+    await waitFor(() => expect(seen).toHaveLength(1));
+    expect(seen[0]).toContain("no longer waiting");
+  });
+
+  it("is brought back when the cards above it arrive later, until the person takes over", async () => {
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    let grew: () => void = () => {};
+    let watched: Element | null = null;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(told: () => void) {
+          grew = () => watched && told();
+        }
+        observe(el: Element) {
+          watched = el;
+        }
+        disconnect() {
+          watched = null;
+        }
+      },
+    );
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    });
+    vi.mocked(api.listProposals).mockResolvedValue({ proposals: [], profile_id: null });
+    const home = (askedId: string | null) => (
+      <div className="dash">
+        <div className="dash__top-row" />
+        <SuggestionQueue sessionId="s-1" askedId={askedId} />
+      </div>
+    );
+    const { rerender } = render(home(null));
+    await waitFor(() => expect(api.listProposals).toHaveBeenCalled());
+    await act(async () => {});
+    expect(watched).toBeNull();
+
+    rerender(home("p-old"));
+    await screen.findByRole("status");
+    expect(scroll).toHaveBeenCalledTimes(1);
+    expect(watched).toBe(document.querySelector(".dash__top-row"));
+    grew();
+    expect(scroll).toHaveBeenCalledTimes(2);
+    fireEvent.wheel(window);
+    grew();
+    expect(scroll).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves Home quiet and its column closed when nobody asked for one", async () => {
+    vi.mocked(api.listProposals).mockRejectedValue(new Error("down"));
+    render(<SuggestionQueue sessionId="s-1" />);
+    await waitFor(() => expect(api.listProposals).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(document.querySelector(HOLDS_OPEN)).toBeNull();
+  });
+
+  it("is listed and answered with no conversation open, naming none that is real", async () => {
+    render(<SuggestionQueue sessionId={null} askedId="p-CCC" />);
+    await screen.findByText("CCC");
+    expect(openCard()).toBe("CCC");
+    fireEvent.click(screen.getByText("Approve"));
+    const listedAs = vi.mocked(api.listProposals).mock.calls[0][0];
+    expect(listedAs).toMatch(/^dashboard-suggestions-[0-9a-z]+$/);
+    expect(api.decideProposal).toHaveBeenCalledWith("p-CCC", listedAs, "approve");
+    // The offers narrow to a member by the conversation, so they are not given the stand-in.
+    expect(api.listSuggestions).toHaveBeenCalledWith(null);
+  });
+});
+
+describe("read again once the pond says who is looking", () => {
+  beforeEach(async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    __resetViewerForTests();
+    vi.mocked(api.deviceSelf).mockRejectedValue(new Error("offline"));
+    await readViewer();
+  });
+
+  it.each(["answers", "fails"])("keeps the list and the card that are open when the read %s", async (how) => {
+    render(<SuggestionQueue sessionId="s-1" />);
+    await waitFor(() => expect(openCard()).toBe("AAA"));
+    fireEvent.click(screen.getByText("BBB"));
+    fireEvent.click(screen.getByText(/more suggestions/));
+    expect(markedRow()).toBe("BBB");
+    if (how === "answers") vi.mocked(api.listProposals).mockResolvedValue({ proposals: [...QUEUE, proposal("EEE")], profile_id: null });
+    else vi.mocked(api.listProposals).mockRejectedValue(new Error("offline"));
+    await learnWho();
+    expect(api.listProposals).toHaveBeenCalledTimes(2);
+    expect(markedRow()).toBe("BBB");
+    expect(document.querySelectorAll(".sq__panel .sq__row")).toHaveLength(how === "answers" ? 5 : 4);
+  });
+
+  it("opens the one a notice asked for when it was held back", async () => {
+    vi.mocked(api.listProposals).mockResolvedValue({ proposals: [], profile_id: null });
+    render(<SuggestionQueue sessionId="s-1" askedId="p-CCC" />);
+    await screen.findByText(/no longer waiting/);
+    vi.mocked(api.listProposals).mockResolvedValue({ proposals: QUEUE, profile_id: null });
+    await learnWho();
+    expect(openCard()).toBe("CCC");
+    expect(screen.queryByText(/no longer waiting/)).toBeNull();
+  });
+
+  it("does not say the one a notice asked for is gone after it was answered here", async () => {
+    render(<SuggestionQueue sessionId="s-1" askedId="p-CCC" />);
+    await waitFor(() => expect(openCard()).toBe("CCC"));
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    vi.mocked(api.listProposals).mockResolvedValue({ proposals: QUEUE.filter((p) => p.id !== "p-CCC"), profile_id: null });
+    await learnWho();
+    expect(openCard()).toBe("DDD");
+    expect(screen.queryByText(/no longer waiting/)).toBeNull();
   });
 });

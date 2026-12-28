@@ -228,6 +228,17 @@ fn scope_sql(scope: &ProfileScope) -> (&'static str, Option<&str>) {
     }
 }
 
+/// Leaves out what a guest's camera and sensor sources recorded, on every read a person or the
+/// model is answered from. Read from the role as it is now: what a member's sources stored is not
+/// theirs to see once they are a guest, and is again when they are not.
+fn home_sql(table: &str, kind: &str) -> String {
+    let (kind, owner) = (format!("{table}.{kind}"), format!("{table}.profile_id"));
+    format!(
+        "AND NOT {}",
+        crate::notice_reach::is_a_guests_view_of_the_home("", &kind, &owner)
+    )
+}
+
 // ── Row mapping ─────────────────────────────────────────────────────────────
 
 fn row_to_source(row: SourceRow) -> Result<ContextSource> {
@@ -250,6 +261,18 @@ fn row_to_source(row: SourceRow) -> Result<ContextSource> {
         created_at: parse_ts(&row.9)?,
     })
     .map_err(anyhow::Error::from)
+}
+
+fn rows_to_sources(rows: Vec<SourceRow>) -> Vec<ContextSource> {
+    rows.into_iter()
+        .filter_map(|row| match row_to_source(row) {
+            Ok(source) => Some(source),
+            Err(e) => {
+                tracing::warn!(error = %e, "skipping an unloadable context source row");
+                None
+            }
+        })
+        .collect()
 }
 
 impl SqliteContextRepository {
@@ -352,17 +375,19 @@ impl ContextRepository for SqliteContextRepository {
         if let Some(pid) = bind {
             q = q.bind(pid);
         }
-        Ok(q.fetch_all(&self.pool)
-            .await?
-            .into_iter()
-            .filter_map(|row| match row_to_source(row) {
-                Ok(source) => Some(source),
-                Err(e) => {
-                    tracing::warn!(error = %e, "skipping an unloadable context source row");
-                    None
-                }
-            })
-            .collect())
+        Ok(rows_to_sources(q.fetch_all(&self.pool).await?))
+    }
+
+    async fn sources_to_feed(&self) -> Result<Vec<ContextSource>> {
+        let home = home_sql("context_sources", "kind");
+        let query = format!(
+            "SELECT {SOURCE_COLUMNS} FROM context_sources WHERE 1 = 1 {home} \
+             ORDER BY created_at DESC"
+        );
+        let rows = sqlx::query_as::<_, SourceRow>(&query)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows_to_sources(rows))
     }
 
     async fn disconnect_source(&self, id: &str, scope: &ProfileScope) -> Result<u64> {
@@ -447,8 +472,9 @@ impl ContextRepository for SqliteContextRepository {
             return Ok(vec![]);
         }
         let (filter, bind) = scope_sql(scope);
+        let home = home_sql("context_items", "source_kind");
         let query = format!(
-            "SELECT {ITEM_COLUMNS} FROM context_items WHERE 1 = 1 {filter} \
+            "SELECT {ITEM_COLUMNS} FROM context_items WHERE 1 = 1 {filter} {home} \
              ORDER BY occurred_at DESC LIMIT ?"
         );
         let mut q = sqlx::query_as::<_, ItemRow>(&query);
@@ -473,8 +499,9 @@ impl ContextRepository for SqliteContextRepository {
             .iter()
             .map(|_| "(title LIKE ? OR body LIKE ?)")
             .collect();
+        let home = home_sql("context_items", "source_kind");
         let query = format!(
-            "SELECT {ITEM_COLUMNS} FROM context_items WHERE ({}) {filter} \
+            "SELECT {ITEM_COLUMNS} FROM context_items WHERE ({}) {filter} {home} \
              ORDER BY occurred_at DESC LIMIT ?",
             clauses.join(" OR ")
         );
@@ -504,8 +531,9 @@ impl ContextRepository for SqliteContextRepository {
             return Ok(vec![]);
         }
         let (filter, bind) = scope_sql(scope);
+        let home = home_sql("context_items", "source_kind");
         let query = format!(
-            "SELECT {ITEM_COLUMNS} FROM context_items WHERE embedding IS NOT NULL {filter}"
+            "SELECT {ITEM_COLUMNS} FROM context_items WHERE embedding IS NOT NULL {filter} {home}"
         );
         let mut q = sqlx::query_as::<_, ItemRow>(&query);
         if let Some(pid) = bind {
@@ -598,10 +626,11 @@ impl ContextRepository for SqliteContextRepository {
             return Ok(0);
         }
         let (filter, bind) = scope_sql(scope);
+        let home = home_sql("context_items", "source_kind");
         // Half-open [from, to), so an event at midnight counts on one day only.
         let query = format!(
             "SELECT COUNT(*) FROM context_items \
-             WHERE source_kind = ? AND occurred_at >= ? AND occurred_at < ? {filter}"
+             WHERE source_kind = ? AND occurred_at >= ? AND occurred_at < ? {filter} {home}"
         );
         // Bind with `sql_ts`, the rows' own formatter: timestamps compare as TEXT. `to_rfc3339()`
         // passes the tests only by coincidence ('Z' sorts above '+') and would break silently.
@@ -862,6 +891,50 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// The camera and the sensors are the home's, so a guest's sources of them are fed nothing and
+    /// what they recorded before is not shown. The guest's own mail stays theirs.
+    #[tokio::test]
+    async fn a_guests_camera_items_are_shown_to_nobody_until_they_are_a_member_again() {
+        let (repo, pool, _tmp) = make_repo().await;
+        add_member(&pool, "ada").await;
+        let camera = source("camera:hall", "ada", SourceKind::Camera);
+        let voice = source("s2", "ada", SourceKind::Voice);
+        for (src, words) in [(&camera, "person at hall"), (&voice, "person I met")] {
+            repo.upsert_source(src).await.unwrap();
+            let item = raw("e1", words, Utc::now());
+            ingest(&repo, src, item).await.unwrap();
+        }
+        for item in repo.search_unembedded(10).await.unwrap() {
+            repo.update_embedding(item.id(), &[1.0, 0.0]).await.unwrap();
+        }
+        let ada = ProfileScope::Owner("ada".into());
+        let day = Duration::days(1);
+        for (role, shown) in [("member", 2), ("guest", 1), ("member", 2)] {
+            sqlx::query("UPDATE profiles SET role = ? WHERE id = 'ada'")
+                .bind(role)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let recent = repo.recent_items(&ada, 10).await.unwrap();
+            assert_eq!(recent.len(), shown, "{role}");
+            assert!(recent.iter().any(|i| i.source_id() == "s2"), "{role}");
+            let person = ["person".to_string()];
+            let found = repo.search_items(&person, &ada, 10).await.unwrap();
+            assert_eq!(found.len(), shown, "{role}");
+            let near = repo.search_similar(&[1.0, 0.0], &ada, 10).await.unwrap();
+            assert_eq!(near.len(), shown, "{role}");
+            let (from, to) = (Utc::now() - day, Utc::now() + day);
+            let counted = repo
+                .count_in_window(&ada, SourceKind::Camera, from, to)
+                .await
+                .unwrap();
+            assert_eq!(counted, shown as u64 - 1, "{role}");
+            assert_eq!(repo.sources_to_feed().await.unwrap().len(), shown, "{role}");
+            // Still listed, so its owner can disconnect it.
+            assert_eq!(repo.list_sources(&ada).await.unwrap().len(), 2, "{role}");
+        }
     }
 
     #[tokio::test]

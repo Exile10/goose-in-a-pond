@@ -44,7 +44,8 @@ interface Props {
   anchorTitle: string;
   variant: Variant;
   say: (text: string) => void;
-  onBack: () => void;
+  /** With the plan it is for, or null before that is known. */
+  onBack: (anchorId: string | null) => void;
 }
 
 export function DeliverableView({ id, anchorTitle, variant, say, onBack }: Props) {
@@ -60,11 +61,12 @@ export function DeliverableView({ id, anchorTitle, variant, say, onBack }: Props
     if (deliverable.state.value.unseen) void api.markDeliverableSeen(id).catch(() => {});
   }, [deliverable.state, id]);
 
-  const back = deliverable.state.status === "ready" ? deliverable.state.value.anchor_title : anchorTitle;
+  const loaded = deliverable.state.status === "ready" ? deliverable.state.value : null;
+  const back = () => onBack(loaded?.anchor_id ?? null);
 
   return (
     <>
-      <BackButton label={BACK_TO(back)} onBack={onBack} />
+      <BackButton label={BACK_TO(loaded?.anchor_title ?? anchorTitle)} onBack={back} />
       {deliverable.state.status === "loading" ? <Loading>{LOADING_DELIVERABLE}</Loading> : null}
       {deliverable.state.status === "failed" ? (
         <LoadProblem problem={deliverable.state.problem} onRetry={deliverable.retry} variant={variant} />
@@ -76,7 +78,7 @@ export function DeliverableView({ id, anchorTitle, variant, say, onBack }: Props
           titleRef={titleRef}
           say={say}
           onRefreshed={deliverable.reload}
-          onTurnedDown={onBack}
+          onTurnedDown={back}
         />
       ) : null}
     </>

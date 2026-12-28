@@ -14,7 +14,10 @@ pub trait AgentRecipeRepository: Send + Sync {
     /// Fetch a recipe by its UUID.
     async fn get_by_id(&self, id: &str) -> Result<Option<AgentRecipe>>;
 
-    /// Insert or replace a recipe. `name` must be unique.
+    /// Insert a new recipe. False, with nothing written, when its `name` is already in use.
+    async fn create(&self, recipe: &AgentRecipe) -> Result<bool>;
+
+    /// Insert or replace a recipe, dropping any other of the same `name`: to add one, `create`.
     async fn upsert(&self, recipe: &AgentRecipe) -> Result<()>;
 
     /// Delete a recipe by UUID.

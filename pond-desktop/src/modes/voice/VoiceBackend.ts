@@ -55,7 +55,8 @@ export interface VoiceBackend {
   onError: ((msg: string) => void) | null;
   /** The pond's line while a turn waits before its reply can start; null when the wait ends. */
   onWaiting: ((message: string | null) => void) | null;
-  onSessionId: ((id: string) => void) | null;
+  /** Null when the pond says the conversation named is not there for this screen. */
+  onSessionId: ((id: string | null) => void) | null;
   onResponseMeta: ((meta: ResponseMeta) => void) | null;
   onWakeDetected: ((wav: Blob) => void) | null;
   onWakeInterrupt: (() => void) | null;

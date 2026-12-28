@@ -14,6 +14,7 @@ use pond_core::models::domain::audio_device::AudioDeviceStatus;
 use pond_core::models::domain::room_voice::{
     LastHeard, RoomEvent, RoomInterrupts, RoomState, RoomStatus, RoomUnavailable, RoomWake,
 };
+use pond_core::models::domain::wake_detector::{WakeDetector, WakeDetectorReason};
 use pond_core::models::ports::agent::Agent;
 use pond_core::models::ports::room_voice::RoomVoiceControl;
 use pond_core::models::ports::voice_input::ModelHears;
@@ -41,6 +42,10 @@ const BACKOFF_CEILING: Duration = Duration::from_secs(60);
 /// A loop that ended on its own (an exit phrase) starts again after this.
 const RESTART_AFTER_EXIT: Duration = Duration::from_secs(1);
 const EVENT_BACKLOG: usize = 256;
+/// How often a room with a new wake detector to start looks whether its conversation is over.
+const WAKE_CHECK: Duration = Duration::from_secs(1);
+/// Quiet this long in the ear is nobody speaking to the pond: longer than any pause inside a request.
+const EAR_QUIET: Duration = Duration::from_secs(2);
 /// How long a room start waits for tiny.en's first download; offline, the fetch fails at once.
 const TINY_FETCH_WAIT: Duration = Duration::from_secs(60);
 /// The model claimed at a wake is let go after this if no turn took it: a wake heard as noise.
@@ -115,33 +120,6 @@ impl ModelHears for ActiveModelHears {
         .flatten()
         .is_some_and(|state| state.is_ready())
     }
-
-    async fn room_to_hear(&self) -> bool {
-        use pond_core::models::domain::audio_input::HearingRoom;
-        let Ok(settings) = self.settings.get().await else {
-            return true;
-        };
-        let agent = self.agent.clone();
-        let room = tokio::task::spawn_blocking(move || {
-            agent.hearing_room(&settings.chat_provider, &settings.chat_model)
-        })
-        .await
-        .unwrap_or(HearingRoom::Unknown);
-        if let HearingRoom::Short {
-            available_mb,
-            needed_mb,
-        } = room
-        {
-            tracing::info!(
-                target: "giap::trace",
-                kind = "voice_turn_as_words",
-                available_mb,
-                needed_mb,
-                "too little memory to load the encoder; the model gets this turn as words"
-            );
-        }
-        room.admits()
-    }
 }
 
 /// The part of the status the loop moves.
@@ -172,8 +150,13 @@ struct Inner {
     ear: Mutex<Option<Arc<pond_adapters_ear::EarRig>>>,
     /// Deaf until then, as the ear and the status show it; never persisted.
     paused: Mutex<Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)>>,
-    /// Someone is using the app or sending messages until then, so Whisper stays unloaded.
+    /// Someone is using the app or sending messages until then, so Whisper loads only to read a
+    /// request said to the room.
     app_active_until: Mutex<Option<std::time::Instant>>,
+    /// The household taught or set something the wake detector may follow.
+    wake_moved: tokio::sync::Notify,
+    /// Held while the ear is taught, so an older household never lands on a newer one.
+    teaching: tokio::sync::Mutex<()>,
     /// The ear's Whisper prompt: the wake phrase and the members' names, rewritten as they change.
     prompt: voice_rig::WhisperPrompt,
 }
@@ -186,6 +169,8 @@ pub struct RoomVoice {
 enum Ran {
     /// Switched off while it ran.
     Stopped,
+    /// The household's wake detector is another one now.
+    WakeMoved,
     Ended(anyhow::Result<()>),
 }
 
@@ -222,6 +207,8 @@ impl RoomVoice {
             ear: Mutex::new(None),
             paused: Mutex::new(None),
             app_active_until: Mutex::new(None),
+            wake_moved: tokio::sync::Notify::new(),
+            teaching: tokio::sync::Mutex::new(()),
             prompt: Default::default(),
         });
         let task = tokio::spawn(supervise(inner.clone()));
@@ -291,50 +278,9 @@ impl RoomVoiceControl for RoomVoice {
     }
 
     fn household_changed(&self) {
+        self.inner.wake_moved.notify_one();
         let inner = self.inner.clone();
-        tokio::spawn(async move {
-            inner.refresh_prompt(None).await;
-            let voices = household(&inner.deps).await;
-            let ear = lock(&inner.ear).clone();
-            let Some(ear) = ear else {
-                return;
-            };
-            let recognises = lock(&inner.view).recognises;
-            if !voices.prints.is_empty() && !recognises {
-                // Loaded into the running ear: a restart here would cut a turn in flight.
-                let Some(engine) = inner.deps.voice_match.clone() else {
-                    return;
-                };
-                let loaded = tokio::task::spawn_blocking({
-                    let ear = ear.clone();
-                    move || match engine.speaker_model() {
-                        Some(model) => ear.load_speaker(model).map(|()| true),
-                        None => Ok(false),
-                    }
-                })
-                .await;
-                match loaded {
-                    Ok(Ok(true)) => tracing::info!(
-                        "room voice: someone enrolled; the running ear now recognises voices"
-                    ),
-                    Ok(Ok(false)) => return,
-                    Ok(Err(e)) => {
-                        tracing::warn!(
-                            error = format!("{e:#}"),
-                            "room voice: the speaker model did not load into the ear"
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "room voice: loading the speaker model panicked");
-                        return;
-                    }
-                }
-            }
-            let enrolled = voices.prints.len();
-            ear.set_household(voices);
-            inner.set_view(|v| v.recognises = enrolled > 0);
-        });
+        tokio::spawn(async move { inner.teach_the_ear().await });
     }
 
     fn pause(&self, span: Duration) {
@@ -421,19 +367,122 @@ async fn household(deps: &RoomDeps) -> pond_adapters_ear::Household {
     }
 }
 
-/// Whether the wake CNN heard every taught member's latest run of the household's phrase.
-async fn cnn_hears_household(deps: &RoomDeps, phrase: &str) -> bool {
+/// Whether the wake CNN heard every taught member's latest run of the household's phrase; `None`
+/// when that could not be read.
+async fn cnn_hears_household(deps: &RoomDeps, phrase: &str) -> Option<bool> {
     let Some(repo) = &deps.voice_prints else {
-        return false;
+        return Some(false);
     };
     let phrase = pond_voice::text::normalize_transcript(phrase);
     match repo.wake_takes(&phrase).await {
-        Ok(takes) => {
-            pond_core::user_data::services::voice_match::wake_verdict(&takes).cnn_hears_household
-        }
+        Ok(takes) => Some(
+            pond_core::user_data::services::voice_match::wake_verdict(&takes).cnn_hears_household,
+        ),
         Err(e) => {
             tracing::warn!(error = %e, "room voice: could not read the wake calibration");
-            false
+            None
+        }
+    }
+}
+
+/// What a loop is built to wake on, fixed for as long as it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WakesOn {
+    detector: WakeDetector,
+    /// By the ear, not Whisper on a timer.
+    by_ear: bool,
+    triggers: Vec<String>,
+}
+
+impl WakesOn {
+    fn from_settings(
+        settings: &pond_core::user_data::domain::settings::Settings,
+        cnn_hears_household: bool,
+    ) -> (WakesOn, RoomWake) {
+        let (detector, reason) = voice_rig::expected_wake(settings, cnn_hears_household);
+        let wakes_on = WakesOn {
+            detector,
+            by_ear: reason != WakeDetectorReason::NoEar,
+            triggers: pond_voice::text::wake_triggers(
+                &settings.voice_wake_word,
+                &settings.voice_wake_word_transcriptions,
+            ),
+        };
+        let wake = RoomWake {
+            phrase: settings.voice_wake_word.clone(),
+            detector,
+            reason,
+        };
+        (wakes_on, wake)
+    }
+}
+
+/// Returns once the household asks for a wake other than `running` and nobody is talking to the
+/// room: only a new loop can wake on it, and a new loop would cut a conversation off. `quiet` is the
+/// ear's word for it, since the loop itself learns of a request only when it has been said.
+async fn wake_moved<F: Fn() -> bool>(inner: &Inner, running: &WakesOn, quiet: Option<F>) {
+    let mut held = false;
+    loop {
+        let asked = match inner.deps.settings.get().await {
+            Ok(settings) => cnn_hears_household(&inner.deps, &settings.voice_wake_word)
+                .await
+                .map(|calibrated| WakesOn::from_settings(&settings, calibrated)),
+            Err(e) => {
+                tracing::warn!(error = %e, "room voice: could not read the wake settings");
+                None
+            }
+        };
+        let Some((asked, wake)) = asked else {
+            tokio::time::sleep(RETRY).await;
+            continue;
+        };
+        if asked == *running {
+            // The same detector for another reason, such as chosen where it was calibrated. A room
+            // whose ear failed keeps saying so.
+            inner.set_view(|v| {
+                if v.wake.detector == wake.detector && v.wake.reason != WakeDetectorReason::NoEar {
+                    v.wake = wake;
+                }
+            });
+            held = false;
+            inner.wake_moved.notified().await;
+            continue;
+        }
+        let Some(quiet) = &quiet else {
+            if !std::mem::replace(&mut held, true) {
+                tracing::info!(
+                    kind = "room_voice_wake_needs_a_restart",
+                    from = ?running.detector,
+                    to = ?asked.detector,
+                    "room voice: what wakes the room changed; without the ear it applies once room \
+                     voice is switched off and on"
+                );
+            }
+            inner.wake_moved.notified().await;
+            continue;
+        };
+        let free = || quiet() && inner.waits_for_a_wake();
+        if free() {
+            tracing::info!(
+                kind = "room_voice_wake_moved",
+                from = ?running.detector,
+                to = ?asked.detector,
+                reason = ?wake.reason,
+                "room voice: the household's wake detector changed; starting again with it"
+            );
+            return;
+        }
+        if !std::mem::replace(&mut held, true) {
+            tracing::info!(
+                kind = "room_voice_wake_held",
+                from = ?running.detector,
+                to = ?asked.detector,
+                "room voice: the household's wake detector changed; waiting for the room to be quiet"
+            );
+        }
+        // Read again once it is: the household may have changed its mind.
+        while !free() {
+            tokio::time::sleep(WAKE_CHECK).await;
         }
     }
 }
@@ -499,8 +548,61 @@ impl Inner {
         }
     }
 
+    /// Nobody is talking to the room, and no member is teaching it a voice.
+    fn waits_for_a_wake(&self) -> bool {
+        lock(&self.view).state == RoomState::Wait
+            && lock(&self.turn).is_none()
+            && self.paused_until().is_none()
+    }
+
     fn set_view(&self, change: impl FnOnce(&mut View)) {
         change(&mut lock(&self.view));
+    }
+
+    /// Gives Whisper's prompt and the running ear, if there is one, the household as it is now.
+    async fn teach_the_ear(&self) {
+        let _teaching = self.teaching.lock().await;
+        self.refresh_prompt(None).await;
+        let voices = household(&self.deps).await;
+        let ear = lock(&self.ear).clone();
+        let Some(ear) = ear else {
+            return;
+        };
+        let recognises = lock(&self.view).recognises;
+        if !voices.prints.is_empty() && !recognises {
+            // Loaded into the running ear: a restart here would cut a turn in flight.
+            let Some(engine) = self.deps.voice_match.clone() else {
+                return;
+            };
+            let loaded = tokio::task::spawn_blocking({
+                let ear = ear.clone();
+                move || match engine.speaker_model() {
+                    Some(model) => ear.load_speaker(model).map(|()| true),
+                    None => Ok(false),
+                }
+            })
+            .await;
+            match loaded {
+                Ok(Ok(true)) => tracing::info!(
+                    "room voice: someone enrolled; the running ear now recognises voices"
+                ),
+                Ok(Ok(false)) => return,
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        error = format!("{e:#}"),
+                        "room voice: the speaker model did not load into the ear"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "room voice: loading the speaker model panicked");
+                    return;
+                }
+            }
+        }
+        let enrolled = voices.prints.len();
+        ear.set_household(voices);
+        self.set_view(|v| v.recognises = enrolled > 0);
     }
 
     /// Rewrite the Whisper prompt from the settings (`settings`, else read now) and the profiles.
@@ -618,6 +720,16 @@ impl Inner {
         }
         let _ = self.events.send(RoomEvent::Loop(event.clone()));
     }
+
+    /// Whether somebody switched the room off or the pond is going down under it: a request cut by
+    /// the second is one the pond dropped, not one the person did.
+    fn why_switched_off(&self) -> StopReason {
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            StopReason::Shutdown
+        } else {
+            StopReason::Requested
+        }
+    }
 }
 
 async fn supervise(inner: Arc<Inner>) {
@@ -635,14 +747,8 @@ async fn supervise(inner: Arc<Inner>) {
         tested &= on;
         let settings = inner.deps.settings.get().await.unwrap_or_default();
         let calibrated = cnn_hears_household(&inner.deps, &settings.voice_wake_word).await;
-        let (detector, reason) = voice_rig::expected_wake(&settings, calibrated);
-        inner.set_view(|v| {
-            v.wake = RoomWake {
-                phrase: settings.voice_wake_word.clone(),
-                detector,
-                reason,
-            }
-        });
+        let (_, wake) = WakesOn::from_settings(&settings, calibrated.unwrap_or(false));
+        inner.set_view(|v| v.wake = wake);
 
         let mut ready = inner.ready(on).await;
         // Once per switch-on, whatever the startup test found: on the nano it chose both devices
@@ -691,6 +797,8 @@ async fn supervise(inner: Arc<Inner>) {
                 failures = 0;
                 tracing::info!(kind = "room_voice_stopped", "room voice: stopped");
             }
+            // Said as it was decided.
+            Ran::WakeMoved => failures = 0,
             Ran::Ended(Ok(())) => {
                 failures = 0;
                 tracing::info!(
@@ -729,47 +837,34 @@ async fn wait_or_change(enabled: &mut watch::Receiver<bool>, span: Duration) {
     let _ = tokio::time::timeout(span, enabled.changed()).await;
 }
 
-async fn run_once(
+/// The room's Whisper, loaded when it is needed: small while the chat model hears recordings
+/// itself, and scanning no speech for a wake phrase while the pond is busy.
+fn whisper_for_the_room(
     inner: &Arc<Inner>,
-    settings: &pond_core::user_data::domain::settings::Settings,
-    enabled: &mut watch::Receiver<bool>,
-) -> Ran {
-    let (Some(speech), Some(output)) = (inner.deps.whisper.clone(), inner.deps.output.clone())
-    else {
-        return Ran::Ended(Err(anyhow::anyhow!("no speech model or voice")));
-    };
-    let hearing = Arc::new(ActiveModelHears {
-        agent: inner.deps.agent.clone(),
-        settings: inner.deps.settings.clone(),
-    });
-    // A model that hears takes the request as audio, so Whisper only spots the wake word and
-    // writes the rough transcript: a wake-only copy of tiny.en does that, leaving the encoder room.
-    let hears = hearing.model_hears().await;
-    if hears
-        && tokio::time::timeout(TINY_FETCH_WAIT, speech.fetch_tiny())
-            .await
-            .is_err()
-    {
-        tracing::warn!(
-            "room voice: tiny.en is still downloading; starting on the full model's copy"
-        );
-    }
-    let whisper_wake_only = hears;
-    let whisper = voice_rig::WhisperHandle::OnDemand {
+    speech: &Arc<crate::serve_whisper::ServeWhisper>,
+    model_hears: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> voice_rig::WhisperHandle {
+    voice_rig::WhisperHandle::OnDemand {
         get: {
             let speech = speech.clone();
+            let model_hears = model_hears.clone();
             Arc::new(move || {
-                if hears {
+                if model_hears() {
                     match speech.wake() {
                         Ok(whisper) => return Ok(whisper),
                         Err(e) => tracing::warn!(
                             error = format!("{e:#}"),
-                            "room voice: no wake-only Whisper; using the full model"
+                            "room voice: no wake-only Whisper; using one that reads whole requests"
                         ),
                     }
                 }
-                speech.full()
+                speech.full_if_it_fits()
             })
+        },
+        // Kept through a change of chat model, to one that may not hear.
+        get_to_keep: {
+            let speech = speech.clone();
+            Arc::new(move || speech.full())
         },
         skip_scan: {
             let inner = Arc::downgrade(inner);
@@ -785,23 +880,54 @@ async fn run_once(
             })
         },
         skip_transcribe: {
-            let inner = Arc::downgrade(inner);
+            // Never for a busy pond: the wake's own claim on the model makes it busy, and a request
+            // nobody reads is lost.
             let speech = speech.clone();
+            let model_hears = model_hears.clone();
             Arc::new(move || {
+                let hears = model_hears();
                 if hears {
                     speech.release_unheld("model_hears");
-                    return true;
                 }
-                let skip = inner
-                    .upgrade()
-                    .is_some_and(|inner| inner.whisper_busy_or_active());
-                if skip {
-                    speech.release_unheld("busy");
-                }
-                skip
+                hears
             })
         },
+        model_hears,
+    }
+}
+
+async fn run_once(
+    inner: &Arc<Inner>,
+    settings: &pond_core::user_data::domain::settings::Settings,
+    enabled: &mut watch::Receiver<bool>,
+) -> Ran {
+    let (Some(speech), Some(output)) = (inner.deps.whisper.clone(), inner.deps.output.clone())
+    else {
+        return Ran::Ended(Err(anyhow::anyhow!("no speech model or voice")));
     };
+    let hearing = Arc::new(ActiveModelHears {
+        agent: inner.deps.agent.clone(),
+        settings: inner.deps.settings.clone(),
+    });
+    // A model that hears takes the request as audio, so Whisper only spots the wake word: a
+    // wake-only copy of tiny.en does that, leaving the encoder room.
+    if hearing.model_hears().await
+        && tokio::time::timeout(TINY_FETCH_WAIT, speech.fetch_tiny())
+            .await
+            .is_err()
+    {
+        tracing::warn!(
+            "room voice: tiny.en is still downloading; starting on the full model's copy"
+        );
+    }
+    // Asked for each request, since the chat model can be changed while the room runs. Its callers
+    // are on blocking threads.
+    let model_hears: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let hearing = hearing.clone();
+        let runtime = tokio::runtime::Handle::current();
+        Arc::new(move || runtime.block_on(hearing.model_hears()))
+    };
+    let whisper = whisper_for_the_room(inner, &speech, model_hears);
     // Its row is made at the first turn: a room switched on and off leaves no empty conversation.
     let session_id = uuid::Uuid::new_v4().to_string();
 
@@ -822,7 +948,10 @@ async fn run_once(
         _ => None,
     };
     let recognises = speaker.is_some();
-    let cnn_hears_household = cnn_hears_household(&inner.deps, &settings.voice_wake_word).await;
+    let cnn_hears_household = cnn_hears_household(&inner.deps, &settings.voice_wake_word)
+        .await
+        .unwrap_or(false);
+    let (wakes_on, _) = WakesOn::from_settings(settings, cnn_hears_household);
     inner.refresh_prompt(Some(settings)).await;
     let listening = voice_rig::build_listening(voice_rig::ListeningOptions {
         settings,
@@ -840,7 +969,6 @@ async fn run_once(
     let recognises = recognises && listening.ear.is_some();
     if let Some(ear) = &listening.ear {
         ear.set_household(voices);
-        ear.set_forward_unworded(whisper_wake_only);
         // A pause asked for while the room was starting still holds.
         if let Some((until, _)) = inner.paused_until() {
             ear.pause_until(Some(until));
@@ -857,6 +985,8 @@ async fn run_once(
         v.session_id = Some(session_id.clone());
         v.recognises = recognises;
     });
+    // A change made while the ear was loading found none to tell.
+    inner.teach_the_ear().await;
 
     let control = VoiceControl::new();
     *lock(&inner.control) = Some(control.clone());
@@ -905,15 +1035,22 @@ async fn run_once(
         session_id: session_id.clone(),
     });
 
+    // Without an ear nothing tells a quiet room from one being spoken to, so its wake never moves.
+    let ear_is_quiet = (listening.ear.clone()).map(|ear| move || ear.quiet_for() >= EAR_QUIET);
     let ran = {
         let run = chat.run_loop();
         tokio::pin!(run);
         tokio::select! {
             result = &mut run => Ran::Ended(result),
             () = switched_off(enabled) => {
-                control.stop(StopReason::Requested);
+                control.stop(inner.why_switched_off());
                 let _ = tokio::time::timeout(Duration::from_secs(10), &mut run).await;
                 Ran::Stopped
+            }
+            () = wake_moved(inner, &wakes_on, ear_is_quiet) => {
+                control.stop(StopReason::Requested);
+                let _ = tokio::time::timeout(Duration::from_secs(10), &mut run).await;
+                Ran::WakeMoved
             }
         }
     };
@@ -946,7 +1083,6 @@ async fn switched_off(enabled: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pond_core::models::domain::wake_detector::{WakeDetector, WakeDetectorReason};
     use pond_core::shared::domain::agent::VoiceSpeaker;
     use pond_core::shared::mocks::mock_agent::MockAgent;
     use pond_core::user_data::mocks::mock_session::InMemorySessionStorage;
@@ -1143,6 +1279,108 @@ mod tests {
         room.shutdown().await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_wake_detector_waits_for_the_conversation_and_the_lesson_to_end() {
+        let runs = Arc::new(RunSupervisor::default());
+        let deps = deps(runs);
+        let settings = deps.settings.clone();
+        let mut asked = settings.get().await.unwrap();
+        asked.voice_wake_word = "hey goose".into();
+        asked.voice_wake_detector = "whisper".into();
+        settings.update(&asked).await.unwrap();
+        let room = RoomVoice::start(deps, false, wake());
+        let (running, _) = WakesOn::from_settings(&asked, false);
+
+        room.inner.on_event(&state(WorkflowState::Thinking));
+        asked.voice_wake_detector = "hey_goose".into();
+        settings.update(&asked).await.unwrap();
+        room.household_changed();
+        let quiet = std::cell::Cell::new(true);
+        let moved = wake_moved(&room.inner, &running, Some(|| quiet.get()));
+        tokio::pin!(moved);
+        let soon = Duration::from_secs(5);
+        assert!(
+            tokio::time::timeout(soon, &mut moved).await.is_err(),
+            "a turn is under way"
+        );
+        // A real pause runs on the real clock, so it is held and ended by hand.
+        room.pause(Duration::from_secs(300));
+        room.inner.on_event(&state(WorkflowState::Wait));
+        assert!(
+            tokio::time::timeout(soon, &mut moved).await.is_err(),
+            "a member is teaching it"
+        );
+        room.resume();
+        quiet.set(false);
+        assert!(
+            tokio::time::timeout(soon, &mut moved).await.is_err(),
+            "a request is being said, though the loop still waits for its wake"
+        );
+        quiet.set(true);
+        tokio::time::timeout(soon, &mut moved)
+            .await
+            .expect("the room is free to start again");
+        room.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_room_shows_a_new_reason_and_starts_again_for_a_new_detector() {
+        let deps = deps(Arc::new(RunSupervisor::default()));
+        let settings = deps.settings.clone();
+        let mut asked = settings.get().await.unwrap();
+        asked.voice_wake_word = "hey goose".into();
+        asked.voice_wake_detector = "auto".into();
+        settings.update(&asked).await.unwrap();
+        let room = RoomVoice::start(deps, false, wake());
+        let (running, _) = WakesOn::from_settings(&asked, false);
+        // Past the supervisor's first look, which shows the room as off.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        room.inner.on_event(&state(WorkflowState::Wait));
+        asked.voice_wake_detector = "whisper".into();
+        settings.update(&asked).await.unwrap();
+        room.household_changed();
+        let moved = wake_moved(&room.inner, &running, Some(|| true));
+        tokio::pin!(moved);
+        let soon = Duration::from_secs(5);
+        assert!(
+            tokio::time::timeout(soon, &mut moved).await.is_err(),
+            "still Whisper: nothing to start again for"
+        );
+        assert_eq!(room.status().wake.reason, WakeDetectorReason::Chosen);
+
+        // An idle room is asleep on the next change, so the change has to wake it.
+        asked.voice_wake_detector = "hey_goose".into();
+        settings.update(&asked).await.unwrap();
+        assert!(tokio::time::timeout(soon, &mut moved).await.is_err());
+        room.household_changed();
+        tokio::time::timeout(soon, &mut moved)
+            .await
+            .expect("the change reached the room");
+        let deaf = wake_moved(&room.inner, &running, None::<fn() -> bool>);
+        assert!(
+            tokio::time::timeout(soon, deaf).await.is_err(),
+            "without an ear nothing tells when the room is free"
+        );
+        room.shutdown().await;
+    }
+
+    #[test]
+    fn a_learned_pronunciation_of_a_custom_phrase_is_another_wake() {
+        let mut settings = pond_core::user_data::domain::settings::Settings {
+            voice_wake_word: "computer".into(),
+            ..Default::default()
+        };
+        let (before, _) = WakesOn::from_settings(&settings, false);
+        settings.voice_wake_word_transcriptions = vec!["commuter".into()];
+        let (after, _) = WakesOn::from_settings(&settings, false);
+        assert_ne!(before, after);
+        // The shipped phrase's triggers are fixed, so a take of it restarts nothing.
+        settings.voice_wake_word = "hey goose".into();
+        let (with, _) = WakesOn::from_settings(&settings, false);
+        settings.voice_wake_word_transcriptions.clear();
+        assert_eq!(WakesOn::from_settings(&settings, false).0, with);
+    }
+
     #[tokio::test]
     async fn a_room_without_its_models_says_so_and_switches_off() {
         let room = RoomVoice::start(deps(Arc::new(RunSupervisor::default())), true, wake());
@@ -1163,7 +1401,9 @@ mod tests {
         let off = room.set_enabled(false).await;
         assert!(!off.enabled);
         assert_eq!(off.state, RoomState::Off);
+        assert_eq!(room.inner.why_switched_off(), StopReason::Requested);
         room.shutdown().await;
+        assert_eq!(room.inner.why_switched_off(), StopReason::Shutdown);
     }
 
     #[tokio::test]
@@ -1174,6 +1414,30 @@ mod tests {
         assert!(room.inner.app_active());
         assert!(room.inner.whisper_busy_or_active());
         assert_eq!(room.status().state, RoomState::Off);
+        room.shutdown().await;
+    }
+
+    /// The wake claims the model for its turn, which makes the pond busy with that very request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_is_read_though_its_own_wake_made_the_pond_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = deps(Arc::new(RunSupervisor::default()));
+        let absent = dir.path().join("absent.bin");
+        let speech =
+            crate::serve_whisper::ServeWhisper::new(absent, None, dir.path(), deps.mic.clone());
+        let room = RoomVoice::start(deps, false, wake());
+        let hears = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let model_hears = {
+            let hears = hears.clone();
+            Arc::new(move || hears.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let whisper = whisper_for_the_room(&room.inner, &speech, model_hears);
+        room.note_user_activity();
+        assert!(room.inner.whisper_busy_or_active());
+        assert!(whisper.should_skip_scan());
+        assert!(!whisper.should_skip_transcribe());
+        hears.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(whisper.should_skip_transcribe());
         room.shutdown().await;
     }
 }

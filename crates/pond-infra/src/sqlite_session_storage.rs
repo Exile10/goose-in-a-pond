@@ -737,7 +737,7 @@ impl SessionStorage for SqliteSessionStorage {
         since: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<CutTurn>, SessionStorageError> {
         let rows = sqlx::query(
-            "SELECT m.session_id, m.id, m.content FROM session_messages m \
+            "SELECT m.session_id, m.id, m.content, m.note_json FROM session_messages m \
              WHERE m.role = 'user' AND m.created_at >= ? \
                AND m.rowid = (SELECT MAX(x.rowid) FROM session_messages x \
                               WHERE x.session_id = m.session_id) \
@@ -750,6 +750,13 @@ impl SessionStorage for SqliteSessionStorage {
         .map_err(|e| SessionStorageError::StorageError(e.to_string()))?;
         Ok(rows
             .iter()
+            // One the person cut themselves is over, not waiting for an answer. One spoken to the
+            // voice loop is stored before its reply, and as no more than the transcriber heard.
+            .filter(|row| {
+                let note: Option<String> = row.get("note_json");
+                !MessageNote::from_stored(note.as_deref())
+                    .is_some_and(|n| n.interrupted || n.spoken)
+            })
             .map(|row| CutTurn {
                 session_id: row.get("session_id"),
                 message_id: row.get("id"),
@@ -1745,6 +1752,20 @@ mod tests {
         assert_eq!(recent[0].session_id, "cut");
         assert_eq!(recent[0].message_id, "c1");
         assert_eq!(recent[0].text, "What is on today?");
+
+        for (note, waits) in [
+            ("not json", 1),
+            (r#"{"interrupted":true}"#, 0),
+            (r#"{"spoken":true}"#, 0),
+        ] {
+            sqlx::query("UPDATE session_messages SET note_json = ? WHERE id = 'c1'")
+                .bind(note)
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            let since = chrono::Utc::now() - chrono::Duration::minutes(30);
+            assert_eq!(s.cut_turns(since).await.unwrap().len(), waits, "{note}");
+        }
         assert!(
             s.cut_turns(chrono::Utc::now() + chrono::Duration::minutes(1))
                 .await

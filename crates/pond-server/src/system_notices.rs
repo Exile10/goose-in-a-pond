@@ -18,7 +18,7 @@ use pond_core::mcp::ports::notification::{
     MemberDelivery, MemberNotifier, Notification, NotificationSender, OpenScreen,
 };
 use pond_core::mcp::services::system_notices::{
-    disk_is_low, OutageGate, OutageNotice, SystemNotices,
+    disk_is_low, record_outage, OutageGate, OutageNotice, SystemNotices,
 };
 use pond_core::network::domain::pond_status::{HostReading, PowerNotice};
 use pond_core::network::services::pond_status_reports;
@@ -243,7 +243,8 @@ fn truncate_goal(goal: &str) -> String {
 
 // Missed runs
 
-/// The household's question about a missed run, opening the schedule where it is answered.
+/// The question about a missed run, opening the schedule where it is answered. It names the
+/// schedule, so [`announce_missed_runs`] sends a private one's to its member alone.
 /// `action_required`, not `alert`: it waits for a decision and is not read aloud. The id is the
 /// schedule and the missed time, so asking again after a restart repeats the same notice.
 pub fn missed_run_notification(schedule: &Schedule) -> Option<Notification> {
@@ -269,8 +270,13 @@ pub fn missed_run_notification(schedule: &Schedule) -> Option<Notification> {
     })
 }
 
-/// Ask every paired phone about each missed run waiting for an answer, as the pond starts.
-pub async fn announce_missed_runs(scheduler: &dyn SchedulerPort, sender: &dyn NotificationSender) {
+/// Ask about each missed run waiting for an answer, as the pond starts: every paired phone, or
+/// only its member's for a private one, whose name nobody else may read.
+pub async fn announce_missed_runs(
+    scheduler: &dyn SchedulerPort,
+    sender: &dyn NotificationSender,
+    members: &dyn MemberNotifier,
+) {
     let tasks = match scheduler.list_tasks().await {
         Ok(tasks) => tasks,
         Err(e) => {
@@ -278,7 +284,20 @@ pub async fn announce_missed_runs(scheduler: &dyn SchedulerPort, sender: &dyn No
             return;
         }
     };
-    for notification in tasks.iter().filter_map(missed_run_notification) {
+    for task in &tasks {
+        let Some(notification) = missed_run_notification(task) else {
+            continue;
+        };
+        if let Some(member) = task.kind.member() {
+            let delivery = members.notify_member(member, notification).await;
+            tracing::info!(
+                kind = "private_missed_run_asked",
+                schedule_id = %task.id,
+                ?delivery,
+                "asked only its member about a private reminder's missed run"
+            );
+            continue;
+        }
         if let Err(e) = sender.broadcast(notification).await {
             tracing::warn!(kind = "missed_run_notice_failed", error = %e, "could not ask about a missed run");
         }
@@ -289,7 +308,8 @@ pub async fn announce_missed_runs(scheduler: &dyn SchedulerPort, sender: &dyn No
 
 /// The member's notification for a proposal awaiting their decision. `action_required`, not
 /// `alert`: the speech gate voices only `alert`, and suggestions shouldn't be read aloud. A tap
-/// opens chat, at the conversation a reminder was heard in when the proposal came from one.
+/// opens where proposals are answered, by `proposal_id`; an app too old to read that opens chat, at
+/// the conversation a reminder was heard in when the proposal came from one.
 pub fn proposal_notification(proposal: &Proposal) -> Notification {
     let mut fields = serde_json::Map::new();
     fields.insert("proposal_id".into(), proposal.id().into());
@@ -574,7 +594,8 @@ where
 /// Send the Pond's status reports on their schedule (`network::services::pond_status_reports`),
 /// and announce a power cut once the coordinator has said how long the Pond was off, or once it is
 /// clear it will not, and an internet cut of two minutes or more once the coordinator has timed
-/// it. `read` runs every [`TICK`](pond_status_reports::TICK).
+/// it. A power cut announced without its times is recorded for the reliability report once its end
+/// is known. `read` runs every [`TICK`](pond_status_reports::TICK).
 pub fn spawn_pond_status_reports(
     reports: Arc<pond_status_reports::PondStatusReports>,
     read: Arc<dyn Fn() -> HostReading + Send + Sync>,
@@ -585,16 +606,16 @@ pub fn spawn_pond_status_reports(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            if let Some(PowerNotice::Announce { off_for }) =
-                reports.tick(&read(), Instant::now()).await
-            {
-                notices
-                    .announce(SystemEvent::PondLostPower { off_for })
-                    .await;
+            let (reading, now) = (read(), Instant::now());
+            if let Some(PowerNotice::Announce { timed }) = reports.tick(&reading, now).await {
+                notices.announce(SystemEvent::PondLostPower { timed }).await;
             }
-            if let Some(off_for) = reports.take_internet_cut().await {
+            if let Some(cut) = reports.take_dated_power_cut(&reading, now).await {
+                record_outage(&cut);
+            }
+            if let Some(timed) = reports.take_internet_cut().await {
                 notices
-                    .announce(SystemEvent::PondLostInternet { off_for })
+                    .announce(SystemEvent::PondLostInternet { timed })
                     .await;
             }
         }
@@ -845,7 +866,33 @@ mod tests {
             last_run: None,
             next_run: None,
             created_at: chrono::Utc::now(),
+            made_by: None,
         })
+    }
+
+    #[tokio::test]
+    async fn a_private_reminders_missed_run_is_asked_about_only_on_its_members_phones() {
+        let mut missed = task(
+            "tablets",
+            TaskKind::MemberReminder {
+                profile_id: "liz".into(),
+                prompt: "Take the tablets".into(),
+            },
+        );
+        missed.0.label = "Take the tablets".into();
+        missed.0.missed_run = Some(pond_core::user_data::domain::schedule::MissedRun {
+            due_at: "2026-10-29T03:30:00Z".parse().unwrap(),
+        });
+        let sender = MockNotificationSender::new();
+        let members = MockMemberNotifier::new().with_devices("liz", &["liz-phone"]);
+
+        announce_missed_runs(&missed, &sender, &members).await;
+
+        assert!(sender.sent().is_empty(), "nobody else may read its name");
+        let sent = members.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "liz");
+        assert_eq!(sent[0].1.title, "Take the tablets");
     }
 
     #[tokio::test]
@@ -863,7 +910,8 @@ mod tests {
         });
         let sender = MockNotificationSender::new();
 
-        announce_missed_runs(&missed, &sender).await;
+        let members = MockMemberNotifier::new();
+        announce_missed_runs(&missed, &sender, &members).await;
 
         let sent = sender.sent();
         assert_eq!(sent.len(), 1);
@@ -880,7 +928,12 @@ mod tests {
     #[tokio::test]
     async fn a_schedule_with_nothing_missed_asks_nothing() {
         let sender = MockNotificationSender::new();
-        announce_missed_runs(&task("morning", rule(vec![])), &sender).await;
+        announce_missed_runs(
+            &task("morning", rule(vec![])),
+            &sender,
+            &MockMemberNotifier::new(),
+        )
+        .await;
         assert!(sender.sent().is_empty());
     }
 

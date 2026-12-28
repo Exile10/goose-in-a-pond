@@ -2,9 +2,12 @@
 //! opened. "Queued" says only that a row exists; these say whether anybody got it.
 
 use chrono::{DateTime, Duration, Utc};
+use pond_voice::text::{is_hr, strip_inline_md, strip_line_prefix};
 use serde::Serialize;
 
-use crate::mcp::ports::notification::Notification;
+use crate::mcp::ports::notification::{per_device_notification_id, Notification, OpenScreen};
+use crate::shared::services::agent_activations::local_clock_label;
+use crate::shared::services::passages::clip;
 
 /// The `data` key a producer sets on a notice that should be said aloud in the room when no phone
 /// fetches it, such as a reminder that has come due.
@@ -18,6 +21,13 @@ pub const QUIET_PASS_KEY: &str = "quiet_pass";
 /// one line in it: why the Pond was out of reach overnight is the morning's news, and a list of
 /// titles would drop how long it lasted.
 pub const LEADS_MORNING_KEY: &str = "leads_morning";
+
+/// The `data` key that says whom a phone's copy was for, with [`HOUSEHOLD_AUDIENCE`] on every copy
+/// of a household notice and nothing on one addressed to a member or a device. A copy names one
+/// phone as its target either way, so without it a phone that becomes a guest's could not tell
+/// which of the notices it holds to hide. The sender sets it; producers never do.
+pub const AUDIENCE_KEY: &str = "audience";
+pub const HOUSEHOLD_AUDIENCE: &str = "household";
 
 /// Whether a notice goes out in quiet hours: an alert, or one its producer marked.
 pub fn passes_quiet_hours(notification: &Notification) -> bool {
@@ -33,61 +43,168 @@ fn flag(notification: &Notification, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// `data` with `key` set, for a producer marking a notice. A payload that is not an object is
-/// replaced: there is nowhere in it to put a key.
+/// `data` with `key` set, for a producer marking a notice.
 pub fn marked(data: Option<serde_json::Value>, key: &str) -> Option<serde_json::Value> {
+    with_field(data, key, serde_json::Value::Bool(true))
+}
+
+/// `data` marked as a household notice's ([`AUDIENCE_KEY`]).
+pub fn for_household(data: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    with_field(data, AUDIENCE_KEY, HOUSEHOLD_AUDIENCE.into())
+}
+
+/// A payload that is not an object is replaced: there is nowhere in it to put a key.
+fn with_field(
+    data: Option<serde_json::Value>,
+    key: &str,
+    value: serde_json::Value,
+) -> Option<serde_json::Value> {
     let mut fields = match data {
         Some(serde_json::Value::Object(fields)) => fields,
         _ => serde_json::Map::new(),
     };
-    fields.insert(key.to_string(), serde_json::Value::Bool(true));
+    fields.insert(key.to_string(), value);
     Some(serde_json::Value::Object(fields))
 }
 
-/// The one notice a phone gets for what was held in quiet hours. A held notice marked
-/// [`LEADS_MORNING_KEY`] gives it its title, body and tap; the rest are listed under it.
-pub fn morning_notice(device_id: &str, held: &[Notification], at: DateTime<Utc>) -> Notification {
-    const NAMED: usize = 6;
-    let lead = held.iter().rev().find(|n| flag(n, LEADS_MORNING_KEY));
+/// How much of a held notice's text the summary quotes.
+const QUOTED_BYTES: usize = 160;
+
+/// A notice quiet hours held back for one phone.
+#[derive(Debug, Clone)]
+pub struct HeldNotice {
+    pub notification: Notification,
+    /// Whether it is this phone's copy of a household notice, rather than addressed to it or its
+    /// member.
+    pub household: bool,
+}
+
+/// How the id begins of a summary holding only what was addressed to its phone or that phone's
+/// member. The history keeps the notices themselves and no summary, so this is what says that a
+/// guest's phone may be shown it.
+pub const OWN_SUMMARY_PREFIX: &str = "quiet-own-";
+
+/// The one notice a phone gets for the several held in quiet hours, saying what happened. One
+/// marked [`LEADS_MORNING_KEY`] gives the summary its title, body and tap, and the rest are listed
+/// under it; without one a tap opens the list of notices. Times are on IANA `timezone`.
+///
+/// It repeats what was held, so its id and its [`AUDIENCE_KEY`] say whether any of that was the
+/// household's: such an id ends in `:{device_id}`, as a household copy's does (`is_household_copy`),
+/// and the summary is hidden from a phone that becomes a guest's. Any other begins with
+/// [`OWN_SUMMARY_PREFIX`].
+pub fn morning_notice(
+    device_id: &str,
+    held: &[HeldNotice],
+    at: DateTime<Utc>,
+    timezone: &str,
+) -> Notification {
+    let stamp = at.format("%Y%m%d%H%M");
+    let household = held.iter().any(|h| h.household);
+    let id = match household {
+        true => per_device_notification_id(&format!("quiet-{stamp}"), device_id),
+        false => format!("{OWN_SUMMARY_PREFIX}{stamp}-{device_id}"),
+    };
+    let held: Vec<&Notification> = held.iter().map(|h| &h.notification).collect();
+    let lead = held
+        .iter()
+        .copied()
+        .rev()
+        .find(|n| flag(n, LEADS_MORNING_KEY));
     let rest: Vec<&Notification> = held
         .iter()
+        .copied()
         .filter(|n| lead.is_none_or(|lead| !std::ptr::eq(*n, lead)))
         .collect();
-    let mut lines: Vec<String> = rest.iter().take(NAMED).map(|n| n.title.clone()).collect();
-    if rest.len() > NAMED {
-        lines.push(format!("and {} more", rest.len() - NAMED));
-    }
+    let said = said_lines(&rest, at, timezone).join("\n");
     let (title, body, data) = match lead {
-        Some(lead) if lines.is_empty() => {
-            (lead.title.clone(), lead.body.clone(), lead.data.clone())
-        }
         Some(lead) => (
             lead.title.clone(),
-            format!(
-                "{}\nAlso from quiet hours:\n{}",
-                lead.body,
-                lines.join("\n")
-            ),
+            format!("{}\nAlso from quiet hours:\n{said}", lead.body),
             lead.data.clone(),
         ),
         None => (
-            match held.len() {
-                1 => "1 notice from quiet hours".to_string(),
-                n => format!("{n} notices from quiet hours"),
-            },
-            lines.join("\n"),
-            held.last().and_then(|n| n.data.clone()),
+            format!("{} notices from quiet hours", held.len()),
+            said,
+            Some(OpenScreen::Notifications.data()),
         ),
     };
     Notification {
-        id: format!("quiet-{}:{device_id}", at.format("%Y%m%d%H%M")),
+        id,
         target: device_id.to_string(),
         category: "info".to_string(),
         title,
         body,
         timestamp: at.to_rfc3339(),
-        data,
+        data: match household {
+            true => for_household(data),
+            false => data,
+        },
     }
+}
+
+/// Whether `later` tells of the same thing again. One waiting for an answer is a thing of its own
+/// unless it says the same: two suggestions, or two reminders, share a title and nothing else.
+fn repeats(earlier: &Notification, later: &Notification) -> bool {
+    earlier.title == later.title
+        && earlier.category == later.category
+        && (later.category != "action_required" || earlier.body == later.body)
+}
+
+/// A line for each thing that happened, in the order it first did. Repeats are one line with a
+/// count, the last one's time and its text, so an alert that went off all night does not push
+/// everything else out.
+fn said_lines(notices: &[&Notification], now: DateTime<Utc>, timezone: &str) -> Vec<String> {
+    const NAMED: usize = 6;
+    let mut groups: Vec<(usize, &Notification)> = Vec::new();
+    for &notice in notices {
+        match groups.iter_mut().find(|(_, n)| repeats(n, notice)) {
+            Some(group) => *group = (group.0 + 1, notice),
+            None => groups.push((1, notice)),
+        }
+    }
+    let mut lines: Vec<String> = groups
+        .iter()
+        .take(NAMED)
+        .map(|(times, last)| {
+            let mut line = last.title.clone();
+            if *times > 1 {
+                line.push_str(&format!(", {times} times"));
+                if let Ok(when) = DateTime::parse_from_rfc3339(&last.timestamp) {
+                    let clock = local_clock_label(when.with_timezone(&Utc), now, timezone);
+                    line.push_str(&format!(", last at {clock}"));
+                }
+            }
+            let text = one_line(&last.body);
+            if !text.is_empty() {
+                line.push_str(&format!(": {}", clip(&text, QUOTED_BYTES)));
+            }
+            line
+        })
+        .collect();
+    let unnamed: usize = groups.iter().skip(NAMED).map(|(times, _)| times).sum();
+    if unnamed > 0 {
+        lines.push(format!("and {unnamed} more"));
+    }
+    lines
+}
+
+/// A body's words on one line without their Markdown. Its line marks go before the lines are
+/// joined: a phone knows a heading or a bullet only at the start of a line.
+fn one_line(body: &str) -> String {
+    let mut out = String::new();
+    for line in body.lines().map(str::trim).filter(|line| !is_hr(line)) {
+        let words = strip_inline_md(strip_line_prefix(line));
+        let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        if words.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            let paused = out.ends_with(['.', ',', ':', ';', '!', '?']);
+            out.push_str(if paused { " " } else { ", " });
+        }
+        out.push_str(&words);
+    }
+    out
 }
 
 /// How asking a phone's push service to wake it went.
@@ -326,30 +443,128 @@ mod tests {
         assert!(passes_quiet_hours(&n));
     }
 
+    fn held(title: &str, body: &str, timestamp: &str) -> Notification {
+        let mut n = notice(0, 0, None).notification;
+        n.title = title.into();
+        n.body = body.into();
+        n.timestamp = timestamp.into();
+        n
+    }
+
+    fn household(notification: Notification) -> HeldNotice {
+        HeldNotice {
+            notification,
+            household: true,
+        }
+    }
+
+    /// A phone that becomes a guest's must not keep a summary that repeats household notices.
+    #[test]
+    fn the_morning_notice_says_whether_it_repeats_the_households_words() {
+        use crate::mcp::domain::notification_history::is_household_copy;
+        let theirs = HeldNotice {
+            household: false,
+            ..household(notice(0, 0, None).notification)
+        };
+        let own = morning_notice("phone", std::slice::from_ref(&theirs), now(), "UTC");
+        assert!(!is_household_copy(&own.id, "phone"), "{}", own.id);
+        assert!(own.id.starts_with(OWN_SUMMARY_PREFIX), "{}", own.id);
+        assert!(own.data.unwrap().get(AUDIENCE_KEY).is_none());
+
+        // One household notice among them is enough to mark the whole summary.
+        let mixed = [household(notice(0, 0, None).notification), theirs];
+        let both = morning_notice("phone", &mixed, now(), "UTC");
+        assert!(is_household_copy(&both.id, "phone"), "{}", both.id);
+        assert_eq!(both.data.unwrap()[AUDIENCE_KEY], HOUSEHOLD_AUDIENCE);
+    }
+
     #[test]
     fn the_morning_notice_names_what_was_held() {
-        let held: Vec<Notification> = (1..=8)
+        let held: Vec<HeldNotice> = (1..=8)
             .map(|i| {
-                let mut n = notice(0, 0, None).notification;
-                n.title = format!("Notice {i}");
+                let mut n = held(&format!("Notice {i}"), &format!("Thing {i}\nhappened."), "");
                 n.data = Some(json!({"open": "chat", "session_id": format!("s{i}")}));
-                n
+                household(n)
             })
             .collect();
-        let morning = morning_notice("phone", &held, now());
+        let morning = morning_notice("phone", &held, now(), "UTC");
         assert_eq!(morning.title, "8 notices from quiet hours");
         assert_eq!(morning.body.lines().count(), 7);
+        assert!(morning.body.starts_with("Notice 1: Thing 1, happened.\n"));
         assert!(morning.body.ends_with("and 2 more"));
         assert_eq!(morning.target, "phone");
         assert_eq!(
-            morning.data.unwrap()["session_id"],
-            "s8",
-            "it opens the newest"
+            morning.data.unwrap(),
+            json!({"open": "notifications", AUDIENCE_KEY: HOUSEHOLD_AUDIENCE})
         );
+    }
+
+    #[test]
+    fn two_things_waiting_for_an_answer_are_two_lines_though_they_share_a_title() {
+        let asked = |body: &str| Notification {
+            category: "action_required".into(),
+            ..held("Reminder", body, "2026-11-13T05:00:00+00:00")
+        };
+        let all = [
+            asked("Take your tablets"),
+            asked("Call the garage"),
+            asked("Call the garage"),
+        ]
+        .map(household);
         assert_eq!(
-            morning_notice("phone", &held[..1], now()).title,
-            "1 notice from quiet hours"
+            morning_notice("phone", &all, now(), "UTC").body,
+            "Reminder: Take your tablets\nReminder, 2 times, last at 05:00: Call the garage"
         );
+    }
+
+    #[test]
+    fn markdown_is_taken_out_before_the_lines_are_joined() {
+        assert_eq!(
+            one_line("## Top news\n\n- **Rain** in Nairobi\n- Fuel prices up.\n---\nMore [here](https://x.y)"),
+            "Top news, Rain in Nairobi, Fuel prices up. More here"
+        );
+    }
+
+    #[test]
+    fn an_alert_that_went_off_all_night_is_one_line_with_its_last_time() {
+        let night: DateTime<Utc> = "2026-12-24T05:00:00Z".parse().unwrap();
+        let mut all: Vec<Notification> = (1..=8)
+            .map(|i| {
+                held(
+                    "Late night gate alert",
+                    &format!("Camera c920 saw someone, visit {i}."),
+                    &format!("2026-12-24T00:0{i}:00+00:00"),
+                )
+            })
+            .collect();
+        all.insert(
+            3,
+            held("Your news is ready", "", "2026-12-24T00:30:00+00:00"),
+        );
+        let morning = morning_notice(
+            "phone",
+            &all.into_iter().map(household).collect::<Vec<_>>(),
+            night,
+            "Africa/Nairobi",
+        );
+        assert_eq!(morning.title, "9 notices from quiet hours");
+        assert_eq!(
+            morning.body,
+            "Late night gate alert, 8 times, last at 03:08: Camera c920 saw someone, visit 8.\n\
+             Your news is ready"
+        );
+    }
+
+    #[test]
+    fn a_long_text_is_cut_in_the_summary() {
+        let all = [
+            held("Morning brief", &"rain ".repeat(100), ""),
+            held("Other", "", ""),
+        ]
+        .map(household);
+        let morning = morning_notice("phone", &all, now(), "UTC");
+        let first = morning.body.lines().next().unwrap();
+        assert!(first.len() <= "Morning brief: ".len() + QUOTED_BYTES);
     }
 
     #[test]
@@ -359,7 +574,7 @@ mod tests {
             n.title = title.into();
             n.body = format!("{title}, in full.");
             n.data = Some(data);
-            n
+            household(n)
         };
         let held = vec![
             titled("Daily Brief check", json!({"open": "schedule"})),
@@ -369,21 +584,18 @@ mod tests {
             ),
             titled("Your news is ready", json!({"open": "news"})),
         ];
-        let morning = morning_notice("phone", &held, now());
+        let morning = morning_notice("phone", &held, now(), "UTC");
         assert_eq!(morning.title, "Your Pond lost power");
         assert_eq!(
             morning.body,
-            "Your Pond lost power, in full.\nAlso from quiet hours:\nDaily Brief check\nYour news is ready"
+            "Your Pond lost power, in full.\nAlso from quiet hours:\nDaily Brief check: \
+             Daily Brief check, in full.\nYour news is ready: Your news is ready, in full."
         );
         assert_eq!(
             morning.data.unwrap()["kind"],
             "pond_lost_power",
             "a tap opens the outage"
         );
-
-        let alone = morning_notice("phone", &held[1..2], now());
-        assert_eq!(alone.title, "Your Pond lost power");
-        assert_eq!(alone.body, "Your Pond lost power, in full.");
     }
 
     #[test]

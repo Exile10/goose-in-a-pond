@@ -501,6 +501,16 @@ impl HookSpec {
         }
     }
 
+    /// Whether it waits for what a camera or a sensor saw ([`SourceKind::shows_the_home`]).
+    pub fn shows_the_home(&self) -> bool {
+        match self {
+            Self::Event { source_id, .. } => {
+                split_source_id(source_id).is_some_and(|(kind, _)| kind.shows_the_home())
+            }
+            _ => false,
+        }
+    }
+
     /// When a clock hook first fires, from `now`; `None` for a hook that waits for an event.
     pub fn first_fire(&self, now: DateTime<Utc>, tz: Tz) -> Option<DateTime<Utc>> {
         match self {
@@ -716,6 +726,11 @@ impl Hook {
             last_fired_at: None,
             created_at: now,
         }
+    }
+
+    /// Whether `event`, seen at `now`, fires this hook on a to-do `owner` keeps.
+    pub fn fires_on(&self, event: &HookEvent, owner: &str, now: DateTime<Utc>) -> bool {
+        self.spec.matches(event, owner) && self.cooled_down(now)
     }
 
     /// Whether an event may fire it now, or it fired too recently.
@@ -1020,6 +1035,12 @@ impl SourceKind {
     /// Whether only one member's rows hold it, so a hook may name only the caller's own.
     fn is_members_own(self) -> bool {
         matches!(self, Self::WebWatch | Self::Cart | Self::Connector)
+    }
+
+    /// Whether its events say what a camera or a sensor saw, which is the home's: a guest is not
+    /// offered one, and a hook on one does not fire for them.
+    pub fn shows_the_home(self) -> bool {
+        matches!(self, Self::Camera | Self::Sensor)
     }
 }
 
@@ -1472,7 +1493,7 @@ fn connector_sentence(id: &str, name: &str, event: &str, filter: Option<&str>) -
 }
 
 /// An id as a name: `camera-1` is "Camera 1".
-fn plain_name(id: &str) -> String {
+pub fn plain_name(id: &str) -> String {
     capitalised(id.replace(['-', '_'], " ").trim())
 }
 

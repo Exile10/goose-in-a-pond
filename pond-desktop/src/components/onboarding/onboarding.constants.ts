@@ -121,3 +121,6 @@ export const DEFAULT_DRAFT: OnboardingDraft = {
   enableHomeAssistant: false,
   enableCalendar: false,
 };
+
+/** Where this browser keeps the language last saved in setup, which cannot read a profile back. */
+export const SETUP_LANGUAGE_KEY = "giap-setup-language";

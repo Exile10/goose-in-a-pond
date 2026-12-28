@@ -1,5 +1,6 @@
 use super::*;
 use crate::db::Database;
+use crate::sqlite_profile::SqliteProfileRepository;
 use crate::sqlite_proposal::SqliteProposalRepository;
 use crate::sqlite_reminder::SqliteReminderRepository;
 use chrono::Duration;
@@ -281,10 +282,15 @@ async fn replacing_hooks_replaces_them_all_and_deleting_a_place_takes_its_hooks(
 
 #[tokio::test]
 async fn the_engine_runs_over_sqlite_from_hook_to_answer() {
-    let (repo, _, _tmp) = pond().await;
+    let (repo, pool, _tmp) = pond().await;
     let repo = Arc::new(repo);
     let notifier = Arc::new(MockMemberNotifier::new().with_devices("jerry", &["phone"]));
-    let engine = TodoHookEngine::new(repo.clone(), repo.clone(), notifier.clone());
+    let engine = TodoHookEngine::new(
+        repo.clone(),
+        repo.clone(),
+        notifier.clone(),
+        Arc::new(SqliteProfileRepository::new(pool)),
+    );
     let place = home("jerry");
     repo.add_place(&place).await.unwrap();
     let catalog = HookCatalog {

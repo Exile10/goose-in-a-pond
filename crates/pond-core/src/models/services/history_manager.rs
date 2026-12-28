@@ -3,6 +3,7 @@
 //! [`HistoryManager`] keeps whole turns newest-first within a character budget; splitting one
 //! orphans a tool result. Output is oldest-first for `InferenceProvider::stream_chat`.
 
+use crate::models::domain::audio_input::as_history;
 use crate::models::domain::message::{ChatMessage, Role};
 use crate::user_data::domain::session::SessionMessage;
 
@@ -23,7 +24,16 @@ impl HistoryManager {
             return Vec::new();
         }
 
-        let messages: Vec<ChatMessage> = stored.iter().map(|s| s.message.clone()).collect();
+        let messages: Vec<ChatMessage> = stored
+            .iter()
+            .map(|s| {
+                let mut message = s.message.clone();
+                if message.role == Role::User {
+                    message.content = as_history(&message.content).to_string();
+                }
+                message
+            })
+            .collect();
 
         let turns = group_into_turns(&messages);
 
@@ -94,6 +104,21 @@ mod tests {
     fn empty_history_returns_empty() {
         let mgr = HistoryManager::new(10000);
         assert!(mgr.build_history(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_wordless_turn_is_shown_as_one_heard_then() {
+        use crate::models::domain::audio_input::HISTORY_VOICE_NOTE_PLACEHOLDER;
+        let stored = vec![
+            session_msg(Role::User, "[spoken]"),
+            session_msg(Role::Assistant, "It is nine."),
+            session_msg(Role::User, "[Voice note]"),
+            session_msg(Role::Assistant, "[spoken]"),
+        ];
+        let result = HistoryManager::new(10000).build_history(&stored);
+        assert_eq!(result[0].content, HISTORY_VOICE_NOTE_PLACEHOLDER);
+        assert_eq!(result[2].content, HISTORY_VOICE_NOTE_PLACEHOLDER);
+        assert_eq!(result[3].content, "[spoken]", "a reply is left as written");
     }
 
     #[test]

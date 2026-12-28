@@ -265,6 +265,9 @@ con.execute(
     "ON CONFLICT(job) DO UPDATE SET last_run_at = excluded.last_run_at",
     ("titling", at.replace(microsecond=0).isoformat().replace("+00:00", "Z")),
 )
+# And that run only. The engine's first tick comes about when the first pass ends, so on some runs
+# that server had just worked on a long task, which the restart pass reads as a clock made up.
+con.execute("DELETE FROM lane_job_runs WHERE job <> 'titling'")
 # A memory with no vector; the restart pass asserts the embedding slot embeds it
 # (live_checks.UNEMBEDDED_BEFORE_RESTART_ID).
 con.execute(
@@ -400,7 +403,7 @@ if [ "$AUTH_OK" -eq 1 ]; then
   if ! POND_DATA_DIR="$AUTH_DIR" POND_SERVER_BIN="$BIN" python3 scripts/setup_code_checks.py network-status; then
     RC=1
   fi
-  # The connections settings: token-only, every link in one read, and the claimant may change them.
+  # The connections settings: token-only, every link in one read, and who may change them.
   if ! POND_DATA_DIR="$AUTH_DIR" POND_SERVER_BIN="$BIN" python3 scripts/setup_code_checks.py connections; then
     RC=1
   fi

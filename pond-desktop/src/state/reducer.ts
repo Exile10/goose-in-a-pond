@@ -1,3 +1,4 @@
+import { typedWithVoiceNote } from "./messageNote";
 import {
   type DesktopMode,
   type GuiSection,
@@ -9,7 +10,7 @@ import type {
   DebriefContext,
   HouseholdNotice,
 } from "../api/types";
-import { mergeNotices } from "./householdNotices";
+import { mergeNotices, type RequestedPlace } from "./householdNotices";
 import { defaultServerUrl } from "../api/PondApiClient";
 import { isDesktopShell } from "../shell";
 import { markdownToPlainText } from "../lib/markdownBlocks";
@@ -38,6 +39,7 @@ export interface ContextCard {
 }
 
 const TRANSCRIPT_CAP = 50;
+const RUN_CAP = 50;
 
 export interface LastResponseMeta {
   modelName: string;
@@ -91,6 +93,8 @@ export interface AppState {
   requestedConversation: string | null;
   /** A web watch a notification asked to open; the watches screen takes it once. */
   requestedWatch: string | null;
+  /** Anything else a notification asked to open; the screen it is on takes it once. */
+  requestedPlace: RequestedPlace | null;
 }
 
 export type AppAction =
@@ -107,6 +111,7 @@ export type AppAction =
   | { type: "SET_VOICE_ERROR"; payload: string | null }
   | { type: "APPEND_TRANSCRIPT"; payload: TranscriptMessage }
   | { type: "APPEND_AGENT_TOKEN"; payload: { token: string; done: boolean } }
+  | { type: "SET_HEARD_WORDS"; payload: string }
   | { type: "CLEAR_TRANSCRIPT" }
   | { type: "PUSH_CONTEXT_CARD"; payload: ContextCard }
   | {
@@ -119,7 +124,8 @@ export type AppAction =
   | { type: "SET_NEEDS_ONBOARDING"; payload: boolean }
   | { type: "SCHEDULE_RESULT"; payload: ScheduleToast }
   | { type: "DISMISS_TOAST"; payload: string }
-  | { type: "SET_SCHEDULE_RUNS"; payload: ScheduleRunNotification[] }
+  /** Runs read from the Pond, added to those listed, which know whether they were read here. */
+  | { type: "MERGE_SCHEDULE_RUNS"; payload: ScheduleRunNotification[] }
   | { type: "ADD_SCHEDULE_RUN"; payload: ScheduleRunNotification }
   | {
       type: "UPDATE_SCHEDULE_RUN";
@@ -134,6 +140,8 @@ export type AppAction =
   | { type: "MARK_ALL_RUNS_READ" }
   /** History or live notices, already under their household ids; merged by id. */
   | { type: "MERGE_HOUSEHOLD_NOTICES"; payload: HouseholdNotice[] }
+  /** This browser became someone else's: drop the notices, runs and pop-ups of the viewer before. */
+  | { type: "FORGET_NOTICES" }
   | { type: "MARK_NOTICES_READ"; payload: string[] }
   | { type: "SET_NOTICE_FEED_FAILED"; payload: boolean }
   | { type: "SET_DEBRIEF_CONTEXT"; payload: DebriefContext | null }
@@ -141,6 +149,8 @@ export type AppAction =
   | { type: "TAKE_CONVERSATION_REQUEST" }
   | { type: "REQUEST_WATCH"; payload: string }
   | { type: "TAKE_WATCH_REQUEST" }
+  | { type: "REQUEST_PLACE"; payload: RequestedPlace }
+  | { type: "TAKE_PLACE_REQUEST" }
   | { type: "CLEAR_DEBRIEF_CONTEXT" };
 
 let _transcriptIdCounter = 0;
@@ -193,6 +203,7 @@ export function buildInitialState(): AppState {
     debriefContext: null,
     requestedConversation: null,
     requestedWatch: null,
+    requestedPlace: null,
   };
 }
 
@@ -255,6 +266,16 @@ export function reducer(state: AppState, action: AppAction): AppState {
           ? updated.slice(updated.length - TRANSCRIPT_CAP)
           : updated;
       return { ...state, transcript: trimmed };
+    }
+
+    // The words made out in the last request, whose transcript had none.
+    case "SET_HEARD_WORDS": {
+      const last = state.transcript.map((m) => m.role).lastIndexOf("user");
+      if (last < 0 || typedWithVoiceNote(state.transcript[last].text) !== "") return state;
+      return {
+        ...state,
+        transcript: state.transcript.map((m, i) => (i === last ? { ...m, text: action.payload } : m)),
+      };
     }
 
     case "APPEND_AGENT_TOKEN": {
@@ -345,8 +366,13 @@ export function reducer(state: AppState, action: AppAction): AppState {
         ),
       };
 
-    case "SET_SCHEDULE_RUNS": {
-      const runs = action.payload;
+    case "MERGE_SCHEDULE_RUNS": {
+      const readHere = new Map(state.scheduleRuns.map((r) => [r.id, r.read]));
+      const fresh = action.payload.map((r) => ({ ...r, read: readHere.get(r.id) ?? r.read }));
+      const ids = new Set(fresh.map((r) => r.id));
+      const runs = [...state.scheduleRuns.filter((r) => !ids.has(r.id)), ...fresh]
+        .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
+        .slice(0, RUN_CAP);
       return {
         ...state,
         scheduleRuns: runs,
@@ -358,7 +384,7 @@ export function reducer(state: AppState, action: AppAction): AppState {
       const run = action.payload;
       // Avoid duplicates — replace if same id exists (e.g. running -> completed)
       const filtered = state.scheduleRuns.filter((r) => r.id !== run.id);
-      const updated = [run, ...filtered].slice(0, 50);
+      const updated = [run, ...filtered].slice(0, RUN_CAP);
       return {
         ...state,
         scheduleRuns: updated,
@@ -411,6 +437,17 @@ export function reducer(state: AppState, action: AppAction): AppState {
         householdNotices: mergeNotices(state.householdNotices, action.payload),
       };
 
+    case "FORGET_NOTICES":
+      return {
+        ...state,
+        householdNotices: [],
+        scheduleRuns: [],
+        unreadRunCount: 0,
+        scheduleToasts: [],
+        latestScheduleResult: null,
+        debriefContext: null,
+      };
+
     case "MARK_NOTICES_READ": {
       const ids = new Set(action.payload);
       return {
@@ -445,6 +482,12 @@ export function reducer(state: AppState, action: AppAction): AppState {
 
     case "TAKE_WATCH_REQUEST":
       return state.requestedWatch === null ? state : { ...state, requestedWatch: null };
+
+    case "REQUEST_PLACE":
+      return { ...state, requestedPlace: action.payload };
+
+    case "TAKE_PLACE_REQUEST":
+      return state.requestedPlace === null ? state : { ...state, requestedPlace: null };
 
     default:
       return state;

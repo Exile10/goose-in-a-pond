@@ -19,8 +19,11 @@ pub struct SavedEdit {
 pub trait SavedItemRepository: Send + Sync {
     async fn create(&self, item: &SavedItem) -> Result<()>;
     async fn get(&self, id: &str) -> Result<Option<SavedItem>>;
-    /// The member's own cards and the household's shared ones, newest first; only `collection`'s
-    /// and `kind`'s when given.
+    /// The card `id` if the member can see it: their own, or one shared with the household they are
+    /// no guest of. [`Self::get`] asks nobody.
+    async fn get_visible(&self, member: &str, id: &str) -> Result<Option<SavedItem>>;
+    /// The cards the member can see, newest first: their own, and unless they are a guest the
+    /// household's shared ones; only `collection`'s and `kind`'s when given.
     async fn list_visible(
         &self,
         member: &str,

@@ -4,6 +4,7 @@
 //! written (cross-database transactions aren't atomic under WAL), hence orphans are expected.
 //! Similarity is brute-force cosine on purpose: sub-millisecond at household scale.
 
+use crate::notice_reach::{is_a_guest, is_a_guests_view_of_the_home, is_no_household_copy};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
@@ -350,38 +351,63 @@ fn liveness_sql(corpus: Corpus) -> &'static str {
     }
 }
 
+/// A guest's camera and sensor items, which `sqlite_context` shows nobody either.
+fn guests_home() -> String {
+    is_a_guests_view_of_the_home("sys.", "s.source_kind", "s.profile_id")
+}
+
 /// Scope as SQL in the `WHERE`: post-filtering would let hidden rows take top-K slots.
 fn scope_sql(corpus: Corpus, scope: &ProfileScope) -> (String, Option<String>) {
     match (corpus, scope) {
         (_, ProfileScope::Guest) => ("AND 1 = 0".into(), None),
+        (Corpus::Context, ProfileScope::Household) => (format!("AND NOT {}", guests_home()), None),
         (_, ProfileScope::Household) => (String::new(), None),
+        // Like `sqlite_memory::scope_sql`: an unattributed memory is the household's, so no guest's.
         (Corpus::Memory, ProfileScope::Owner(id)) => (
-            // Like `sqlite_memory::scope_sql`: unattributed memories are shared household context.
-            "AND (s.profile_id = ? OR s.profile_id IS NULL)".into(),
+            format!(
+                "AND EXISTS (SELECT 1 FROM (SELECT ? AS id) me \
+                 WHERE s.profile_id = me.id OR (s.profile_id IS NULL AND NOT {}))",
+                is_a_guest("sys.", "me.id"),
+            ),
             Some(id.clone()),
         ),
         (Corpus::Context, ProfileScope::Owner(id)) => {
             // `profile_id` is NOT NULL here; an `IS NULL` limb would only add a hiding place.
-            ("AND s.profile_id = ?".into(), Some(id.clone()))
+            (
+                format!("AND s.profile_id = ? AND NOT {}", guests_home()),
+                Some(id.clone()),
+            )
         }
         // No `IS NULL` limb, unlike Memory: an unattributed session is a guest's, not shared.
         (Corpus::Summary, ProfileScope::Owner(id)) => {
             ("AND s.profile_id = ?".into(), Some(id.clone()))
         }
+        // The household's notices are not a guest's, nor is a copy of one their phone was sent
+        // while they were a member.
         (Corpus::Notice, ProfileScope::Owner(id)) => (
-            "AND (s.shared = 1 OR EXISTS (SELECT 1 FROM sys.notification_history_recipients r \
-             JOIN sys.devices d ON d.id = r.device_id \
-             WHERE r.notification_id = s.id AND d.profile_id = ?))"
-                .into(),
+            format!(
+                "AND EXISTS (SELECT 1 FROM (SELECT ? AS id) me \
+                 WHERE (s.shared = 1 AND NOT {guest}) \
+                    OR EXISTS (SELECT 1 FROM sys.notification_history_recipients r \
+                               JOIN sys.devices d ON d.id = r.device_id \
+                               WHERE r.notification_id = s.id AND d.profile_id = me.id \
+                                 AND (NOT {guest} OR {own})))",
+                guest = is_a_guest("sys.", "me.id"),
+                own = is_no_household_copy("s.id", "d.id"),
+            ),
+            Some(id.clone()),
+        ),
+        // What a member shared, and the household's own reports, are not a guest's.
+        (Corpus::Personal | Corpus::Report, ProfileScope::Owner(id)) => (
+            format!(
+                "AND EXISTS (SELECT 1 FROM (SELECT ? AS id) me \
+                 WHERE s.profile_id = me.id OR (s.shared = 1 AND NOT {}))",
+                is_a_guest("sys.", "me.id"),
+            ),
             Some(id.clone()),
         ),
         (
-            Corpus::Personal
-            | Corpus::Message
-            | Corpus::Digest
-            | Corpus::Story
-            | Corpus::Report
-            | Corpus::Idea,
+            Corpus::Message | Corpus::Digest | Corpus::Story | Corpus::Idea,
             ProfileScope::Owner(id),
         ) => (
             "AND (s.profile_id = ? OR s.shared = 1)".into(),
@@ -933,7 +959,7 @@ mod tests {
         .unwrap();
     }
 
-    fn entry(id: &str, v: Vec<f32>) -> VectorEntry {
+    pub(super) fn entry(id: &str, v: Vec<f32>) -> VectorEntry {
         VectorEntry {
             corpus: Corpus::Memory,
             row_id: id.to_string(),
@@ -1296,7 +1322,7 @@ mod tests {
         // Household is unrestricted, and an owner is restricted with a bind.
         assert_eq!(scope_sql(Corpus::Memory, &ProfileScope::Household).0, "");
         let (pred, bind) = scope_sql(Corpus::Memory, &ProfileScope::Owner("jerry".into()));
-        assert!(pred.contains("profile_id = ?"), "got: {pred}");
+        assert!(pred.contains("s.profile_id = me.id"), "got: {pred}");
         assert_eq!(bind.as_deref(), Some("jerry"));
     }
 
@@ -1340,6 +1366,22 @@ mod tests {
             "an owner must see their own rows and unattributed household ones, \
              and never another member's"
         );
+
+        sqlx::query("UPDATE profiles SET role = 'guest' WHERE id = 'jerry'")
+            .execute(&db.system)
+            .await
+            .unwrap();
+        let visiting = index
+            .search(
+                &[1.0, 0.0],
+                "nomic-embed-text-v1.5",
+                &ProfileScope::Owner("jerry".into()),
+                10,
+            )
+            .await
+            .unwrap();
+        let ids: Vec<&str> = visiting.iter().map(|h| h.row_id.as_str()).collect();
+        assert_eq!(ids, vec!["mine"], "a guest was handed a shared memory");
     }
 }
 
@@ -1961,6 +2003,129 @@ mod write_through_tests {
             .unwrap();
         rows.sort_by(|a, b| a.row_id.cmp(&b.row_id));
         rows
+    }
+
+    /// A turn's recall and the context tool read through here, so a changed role counts in both.
+    #[tokio::test]
+    async fn a_guest_recalls_no_household_notice_and_no_camera_item() {
+        let tmp = TempDir::new().unwrap();
+        let db = crate::db::Database::init(tmp.path()).await.unwrap();
+        let index = SqliteVectorIndex::new(db.vectors.clone());
+        household_with_everything(&db.system).await;
+        for statement in [
+            // A household notice's copy, recorded for her phone alone.
+            "INSERT INTO notification_history (id, audience, category, title, body, timestamp) \
+             VALUES ('n3:mums-phone', 'devices', 'alert', 'Front door', 'Somebody is there.', \
+             '2026-11-14T09:00:00+03:00')",
+            "INSERT INTO notification_history_recipients (notification_id, device_id) VALUES \
+             ('n3:mums-phone', 'mums-phone')",
+            "INSERT INTO context_sources (id, kind, provider, profile_id, created_at) VALUES \
+             ('camera:door', 'camera', 'door', 'mum', '2026-11-01T00:00:00Z'), \
+             ('mail:mum', 'mail', 'imap', 'mum', '2026-11-01T00:00:00Z')",
+            "INSERT INTO context_items (id, source_id, external_id, profile_id, source_kind, \
+             item_kind, occurred_at, ingested_at, title, body, participants, sensitivity) VALUES \
+             ('seen', 'camera:door', 'e1', 'mum', 'camera', 'message', '2026-11-14T09:00:00Z', \
+              '2026-11-14T09:00:00Z', 'person at door', '', '[]', 'sensitive'), \
+             ('letter', 'mail:mum', 'e2', 'mum', 'mail', 'message', '2026-11-14T09:00:00Z', \
+              '2026-11-14T09:00:00Z', 'Your ticket', '', '[]', 'sensitive')",
+        ] {
+            sqlx::query(statement).execute(&db.system).await.unwrap();
+        }
+        for (corpus, id) in [
+            (Corpus::Notice, "n1"),
+            (Corpus::Notice, "n2"),
+            (Corpus::Notice, "n3:mums-phone"),
+            (Corpus::Context, "seen"),
+            (Corpus::Context, "letter"),
+        ] {
+            let vector = VectorEntry {
+                corpus,
+                ..super::tests::entry(id, vec![1.0, 0.0])
+            };
+            index.upsert(&vector).await.unwrap();
+        }
+        let mum = ProfileScope::Owner("mum".into());
+        for (role, expected) in [
+            (
+                "member",
+                vec!["letter", "n1", "n2", "n3:mums-phone", "seen"],
+            ),
+            ("guest", vec!["letter", "n2"]),
+        ] {
+            sqlx::query("UPDATE profiles SET role = ? WHERE id = 'mum'")
+                .bind(role)
+                .execute(&db.system)
+                .await
+                .unwrap();
+            let model = "nomic-embed-text-v1.5";
+            let resolved = index
+                .search_resolved(&[1.0, 0.0], model, &mum, 10)
+                .await
+                .unwrap();
+            let mut ids: Vec<&str> = resolved.iter().map(|h| h.row_id.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "{role}");
+            let plain = index.search(&[1.0, 0.0], model, &mum, 10).await.unwrap();
+            assert_eq!(plain.len(), expected.len(), "{role}");
+        }
+    }
+
+    /// What nobody owns is the household's, and so is what a member shared with it.
+    #[tokio::test]
+    async fn a_guest_recalls_no_household_report_and_nothing_a_member_shared() {
+        let tmp = TempDir::new().unwrap();
+        let db = crate::db::Database::init(tmp.path()).await.unwrap();
+        let index = SqliteVectorIndex::new(db.vectors.clone());
+        household_with_everything(&db.system).await;
+        for statement in [
+            "INSERT INTO long_tasks (id, owner_profile_id, scope, goal, state, max_steps, \
+             created_at, updated_at) VALUES \
+             ('house', NULL, 'household', 'Plan the week', 'completed', 5, '2026-11-01', \
+              '2026-11-01'), \
+             ('mums', 'mum', 'owner', 'Find a clinic', 'completed', 5, '2026-11-01', '2026-11-01')",
+            "INSERT INTO long_task_artifacts (id, task_id, kind, title, summary, body, tokens, \
+             created_at) VALUES \
+             ('house-report', 'house', 'findings', 'The week', 'Away on Friday.', 'All of it.', \
+              10, '2026-11-01'), \
+             ('mums-report', 'mums', 'findings', 'Clinics', 'Two are open.', 'Both of them.', \
+              10, '2026-11-01')",
+            "INSERT INTO saved_items (id, profile_id, kind, title, fields, body, shared, \
+             created_at, updated_at) VALUES \
+             ('codes', 'jerry', 'note', 'Gate codes', '{}', 'For the house.', 1, '2026-11-01', \
+              '2026-11-01')",
+        ] {
+            sqlx::query(statement).execute(&db.system).await.unwrap();
+        }
+        index_everything(&index).await;
+
+        let mum = ProfileScope::Owner("mum".into());
+        let own = [
+            "personal:saved:recipe",
+            "personal:saved:gift",
+            "report:mums-report",
+        ];
+        let households = ["personal:saved:codes", "report:house-report"];
+        for (role, reads) in [("member", true), ("guest", false), ("member", true)] {
+            sqlx::query("UPDATE profiles SET role = ? WHERE id = 'mum'")
+                .bind(role)
+                .execute(&db.system)
+                .await
+                .unwrap();
+            let ids = found(&index, &mum, &Exclusions::default()).await;
+            for id in own {
+                assert!(ids.contains(&id.to_string()), "{role} {id}: {ids:?}");
+            }
+            for id in households {
+                assert_eq!(ids.contains(&id.to_string()), reads, "{role} {id}: {ids:?}");
+            }
+        }
+        let jerry = ProfileScope::Owner("jerry".into());
+        for (scope, who) in [(jerry, "a member"), (ProfileScope::Household, "the home")] {
+            let ids = found(&index, &scope, &Exclusions::default()).await;
+            for id in households {
+                assert!(ids.contains(&id.to_string()), "{who} {id}: {ids:?}");
+            }
+        }
     }
 
     #[tokio::test]

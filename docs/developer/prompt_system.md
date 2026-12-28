@@ -118,6 +118,8 @@ A turn that carries an image before the encoder is ready is refused (409 `vision
 | Extras | `GET\|POST /api/v1/agent/extras`, `DELETE /api/v1/agent/extras/{key}` | `pond-server agent extras` (list) |
 | Skills | `GET\|POST /api/v1/skills`, `PUT\|DELETE /api/v1/skills/{id}` | `pond-server skills list\|add\|toggle\|remove` |
 
+- The reads give a visitor (a guest, or a phone linked to nobody in a home of several) none of the
+  household's own words: the shipped text of an edited built-in, and a blank for the rest.
 - `PUT /prompts/{name}` creates or edits a template. Built-ins (`is_system`) cannot be deleted.
   A template under a new name is stored but cannot be selected: `prompt_style` accepts only the
   four built-ins. To change the wording, edit a built-in or set `custom_system_prompt`.
@@ -130,7 +132,7 @@ A turn that carries an image before the encoder is ready is refused (409 `vision
   the turn is that member's, and the adapter renders it as `<member-notes>` in the turn's
   `<system-context>`, once per conversation (`member_notes_block`). The household's active extras
   and the speaker's share one cap.
-- `POST /skills` takes `name`, `content`, optional `description` (shown to the model every turn)
+- `POST /skills` takes `name`, `content` (not blank), optional `description` (shown to the model every turn)
   and `icon`; `PUT /skills/{id}` patches any of those or `active`.
 
 ## Agent settings that shape the turn

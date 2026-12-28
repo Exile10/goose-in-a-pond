@@ -51,7 +51,7 @@ fn engine(state: &AppState) -> Result<&Arc<dyn VoiceMatchEngine>, Refusal> {
     })
 }
 
-fn household_changed(state: &AppState) {
+pub(crate) fn household_changed(state: &AppState) {
     if let Some(room) = &state.room_voice {
         room.household_changed();
     }
@@ -133,6 +133,7 @@ async fn read_take(mut multipart: Multipart) -> Result<Take, Refusal> {
 /// `POST /api/v1/voice/takes`
 pub(crate) async fn post_take(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     multipart: Multipart,
 ) -> Result<Json<Value>, Refusal> {
     // Every sentence starts with the wake phrase: the room must not take the next one for a wake,
@@ -156,6 +157,7 @@ pub(crate) async fn post_take(
                 json!({"error": "profile_not_found"}),
             ));
         }
+        crate::member_access::require_manages(&state, &caller, id).await?;
     }
     // A retake must replace a take of this member's current run, or the run would come apart.
     if let Some(replaces) = &take.replaces {
@@ -257,6 +259,8 @@ pub(crate) async fn post_take(
             .update(&settings)
             .await
             .map_err(failed)?;
+        // Now, since the take itself may still fail.
+        household_changed(&state);
     }
 
     let heard = engine
@@ -351,8 +355,14 @@ pub(crate) async fn post_take(
     })))
 }
 
-/// `GET /api/v1/voice/prints`
-pub(crate) async fn get_prints(State(state): State<Arc<AppState>>) -> Result<Json<Value>, Refusal> {
+/// `GET /api/v1/voice/prints`: every member's, or only their own for a guest, and none for a phone
+/// linked to nobody.
+pub(crate) async fn get_prints(
+    State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
+) -> Result<Json<Value>, Refusal> {
+    let everyone = crate::member_access::lives_here(&state, &caller).await?;
+    let own = crate::member_access::member_of(&state, &caller).await;
     let engine = engine(&state)?;
     let status = engine.model_status();
     let prints = voice_prints(&state)
@@ -363,6 +373,7 @@ pub(crate) async fn get_prints(State(state): State<Arc<AppState>>) -> Result<Jso
     let profiles = state.profile_repo.list().await.map_err(failed)?;
     let rows: Vec<Value> = profiles
         .iter()
+        .filter(|profile| everyone || own.as_ref() == Some(&profile.id))
         .map(|profile| {
             let mine = by_member.iter().find(|m| m.profile_id == profile.id);
             json!({
@@ -389,8 +400,10 @@ pub(crate) async fn get_prints(State(state): State<Arc<AppState>>) -> Result<Jso
 /// `DELETE /api/v1/voice/prints/{profile_id}`: their voice only; their face and wake takes stay.
 pub(crate) async fn delete_prints(
     State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
     Path(profile_id): Path<String>,
 ) -> Result<StatusCode, Refusal> {
+    crate::member_access::require_manages(&state, &caller, &profile_id).await?;
     let deleted = voice_prints(&state)
         .delete_prints(&profile_id)
         .await

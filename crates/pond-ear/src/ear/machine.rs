@@ -11,7 +11,7 @@ use crate::score::{identify, Cohort, Policy, Print};
 use crate::Error;
 
 use super::aec::{Aec, AecConfig};
-use super::endpoint::{Endpoint, Endpointer, Outcome, Segmenter};
+use super::endpoint::{Endpoint, Endpointer, Outcome, Segment, Segmenter};
 use super::event::Event;
 use super::front::{Front, RATE};
 use super::parts::{SpeakerNet, VadSilero, WakeCnn};
@@ -264,6 +264,11 @@ impl Ear {
         self.state
     }
 
+    /// Speech is going on, whatever the state.
+    pub fn speaking(&self) -> bool {
+        self.endpointer.speaking()
+    }
+
     /// Whether the ear reports segments for a host-side wake detector instead of running its CNN.
     pub fn segments(&self) -> bool {
         self.segmenter.is_some()
@@ -299,9 +304,12 @@ impl Ear {
 
     /// The far-end audio, 16 kHz, whose first sample plays when `mic_samples()` reads `at`.
     pub fn play(&mut self, at: usize, pcm: &[f32]) {
+        let mut delay = 0;
         if let Some(a) = self.aec.as_mut() {
             a.play(at, pcm);
+            delay = a.estimated_delay().unwrap_or_default();
         }
+        self.endpointer.playing(at + delay, at + delay + pcm.len());
     }
 
     fn now(&self) -> f64 {
@@ -335,8 +343,15 @@ impl Ear {
     /// Listen from absolute sample `start` with no wake phrase: push-to-talk, or the words that
     /// barged in (`start` from their `BargeIn`).
     pub fn listen(&mut self, start: usize) -> Option<Event> {
+        self.listen_on(start, start, 0)
+    }
+
+    /// Go on listening to a request that began at absolute sample `start` and already holds
+    /// `voiced` samples of speech; the wait for more counts from `from`.
+    pub fn listen_on(&mut self, start: usize, from: usize, voiced: usize) -> Option<Event> {
+        let oldest = self.front.oldest_sample();
         self.endpointer
-            .listen(start.max(self.front.oldest_sample()));
+            .listen_on(start.max(oldest), from.max(oldest), voiced);
         if let Some(s) = self.segmenter.as_mut() {
             s.cancel();
         }
@@ -404,6 +419,9 @@ impl Ear {
             return;
         };
         self.scores.push((hop.t, hop.p));
+        if let Some(phrase_end) = hop.again {
+            self.endpointer.wake_again(phrase_end);
+        }
         let Some((s, e)) = hop.trigger else {
             return;
         };
@@ -437,13 +455,30 @@ impl Ear {
         if let Some(s) = self.segmenter.as_mut() {
             if listening {
                 s.skip(end);
-            } else if let Some((start, end, cut)) = s.step(&cfg, end, speaking) {
-                out.push(Event::Segment { t, start, end, cut });
+            } else if let Some(Segment {
+                start,
+                end,
+                voiced,
+                cut,
+            }) = s.step(&cfg, end, speaking)
+            {
+                out.push(Event::Segment {
+                    t,
+                    start,
+                    end,
+                    voiced,
+                    cut,
+                });
             }
         }
         match step.outcome {
-            Some(Outcome::Utterance { start, end }) => {
-                out.push(Event::Utterance { t, start, end });
+            Some(Outcome::Utterance { start, end, voiced }) => {
+                out.push(Event::Utterance {
+                    t,
+                    start,
+                    end,
+                    voiced,
+                });
                 out.extend(self.change(State::Wait, t));
             }
             Some(Outcome::Silence) => {

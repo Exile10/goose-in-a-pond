@@ -4,6 +4,7 @@
 import { useId, useState } from "react";
 import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { InkButton } from "@jarida/ink/react";
+import i18n from "../i18n";
 import "./mygoose.css";
 import "./card-deck.css";
 import { api } from "../api/PondApiClient";
@@ -27,6 +28,7 @@ import {
   setStateWords,
 } from "./cardWords";
 import { REFRESH, buttonSize, type Variant } from "./myGooseWords";
+import { askedFirst, useAskedGone } from "./askedFirst";
 import { POLL_QUEUED_MS, POLL_RUNNING_MS, RefusalContext, useLoaded, useSaid } from "./useLoaded";
 import { isNotServed, isUnknownCaller, problemWords } from "./problems";
 import { ActionProblem, LoadProblem, Loading, Said } from "./MyGooseParts";
@@ -41,6 +43,8 @@ export interface CardDeckProps {
   onAsk?: (prompt: string) => void;
   /** Where Home's one-line glance leads on a short screen: My Goose, which has room for the card. */
   onOpenAll?: () => void;
+  /** The card a notice asked for, drawn before the others while it is in the deck. */
+  firstId?: string | null;
 }
 
 function pollFor(deck: IdeaCardSet): number | null {
@@ -60,7 +64,7 @@ export function CardDeck(props: CardDeckProps) {
   );
 }
 
-function Deck({ variant, place, onAsk, onOpenAll }: CardDeckProps) {
+function Deck({ variant, place, onAsk, onOpenAll, firstId = null }: CardDeckProps) {
   const ids = useId();
   const { state, reload, retry, replace } = useLoaded(() => api.listIdeaCards(), pollFor);
   const { said, say } = useSaid();
@@ -68,6 +72,7 @@ function Deck({ variant, place, onAsk, onOpenAll }: CardDeckProps) {
   const [refreshing, setRefreshing] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const short = useShortScreen();
+  const askedGone = useAskedGone(state.status === "ready" ? state.value.cards : null, firstId);
   const paged = variant === "hub" || place === "home";
 
   if (place === "home" && state.status !== "ready") return null;
@@ -140,7 +145,10 @@ function Deck({ variant, place, onAsk, onOpenAll }: CardDeckProps) {
   // Home is for what is new: a saved card never fades, so on Home it would stay for good. It
   // waits on My Goose until it is done or turned down, and Home draws nothing while the deck has
   // nothing new and none being made, once it has said what became of the last one.
-  const cards = (deck?.cards ?? []).filter((card) => place !== "home" || card.state === "new");
+  const cards = askedFirst(
+    (deck?.cards ?? []).filter((card) => place !== "home" || card.state === "new"),
+    firstId,
+  );
   const shown = Math.min(at, Math.max(0, cards.length - 1));
   const making = deck !== null && isMaking(deck.set.state);
 
@@ -198,6 +206,7 @@ function Deck({ variant, place, onAsk, onOpenAll }: CardDeckProps) {
       <ActionProblem text={problem} />
       {state.status === "loading" ? <Loading>{LOADING_CARDS}</Loading> : null}
       {state.status === "failed" ? <LoadProblem problem={state.problem} onRetry={retry} variant={variant} /> : null}
+      {askedGone ? <p className="cd__empty" role="status">{i18n.t("myGoose.ideaGone")}</p> : null}
       {deck && cards.length === 0 && (making || place !== "home") ? <p className="cd__empty">{making ? MAKING_CARDS : NO_CARDS}</p> : null}
       {cards.length > 0 && paged ? (
         <div className="cd__paged">

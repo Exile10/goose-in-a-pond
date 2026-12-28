@@ -3,14 +3,16 @@ import { Switch } from "../components/Switch";
 import { Button, Separator } from "@heroui/react";
 import { Plus, Trash2, Play, Pencil, CalendarClock, ChevronDown, ChevronUp, Clock, List, Calendar, Repeat } from "lucide-react";
 import { api } from "../api/PondApiClient";
-import { useConfirm, SkeletonList } from "../components/shared";
+import { ErrorBanner, useConfirm, SkeletonList } from "../components/shared";
 import { useAppState, useAppDispatch } from "../state/useAppContext";
-import type { Schedule, ScheduleRun, ChatEvent } from "../api/types";
+import { useRequestedPlace } from "../state/useRequestedPlace";
+import { NAMED_RUN_REACH } from "../state/useGoneSchedules";
+import type { HouseholdProfile, Schedule, ScheduleRun, ChatEvent } from "../api/types";
 import { ApiError } from "../api/types";
 import { ScheduleCalendar } from "./ScheduleCalendar";
 import { ScheduleOrRecipe } from "./ScheduleOrRecipe";
 import { NewRoutineModal } from "./NewRoutineModal";
-import { useRoutines } from "../hub/state/hubDataStore";
+import { useRoutines, useRoutinesViewer } from "../hub/state/hubDataStore";
 import { HubIco } from "../hub/primitives/HubIco";
 import { HP_PATHS } from "../hub/primitives/icons";
 import { type RoutineId, ROUTINES } from "../hub/data/routines";
@@ -19,6 +21,8 @@ import { ZonePicker } from "../components/ZonePicker";
 import { MarkdownText } from "../components/MarkdownText";
 import { markdownToPlainText } from "../lib/markdownBlocks";
 import i18n from "../i18n";
+import { forThisViewer, keptLine, useViewer, viewerRestarts, type Viewer } from "../hooks/useViewer";
+import type { AppAction } from "../state/reducer";
 import {
   type RepeatPattern,
   type ScheduleConfig,
@@ -53,6 +57,13 @@ function ordinal(n: number): string {
   const s = ["th", "st", "nd", "rd"];
   const v = n % 100;
   return n + (s[(v - 20) % 10] || s[v] || s[0]);
+}
+
+/** Whether the pond kept back what `s` says and who made it, as it does for one a visitor did not make. */
+function isKept(viewer: Viewer | null, s: Schedule): boolean {
+  if (!viewer?.visitor || s.prompt) return false;
+  const reminds = s.kind?.type === "member_reminder" ? s.kind.profile_id : null;
+  return viewer.memberId === null || (s.made_by !== viewer.memberId && reminds !== viewer.memberId);
 }
 
 function humanPreview(repeat: RepeatPattern, cfg: ScheduleConfig, timezone: string): string {
@@ -101,10 +112,14 @@ const PROMPT_EXAMPLES: Record<string, string> = {
   "Custom":               "",
 };
 
+/** How many of a schedule's runs its history lists. */
+const LATEST_RUNS = 5;
+
 const RUN_CHECK_EVERY_MS = 15_000;
 const RUN_CHECK_GRACE_MS = 20_000;
 
 export function Schedules() {
+  const { viewer, turn } = useViewer();
   const state = useAppState();
   const dispatch = useAppDispatch();
   const SCHED_PAGE = 10;
@@ -112,12 +127,18 @@ export function Schedules() {
 
   // Routines (one-tap macros from hub)
   const routines = useRoutines();
+  const routinesKept = keptLine(useRoutinesViewer(), "routinesNotShown");
   const [runningRoutine, setRunningRoutine] = useState<RoutineId | null>(null);
 
   function handleRunRoutine(id: RoutineId, name: string) {
     setRunningRoutine(id);
     const startedAt = new Date().toISOString();
     const t0 = Date.now();
+    const askedFor = viewerRestarts();
+    /** The run outlives this page, and its end is not for whoever is at the screen by then. */
+    const tell = (action: AppAction) => {
+      if (viewerRestarts() === askedFor) dispatch(action);
+    };
     dispatch({
       type: "SCHEDULE_RESULT",
       payload: { id: `routine-${id}`, schedule_id: id, schedule_label: name, status: "running", timestamp: t0 },
@@ -149,11 +170,11 @@ export function Schedules() {
         }
         // Shows the routine's does[]: the LLM output is discarded until MCP tool integrations exist.
         const result = detail ? JSON.stringify(detail.does) : name;
-        dispatch({
+        tell({
           type: "SCHEDULE_RESULT",
           payload: { id: `routine-${id}`, schedule_id: id, schedule_label: name, status: "completed", result, timestamp: Date.now() },
         });
-        dispatch({
+        tell({
           type: "ADD_SCHEDULE_RUN",
           payload: {
             id: `routine-${id}-${t0}`,
@@ -172,11 +193,11 @@ export function Schedules() {
         });
       } catch (e) {
         const error = String(e);
-        dispatch({
+        tell({
           type: "SCHEDULE_RESULT",
           payload: { id: `routine-${id}`, schedule_id: id, schedule_label: name, status: "failed", error, timestamp: Date.now() },
         });
-        dispatch({
+        tell({
           type: "ADD_SCHEDULE_RUN",
           payload: {
             id: `routine-${id}-${t0}`,
@@ -199,6 +220,8 @@ export function Schedules() {
     })();
   }
   const [schedules, setSchedules]         = useState<Schedule[]>([]);
+  /** The household, to name who made each schedule. */
+  const [members, setMembers]             = useState<HouseholdProfile[]>([]);
   const [visibleCount, setVisibleCount]   = useState(SCHED_PAGE);
   const [loading, setLoading]             = useState(true);
   const [error, setError]                 = useState<string | null>(null);
@@ -207,6 +230,8 @@ export function Schedules() {
   const [editingSchedule, setEditingSchedule] = useState<Schedule | null>(null);
   const [runningIds, setRunningIds]       = useState<Set<string>>(new Set());
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
+
+  const asked = useRequestedPlace("schedule");
 
   const [view, setView] = useState<"list" | "calendar">(() => {
     try {
@@ -225,6 +250,8 @@ export function Schedules() {
 
   // New schedule form
   const [showForm, setShowForm]       = useState(false);
+  /** Numbers each opening of the form, so a slow save closes only the one it was sent from. */
+  const formOpened = useRef(0);
   const [name, setName]               = useState("");
   const [prompt, setPrompt]           = useState("");
   const [timezone, setTimezone]       = useState("UTC");
@@ -254,16 +281,28 @@ export function Schedules() {
    */
   function load(quiet = false) {
     if (!quiet) setLoading(true);
-    api
-      .listSchedules()
-      .then(setSchedules)
+    forThisViewer(api.listSchedules())
+      .then((list) => {
+        setSchedules(list);
+        setError(null);
+      })
       .catch((e) => setError(String(e)))
       .finally(() => setLoading(false));
   }
 
   useEffect(() => {
+    // What was held back from the last viewer is no blank for this one to fill in.
+    setSchedules([]);
+    if (editingSchedule && !editingSchedule.prompt) closeModal();
     load();
-  }, []);
+    // Without the names the cards simply do not say who made them.
+    api
+      .listProfiles()
+      .then((r) => setMembers(r.profiles))
+      .catch((e) => console.warn("[schedules] could not read the household members", e));
+    // Only for another viewer, not for each edit begun.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [turn]);
 
   // Track running schedules and refresh on completion via global SSE listener.
   const latestScheduleResult = state.latestScheduleResult;
@@ -362,6 +401,7 @@ export function Schedules() {
     const finalCron = pickerCron.trim();
     if (!name.trim() || !finalCron || !prompt.trim()) return;
     if (repeat === "once" && !onceInstant()) return;
+    const form = formOpened.current;
     setSubmitting(true);
     try {
       await api.createSchedule({
@@ -372,13 +412,15 @@ export function Schedules() {
         enabled: true,
         once: repeat === "once",
       });
-      setName("");
-      setPrompt("");
-      setTimezone("UTC");
-      setExampleKey("Custom");
-      setRepeat("daily");
-      setSchedCfg(defaultConfig());
-      setShowForm(false);
+      if (formOpened.current === form) {
+        setName("");
+        setPrompt("");
+        setTimezone("UTC");
+        setExampleKey("Custom");
+        setRepeat("daily");
+        setSchedCfg(defaultConfig());
+        setShowForm(false);
+      }
       flashMsg("Schedule created.");
       load();
     } catch (e) {
@@ -390,6 +432,7 @@ export function Schedules() {
 
   async function handleUpdate() {
     if (!editingSchedule) return;
+    const form = formOpened.current;
     setSubmitting(true);
     try {
       const base = editBaseline ?? { name: "", prompt: "", timezone: "", timing: "" };
@@ -414,7 +457,7 @@ export function Schedules() {
         return;
       }
       await api.updateSchedule(editingSchedule.id, patch);
-      closeModal();
+      if (formOpened.current === form) closeModal();
       flashMsg("Schedule updated.");
       load();
     } catch (e) {
@@ -469,10 +512,13 @@ export function Schedules() {
 
   /** Reads a schedule's latest runs. A failure is kept and shown, never shown as "no runs". */
   const fetchRuns = useCallback(async (id: string) => {
+    const named = asked?.scheduleId === id ? asked.runId : null;
     setRunsLoading((prev) => ({ ...prev, [id]: true }));
     try {
-      const runs = await api.getScheduleRuns(id, 5);
-      setRunsCache((prev) => ({ ...prev, [id]: runs }));
+      const runs = await api.getScheduleRuns(id, named ? NAMED_RUN_REACH : LATEST_RUNS);
+      // The latest few, and the one a notice reports on when it is further back.
+      const shown = runs.filter((r, i) => i < LATEST_RUNS || r.id === named);
+      setRunsCache((prev) => ({ ...prev, [id]: shown }));
       setRunsError((prev) => ({ ...prev, [id]: null }));
     } catch (e) {
       console.warn("[schedules] history could not be read", { schedule: id, error: String(e) });
@@ -480,9 +526,35 @@ export function Schedules() {
     } finally {
       setRunsLoading((prev) => ({ ...prev, [id]: false }));
     }
-  }, []);
+  }, [asked]);
 
   fetchRunsRef.current = fetchRuns;
+
+  // A notice about a schedule opens its history, at the run it reports on.
+  useEffect(() => {
+    if (!asked) return;
+    setView("list");
+    setExpandedRuns(asked.scheduleId);
+    setExpandedRunId(asked.runId);
+    void fetchRunsRef.current(asked.scheduleId);
+  }, [asked]);
+
+  /** The run a notice reports on, which the Pond may keep after its schedule is gone. */
+  const askedRun = asked?.runId ? runsCache[asked.scheduleId]?.find((r) => r.id === asked.runId) : undefined;
+  const askedAt = asked ? schedules.findIndex((s) => s.id === asked.scheduleId) : -1;
+  const askedCardRef = useRef<HTMLDivElement>(null);
+  /** A schedule further down the list than the first page still shows when a notice names it. */
+  const shownCount = Math.max(visibleCount, askedAt + 1);
+  /** Its card is drawn: the list waits for the schedules and for who is looking. */
+  const askedReady = askedAt >= 0 && !loading && viewer !== null;
+  const arrivedAt = useRef<typeof asked>(null);
+  useEffect(() => {
+    // Once per notice: a later reload of the list must not pull the page back here.
+    if (!askedReady || arrivedAt.current === asked) return;
+    arrivedAt.current = asked;
+    askedCardRef.current?.scrollIntoView?.({ block: "start" });
+    askedCardRef.current?.focus({ preventScroll: true });
+  }, [askedReady, asked]);
 
   const toggleRuns = useCallback(async (id: string) => {
     if (expandedRuns === id) {
@@ -505,7 +577,13 @@ export function Schedules() {
     setEditBaseline(null);
   }
 
+  function startCreate() {
+    formOpened.current += 1;
+    setShowForm(true);
+  }
+
   function startEdit(s: Schedule) {
+    formOpened.current += 1;
     const parsed = scheduleToConfig(s);
     setName(s.name);
     setPrompt(s.prompt);
@@ -737,33 +815,42 @@ export function Schedules() {
             {/* Separator between timing and prompt */}
             <Separator />
 
-            <div className="sched-modal__field">
-              <label className="sched-modal__label">Start from an example</label>
-              <select
-                className="sched-modal__select"
-                value={exampleKey}
-                onChange={(e) => handleExampleChange(e.target.value)}
-                aria-label="Example prompt"
-              >
-                {Object.keys(PROMPT_EXAMPLES).map((k) => (
-                  <option key={k} value={k}>
-                    {k}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {editingSchedule && isKept(viewer, editingSchedule) ? (
+              <div className="sched-modal__field">
+                <span className="sched-modal__label">Prompt</span>
+                <span className="muted-12">{keptLine(viewer)}</span>
+              </div>
+            ) : (
+              <>
+                <div className="sched-modal__field">
+                  <label className="sched-modal__label">Start from an example</label>
+                  <select
+                    className="sched-modal__select"
+                    value={exampleKey}
+                    onChange={(e) => handleExampleChange(e.target.value)}
+                    aria-label="Example prompt"
+                  >
+                    {Object.keys(PROMPT_EXAMPLES).map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-            <div className="sched-modal__field">
-              <label className="sched-modal__label">Prompt</label>
-              <textarea
-                className="sched-modal__textarea"
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                placeholder="Give me a morning briefing: weather, calendar, and top news."
-                aria-label="Schedule prompt"
-                rows={3}
-              />
-            </div>
+                <div className="sched-modal__field">
+                  <label className="sched-modal__label">Prompt</label>
+                  <textarea
+                    className="sched-modal__textarea"
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    placeholder="Give me a morning briefing: weather, calendar, and top news."
+                    aria-label="Schedule prompt"
+                    rows={3}
+                  />
+                </div>
+              </>
+            )}
           </div>
 
           <Separator />
@@ -789,12 +876,13 @@ export function Schedules() {
     );
   }
 
-  const routinesEl = routines.length > 0 ? (
+  const routinesEl = routines.length > 0 || routinesKept ? (
     <section className="sched-routines">
       <div className="sched-routines__head">
         <h2 className="sched-section__title">Routines</h2>
         <span className="sched-section__sub">Saved recipes · one tap runs now</span>
       </div>
+      {routinesKept && <p className="muted-12">{routinesKept}</p>}
       <div className="rt__grid">
         {routines.map((r) => {
           const isRunning = runningRoutine === r.id;
@@ -836,6 +924,52 @@ export function Schedules() {
       </div>
     </section>
   ) : null;
+
+  function runsFailed(id: string) {
+    return (
+      <span className="sched-history__empty sched-history__empty--error" role="alert">
+        {i18n.t("schedules.history.failed", { reason: runsError[id] })}{" "}
+        <button type="button" className="sched-history__retry" onClick={() => void fetchRuns(id)}>
+          {i18n.t("schedules.history.retry")}
+        </button>
+      </span>
+    );
+  }
+
+  function runRow(r: ScheduleRun) {
+    return (
+      <div key={r.id} className="sched-run-row">
+        <span className={`sched-card__chip sched-card__chip--${r.status === "completed" ? "active" : r.status === "running" ? "running" : "paused"}`}>
+          {r.status}
+        </span>
+        <span className="sched-run-row__time" title={new Date(r.started_at).toLocaleString()}>
+          {timeAgo(r.started_at)}
+        </span>
+        {r.duration_ms != null && (
+          <span className="sched-run-row__duration">{(r.duration_ms / 1000).toFixed(1)}s</span>
+        )}
+        {(r.result || r.error) && (
+          <div
+            onClick={(e) => {
+              e.stopPropagation();
+              setExpandedRunId(expandedRunId === r.id ? null : r.id);
+            }}
+            className={[
+              "sched-run-row__result",
+              expandedRunId === r.id && "is-expanded",
+              r.error && "sched-run-row__result--error",
+            ].filter(Boolean).join(" ")}
+          >
+            {expandedRunId !== r.id
+              ? markdownToPlainText(r.result ?? r.error ?? "").slice(0, 120)
+              : r.result
+                ? <MarkdownText source={r.result} />
+                : r.error}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="screen screen--schedules">
@@ -879,7 +1013,7 @@ export function Schedules() {
             variant="primary"
             className="page-header-btn"
             isDisabled={!state.serverOnline}
-            onPress={() => setShowForm(true)}
+            onPress={startCreate}
           >
             <Plus size={14} /> New Schedule
           </Button>
@@ -889,23 +1023,39 @@ export function Schedules() {
       {/* ── Feedback messages ───────────────────────────────── */}
       {actionMsg   && <p className="sched-msg--ok">{actionMsg}</p>}
       {actionError && <p className="sched-msg--err">{actionError}</p>}
-      {error       && <p className="sched-msg--err">{error}</p>}
+      {error       && <ErrorBanner error={error} onRetry={() => load()} />}
+
+      {asked && !loading && !error && askedAt < 0 && (
+        <>
+          <p className="sched-msg--err" role="status">
+            {i18n.t(askedRun ? "schedules.goneWithRun" : "schedules.gone")}
+          </p>
+          {askedRun && (
+            <div className="sched-history__list" role="group" aria-label={i18n.t("schedules.thatRun")}>
+              {runRow(askedRun)}
+            </div>
+          )}
+          {asked.runId && runsError[asked.scheduleId] && runsFailed(asked.scheduleId)}
+        </>
+      )}
 
       <ScheduleOrRecipe />
 
       {/* ── Schedule content ────────────────────────────────── */}
-      {loading ? (
+      {loading || viewer === null ? (
         <SkeletonList rows={4} />
       ) : schedules.length === 0 ? (
         <>
           {routinesEl}
-          <div className="empty-state">
-            <CalendarClock size={32} />
-            <span>No schedules yet. Automate recurring tasks by creating your first one.</span>
-            <button className="empty-state__cta" onClick={() => setShowForm(true)}>
-              <Plus size={14} /> New Schedule
-            </button>
-          </div>
+          {!error && (
+            <div className="empty-state">
+              <CalendarClock size={32} />
+              <span>No schedules yet. Automate recurring tasks by creating your first one.</span>
+              <button className="empty-state__cta" onClick={startCreate}>
+                <Plus size={14} /> New Schedule
+              </button>
+            </div>
+          )}
         </>
       ) : view === "calendar" ? (
         <>
@@ -924,14 +1074,26 @@ export function Schedules() {
           <span className="sched-section__sub">Time-triggered · runs automatically</span>
         </div>
         <div className="sched-grid">
-          {schedules.slice(0, visibleCount).map((s) => {
+          {schedules.slice(0, shownCount).map((s) => {
             const isRunning = runningIds.has(s.id);
+            const maker = members.length > 1 && s.kind?.type !== "member_reminder"
+              ? members.find((m) => m.id === s.made_by)?.display_name
+              : undefined;
             const parsed = scheduleToConfig(s);
             const timePreview = humanPreview(parsed.repeat, parsed.config, s.timezone ?? "UTC");
             const statusClass = isRunning ? "sched-card__chip--running" : s.enabled ? "sched-card__chip--active" : "sched-card__chip--paused";
             const statusLabel = isRunning ? "Running" : s.enabled ? "Active" : "Paused";
             return (
-              <div key={s.id} className={`sched-card${!s.enabled ? " sched-card--paused" : ""}`}>
+              <div
+                key={s.id}
+                className={`sched-card${!s.enabled ? " sched-card--paused" : ""}`}
+                {...(s.id === asked?.scheduleId && {
+                  ref: askedCardRef,
+                  tabIndex: -1,
+                  role: "group",
+                  "aria-label": s.name,
+                })}
+              >
                 {/* Top: icon + info + toggle */}
                 <div className="sched-card__top">
                   <span className="sched-card__icon">
@@ -943,6 +1105,9 @@ export function Schedules() {
                       {timePreview}
                       {s.timezone && s.timezone !== "UTC" && ` · ${s.timezone}`}
                     </div>
+                    {maker && (
+                      <div className="sched-card__time">{i18n.t("schedules.madeBy", { name: maker })}</div>
+                    )}
                   </div>
                   <Switch
                     checked={s.enabled}
@@ -954,6 +1119,7 @@ export function Schedules() {
 
                 {/* Chips: prompt snippet + status */}
                 <div className="sched-card__chips">
+                  {isKept(viewer, s) && <span className="sched-card__chip">{keptLine(viewer)}</span>}
                   {s.prompt && (
                     <span className="sched-card__chip">
                       {s.prompt.length > 40 ? s.prompt.slice(0, 40) + "…" : s.prompt}
@@ -1019,49 +1185,13 @@ export function Schedules() {
                       </div>
                     )}
                     {runsError[s.id] ? (
-                      <span className="sched-history__empty sched-history__empty--error" role="alert">
-                        {i18n.t("schedules.history.failed", { reason: runsError[s.id] })}{" "}
-                        <button type="button" className="sched-history__retry" onClick={() => void fetchRuns(s.id)}>
-                          {i18n.t("schedules.history.retry")}
-                        </button>
-                      </span>
+                      runsFailed(s.id)
                     ) : runsCache[s.id] === undefined || (runsLoading[s.id] && (runsCache[s.id] ?? []).length === 0) ? (
                       <span className="sched-history__empty">{i18n.t("schedules.history.loading")}</span>
                     ) : (runsCache[s.id] ?? []).length === 0 ? (
                       <span className="sched-history__empty">{i18n.t("schedules.history.none")}</span>
                     ) : (
-                      (runsCache[s.id] ?? []).map((r) => (
-                        <div key={r.id} className="sched-run-row">
-                          <span className={`sched-card__chip sched-card__chip--${r.status === "completed" ? "active" : r.status === "running" ? "running" : "paused"}`}>
-                            {r.status}
-                          </span>
-                          <span className="sched-run-row__time" title={new Date(r.started_at).toLocaleString()}>
-                            {timeAgo(r.started_at)}
-                          </span>
-                          {r.duration_ms != null && (
-                            <span className="sched-run-row__duration">{(r.duration_ms / 1000).toFixed(1)}s</span>
-                          )}
-                          {(r.result || r.error) && (
-                            <div
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setExpandedRunId(expandedRunId === r.id ? null : r.id);
-                              }}
-                              className={[
-                                "sched-run-row__result",
-                                expandedRunId === r.id && "is-expanded",
-                                r.error && "sched-run-row__result--error",
-                              ].filter(Boolean).join(" ")}
-                            >
-                              {expandedRunId !== r.id
-                                ? markdownToPlainText(r.result ?? r.error ?? "").slice(0, 120)
-                                : r.result
-                                  ? <MarkdownText source={r.result} />
-                                  : r.error}
-                            </div>
-                          )}
-                        </div>
-                      ))
+                      (runsCache[s.id] ?? []).map(runRow)
                     )}
                   </div>
                 )}
@@ -1069,10 +1199,10 @@ export function Schedules() {
             );
           })}
         </div>
-        {schedules.length > visibleCount && (
-          <button className="empty-state__cta sched-show-more" onClick={() => setVisibleCount((c) => c + SCHED_PAGE)}>
-            Show {Math.min(SCHED_PAGE, schedules.length - visibleCount)} more
-            <span className="muted"> · {schedules.length - visibleCount} remaining</span>
+        {schedules.length > shownCount && (
+          <button className="empty-state__cta sched-show-more" onClick={() => setVisibleCount(shownCount + SCHED_PAGE)}>
+            Show {Math.min(SCHED_PAGE, schedules.length - shownCount)} more
+            <span className="muted"> · {schedules.length - shownCount} remaining</span>
           </button>
         )}
         </>

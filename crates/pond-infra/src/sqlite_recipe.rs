@@ -67,6 +67,25 @@ impl AgentRecipeRepository for SqliteRecipeRepository {
         rows.first().map(row_to_recipe).transpose()
     }
 
+    async fn create(&self, recipe: &AgentRecipe) -> Result<bool> {
+        let added = sqlx::query(
+            "INSERT INTO agent_recipes \
+             (id, name, description, yaml, active, created_at, owner_profile_id, template) \
+             VALUES (?, ?, ?, ?, ?, datetime('now'), ?, ?) \
+             ON CONFLICT(name) DO NOTHING",
+        )
+        .bind(&recipe.id)
+        .bind(&recipe.name)
+        .bind(&recipe.description)
+        .bind(&recipe.yaml)
+        .bind(recipe.active as i64)
+        .bind(&recipe.owner_profile_id)
+        .bind(&recipe.template)
+        .execute(&self.pool)
+        .await?;
+        Ok(added.rows_affected() == 1)
+    }
+
     async fn upsert(&self, recipe: &AgentRecipe) -> Result<()> {
         sqlx::query(
             "INSERT OR REPLACE INTO agent_recipes \

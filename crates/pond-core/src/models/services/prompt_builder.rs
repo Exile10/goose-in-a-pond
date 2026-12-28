@@ -42,6 +42,52 @@ pub const UNKNOWN_SPEAKER_RULE: &str = "You do not know who is speaking this tur
                                         app on a phone paired with this home, or to say who they \
                                         are. Answer everything else as usual.";
 
+/// Told to the model on a run a schedule or an automation started for the whole home. It has no
+/// personal tools either, and [`UNKNOWN_SPEAKER_RULE`] had it tell the room that it did not know
+/// who was speaking.
+pub const HOUSEHOLD_RUN_RULE: &str = "A schedule or an automation started this for the whole \
+                                      home. Nobody is speaking, so never say you do not know \
+                                      who is, and never ask. The answer is for everyone, so \
+                                      nobody's own data is in reach: no calendar, messages, \
+                                      memories, personal reminders, to-dos, watches, cameras, \
+                                      sensor history or directions. If the task asks you to read or \
+                                      add to any of those, leave that part out and say in one \
+                                      short sentence that something for the whole home does not \
+                                      include it. When the task is itself a reminder, say that \
+                                      reminder. Do the rest as usual.";
+
+/// The standing rule for a turn that may reach nobody's personal data.
+pub fn nothing_personal_rule(unattended: bool) -> &'static str {
+    if unattended {
+        HOUSEHOLD_RUN_RULE
+    } else {
+        UNKNOWN_SPEAKER_RULE
+    }
+}
+
+/// Told to the model on a turn from a visitor's device (`AgentRequest::from_visitor`). The prompt
+/// names whose Pond this is, and a small model takes that for the name of whoever is asking.
+pub const VISITOR_RULE: &str = "The person asking is a guest in this home, or is on a phone linked \
+                                to nobody here. They are not the person this Pond belongs to: never \
+                                call them by that name or tell them about the people who live here. \
+                                The cameras and the sensor history are for the household only. If \
+                                they ask for those, say so in one sentence.";
+
+/// The same for a run started by what a guest left behind, or by what nobody can be named for.
+/// Nobody is asking then, and [`HOUSEHOLD_RUN_RULE`] says so in the same turn.
+pub const VISITOR_RUN_RULE: &str = "This run is held to what a guest in this home may see. Say \
+                                    nothing about the people who live here. The cameras and the \
+                                    sensor history are for the household only, so leave them out.";
+
+/// The standing rule for a turn that is held to what a visitor may see.
+pub fn visitor_rule(unattended: bool) -> &'static str {
+    if unattended {
+        VISITOR_RUN_RULE
+    } else {
+        VISITOR_RULE
+    }
+}
+
 /// Build the partitioned prompt; date and time go to the suffix only.
 pub fn build_prompt_partition(
     settings: &Settings,
@@ -162,6 +208,47 @@ mod tests {
         ] {
             assert!(super::UNKNOWN_SPEAKER_RULE.contains(must), "{must}");
         }
+    }
+
+    #[test]
+    fn a_household_run_is_never_told_about_a_stranger() {
+        let rule = super::nothing_personal_rule(true);
+        for must in [
+            "Nobody is speaking",
+            "never ask",
+            "calendar",
+            "personal reminders",
+            "sensor history or directions",
+            "watches",
+            "cameras",
+            "whole home",
+            "one short sentence",
+            "itself a reminder, say that reminder",
+        ] {
+            assert!(rule.contains(must), "{must}");
+        }
+        assert!(!rule.contains("You do not know who is speaking"));
+        assert_eq!(
+            super::nothing_personal_rule(false),
+            super::UNKNOWN_SPEAKER_RULE
+        );
+    }
+
+    #[test]
+    fn a_visitor_is_not_called_by_the_owners_name_or_shown_the_cameras() {
+        for must in ["never call them by that name", "cameras", "household only"] {
+            assert!(super::visitor_rule(false).contains(must), "{must}");
+        }
+    }
+
+    /// Beside the household run's rule, "the person asking" would be somebody it says is not there.
+    #[test]
+    fn a_guests_schedule_is_kept_from_the_cameras_without_naming_someone_asking() {
+        let rule = super::visitor_rule(true);
+        for must in ["people who live here", "cameras", "household only"] {
+            assert!(rule.contains(must), "{must}");
+        }
+        assert!(!rule.contains("asking"));
     }
 
     use super::*;

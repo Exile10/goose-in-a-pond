@@ -4,7 +4,7 @@
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use pond_core::models::domain::gpu_gate::gpu_gate;
-use pond_core::models::ports::voice_input::{SpeculativeSignal, VoiceInput};
+use pond_core::models::ports::voice_input::{HeardAudio, SpeculativeSignal, VoiceInput};
 use pond_voice::dsp::{RmsDetector, SpeechDetector};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -813,12 +813,15 @@ impl VoiceInput for WhisperRsInput {
         *self.onset.lock().unwrap() = Some(onset);
     }
 
-    fn take_heard_audio(&self) -> Option<Vec<u8>> {
+    fn take_heard_audio(&self) -> Option<HeardAudio> {
         let samples = self.heard.lock().unwrap().take()?;
-        Some(pond_voice::dsp::encode_wav_pcm16(
-            &pond_voice::dsp::f32_to_pcm16(&samples),
-            16_000,
-        ))
+        Some(HeardAudio {
+            wav: pond_voice::dsp::encode_wav_pcm16(
+                &pond_voice::dsp::f32_to_pcm16(&samples),
+                16_000,
+            ),
+            voiced_ms: None,
+        })
     }
 }
 

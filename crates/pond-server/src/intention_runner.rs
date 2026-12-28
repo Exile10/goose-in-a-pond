@@ -31,6 +31,7 @@ use pond_core::user_data::services::condition_events;
 use pond_core::user_data::services::intentions::{
     fires_on, settled_line, ConditionEvent, ThingChoice,
 };
+use pond_core::user_data::services::run_say::held_to_a_guest;
 
 use crate::engine_runner::EngineDeps;
 
@@ -257,6 +258,12 @@ pub async fn on_event(deps: &IntentionDeps, event: &ConditionEvent, now: DateTim
         .into_iter()
         .filter(|job| fires_on(job, event) && !job.is_expired(now))
     {
+        // Firing says what a camera or a sensor just saw, which a guest is not told.
+        if kind == ConditionKind::Thing
+            && held_to_a_guest(&job.profile_id, Some(deps.engine.profiles.as_ref())).await
+        {
+            continue;
+        }
         fired += usize::from(carry_out(deps, job, now).await);
     }
     fired

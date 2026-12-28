@@ -2,11 +2,12 @@
 //!
 //! A Pond has no GPS. Without a typed place its location is the time zone's city, and a typed
 //! place is geocoded to that town's centre: a household in Ndenderu got Nairobi's weather. A
-//! paired phone has a real fix, so it may send one, under three rules:
+//! paired phone has a real fix, so it may send one, under four rules:
 //!
 //! - only from the household network: a request that reached the Pond over the tailnet, or from
 //!   any address outside the Pond's own LAN, is refused `not_on_home_network`, since a phone away
 //!   from home would move the household to wherever its owner is;
+//! - only from a member's phone, or the one setting the Pond up, as for any setting of the home;
 //! - only while the Pond's location is still a guess (`Settings::weather_location_is_precise`),
 //!   unless the person asked for it (`replace`), so a place someone entered is not overwritten;
 //! - rounded to three decimal places (about 110 m): enough for weather and local results, without
@@ -27,6 +28,7 @@ use pond_core::user_data::domain::settings::WEATHER_LOCATION_DEVICE;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::member_access::Caller;
 use crate::AppState;
 
 /// A fix vaguer than this says where the town is, not the house: refused rather than stored.
@@ -65,12 +67,14 @@ fn rounded(degrees: f64) -> f64 {
 ///
 /// **Response**: `{applied, reason?, name, latitude, longitude}`. `applied` is false with
 /// `reason: "location_known"` when the Pond already has a position someone set or a phone sent
-/// and `replace` was not asked for. 403 `not_on_home_network` from anywhere but the LAN; 422
+/// and `replace` was not asked for. 403 `not_on_home_network` from anywhere but the LAN, and 403
+/// naming the owner for a guest's phone or one linked to nobody in a home of several; 422
 /// `invalid_coordinates` or `too_imprecise` for a fix not worth keeping.
 pub(crate) async fn set_from_device(
     State(state): State<Arc<AppState>>,
     peer: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
     tailnet: Result<Extension<TailnetMachine>, ExtensionRejection>,
+    caller: Caller,
     Json(fix): Json<DeviceLocation>,
 ) -> Result<Json<Value>, Refusal> {
     // The tailnet's peer address is never on the LAN, but the marker says so outright.
@@ -82,6 +86,7 @@ pub(crate) async fn set_from_device(
         );
         return Err(refuse(StatusCode::FORBIDDEN, "not_on_home_network"));
     }
+    crate::routes::require_household_setup(&state, &caller, "PUT /location/device").await?;
     let valid = fix.latitude.is_finite()
         && fix.longitude.is_finite()
         && (-90.0..=90.0).contains(&fix.latitude)

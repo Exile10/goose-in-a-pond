@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { SseFrame } from "../player/sse";
-import type { NotificationHistoryResponse } from "../api/types";
+import { ApiError, type NotificationHistoryResponse } from "../api/types";
 import type { AppAction } from "./reducer";
 import {
   RECONNECT_PAUSES_MS,
+  REFUSED_PAUSE_MS,
   followHouseholdNotices,
   followScheduleRuns,
   noticeFromFrame,
@@ -133,6 +134,45 @@ describe("followHouseholdNotices", () => {
   });
 });
 
+it.each(["answers", "fails"])("takes nothing from a history that %s after the feed was stopped", async (how) => {
+  const controller = new AbortController();
+  const dispatch = vi.fn();
+  const streamNotifications = vi.fn(() => frames([]));
+  const api: FeedApi = {
+    notificationHistory: async () => {
+      controller.abort();
+      if (how === "fails") throw new Error("offline");
+      return history(["h1"]);
+    },
+    streamNotifications,
+    streamScheduleEvents: () => frames([]),
+  };
+  await followHouseholdNotices(api, dispatch, controller.signal, async () => {});
+  expect(dispatch).not.toHaveBeenCalled();
+  expect(streamNotifications).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["notices", followHouseholdNotices],
+  ["runs", followScheduleRuns],
+])("takes no %s that were already read off the stream when the feed was stopped", async (_what, follow) => {
+  const controller = new AbortController();
+  const dispatched: AppAction[] = [];
+  const stopped = async function* () {
+    controller.abort();
+    yield frame({ id: "n1", title: "Bins", run_id: "r1", status: "completed" });
+  };
+  const api: FeedApi = {
+    notificationHistory: async () => history([]),
+    streamNotifications: stopped,
+    streamScheduleEvents: stopped,
+  };
+  await follow(api, (a) => dispatched.push(a), controller.signal, async () => {});
+  expect(dispatched.filter((a) => a.type !== "SET_NOTICE_FEED_FAILED")).toEqual(
+    follow === followHouseholdNotices ? [{ type: "MERGE_HOUSEHOLD_NOTICES", payload: [] }] : [],
+  );
+});
+
 it("treats an answer that is not a history as a failure", async () => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   const controller = new AbortController();
@@ -165,6 +205,32 @@ describe("schedule runs", () => {
     expect(parsed?.toast.id).toBe("run-42");
     expect(parsed?.run.recipe).toBe(null);
     expect(runFromFrame(frame({ status: "queued" }))).toBeNull();
+  });
+
+  it.each([
+    [403, Array(3).fill(REFUSED_PAUSE_MS), 1],
+    [500, RECONNECT_PAUSES_MS.slice(1, 4), 3],
+    [401, RECONNECT_PAUSES_MS.slice(1, 4), 3],
+  ])("answered %i, are asked for again after %j, with %i warnings", async (status, expected, warnings) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    warn.mockClear();
+    const controller = new AbortController();
+    const streamScheduleEvents = vi.fn(async function* (): AsyncGenerator<SseFrame> {
+      throw new ApiError(status, "refused");
+    });
+    const api: FeedApi = {
+      notificationHistory: async () => history([]),
+      streamNotifications: () => frames([]),
+      streamScheduleEvents,
+    };
+    const pauses: number[] = [];
+    await followScheduleRuns(api, () => {}, controller.signal, async (ms) => {
+      pauses.push(ms);
+      if (pauses.length === 3) controller.abort();
+    });
+    expect(streamScheduleEvents).toHaveBeenCalledTimes(3);
+    expect(pauses).toEqual(expected);
+    expect(warn).toHaveBeenCalledTimes(warnings);
   });
 
   it("raises a toast and a card per frame", async () => {

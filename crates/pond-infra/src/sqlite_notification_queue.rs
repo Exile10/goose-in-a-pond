@@ -3,10 +3,13 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use pond_core::mcp::domain::notice_delivery::{DeliveryTotals, UnfetchedNotice};
+use pond_core::mcp::domain::notice_delivery::{DeliveryTotals, HeldNotice, UnfetchedNotice};
+use pond_core::mcp::domain::notification_history::NoticeReach;
 use pond_core::mcp::ports::notification::Notification;
 use pond_core::mcp::ports::notification_queue::NotificationQueueRepository;
 use sqlx::{Pool, Row, Sqlite};
+
+use crate::notice_reach::{addressed_to, lives_here};
 
 pub struct SqliteNotificationQueue {
     pool: Pool<Sqlite>,
@@ -85,32 +88,72 @@ impl NotificationQueueRepository for SqliteNotificationQueue {
         Ok(())
     }
 
-    async fn take_held(&self) -> Result<Vec<Notification>> {
-        let mut tx = self.pool.begin().await?;
-        let rows = sqlx::query(
-            "SELECT id, device_id, category, title, body, timestamp, data \
-             FROM notifications WHERE held = 1 ORDER BY created_at ASC, rowid ASC",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
+    async fn take_held(&self) -> Result<Vec<HeldNotice>> {
+        let sql = format!(
+            "SELECT n.id, n.device_id, n.category, n.title, n.body, n.timestamp, n.data, \
+                    {} AS own, {} AS at_home \
+             FROM notifications n WHERE n.held = 1 ORDER BY n.created_at ASC, n.rowid ASC",
+            addressed_to("n.id", "n.device_id"),
+            lives_here("n.device_id"),
+        );
+        // Reads, then writes: claimed up front, or a write elsewhere refuses this one at once.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows = sqlx::query(&sql).fetch_all(&mut *tx).await?;
         sqlx::query("DELETE FROM notifications WHERE held = 1")
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        let released: Vec<HeldNotice> = rows
+            .iter()
+            .filter_map(|row| {
+                let own: bool = row.get("own");
+                (own || row.get("at_home")).then(|| HeldNotice {
+                    notification: row_to_notification(row),
+                    household: !own,
+                })
+            })
+            .collect();
+        if released.len() < rows.len() {
+            tracing::info!(
+                target: "giap::trace",
+                kind = "held_notices_withheld",
+                dropped = rows.len() - released.len(),
+                "household notices held in quiet hours were dropped for a phone that is a guest's \
+                 or nobody's"
+            );
+        }
+        Ok(released)
+    }
+
+    async fn list_undelivered(
+        &self,
+        device_id: &str,
+        reach: NoticeReach,
+    ) -> Result<Vec<Notification>> {
+        let readable = match reach {
+            NoticeReach::Household => "1".to_string(),
+            NoticeReach::OwnOnly => addressed_to("n.id", "n.device_id"),
+        };
+        let sql = format!(
+            "SELECT n.id, n.device_id, n.category, n.title, n.body, n.timestamp, n.data \
+             FROM notifications n \
+             WHERE n.device_id = ? AND n.delivered_at IS NULL AND n.held = 0 AND {readable} \
+             ORDER BY n.created_at ASC, n.rowid ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(device_id)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows.iter().map(row_to_notification).collect())
     }
 
-    async fn list_undelivered(&self, device_id: &str) -> Result<Vec<Notification>> {
-        let rows = sqlx::query(
-            "SELECT id, device_id, category, title, body, timestamp, data \
-             FROM notifications \
-             WHERE device_id = ? AND delivered_at IS NULL AND held = 0 \
-             ORDER BY created_at ASC, rowid ASC",
-        )
-        .bind(device_id)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.iter().map(row_to_notification).collect())
+    async fn is_addressed_to(&self, id: &str, device_id: &str) -> Result<bool> {
+        let sql = format!("SELECT {}", addressed_to("?1", "?2"));
+        Ok(sqlx::query_scalar(&sql)
+            .bind(id)
+            .bind(device_id)
+            .fetch_one(&self.pool)
+            .await?)
     }
 
     async fn mark_delivered(&self, ids: &[String]) -> Result<()> {
@@ -203,17 +246,20 @@ impl NotificationQueueRepository for SqliteNotificationQueue {
     }
 
     async fn list_unfetched(&self, since: DateTime<Utc>) -> Result<Vec<UnfetchedNotice>> {
-        let rows = sqlx::query(
-            "SELECT id, device_id, category, title, body, timestamp, data, \
-                    created_at, wakes, woken_at, spoken_at \
-             FROM notifications \
-             WHERE fetched_at IS NULL AND delivered_at IS NULL AND held = 0 \
-                   AND created_at >= ? \
-             ORDER BY created_at ASC, rowid ASC",
-        )
-        .bind(since.format(SQLITE_STAMP).to_string())
-        .fetch_all(&self.pool)
-        .await?;
+        let sql = format!(
+            "SELECT n.id, n.device_id, n.category, n.title, n.body, n.timestamp, n.data, \
+                    n.created_at, n.wakes, n.woken_at, n.spoken_at \
+             FROM notifications n \
+             WHERE n.fetched_at IS NULL AND n.delivered_at IS NULL AND n.held = 0 \
+                   AND n.created_at >= ? AND ({} OR {}) \
+             ORDER BY n.created_at ASC, n.rowid ASC",
+            lives_here("n.device_id"),
+            addressed_to("n.id", "n.device_id"),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(since.format(SQLITE_STAMP).to_string())
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows
             .iter()
             .filter_map(|row| {
@@ -296,18 +342,28 @@ mod tests {
     #[tokio::test]
     async fn enqueue_list_mark_delivered() {
         let q = fresh().await;
-        assert!(q.list_undelivered("dev-1").await.unwrap().is_empty());
+        assert!(q
+            .list_undelivered("dev-1", NoticeReach::Household)
+            .await
+            .unwrap()
+            .is_empty());
 
         q.enqueue(notif("n1", "dev-1")).await.unwrap();
         q.enqueue(notif("n2", "dev-1")).await.unwrap();
 
-        let undelivered = q.list_undelivered("dev-1").await.unwrap();
+        let undelivered = q
+            .list_undelivered("dev-1", NoticeReach::Household)
+            .await
+            .unwrap();
         assert_eq!(undelivered.len(), 2);
         assert_eq!(undelivered[0].id, "n1"); // oldest first
         assert_eq!(undelivered[0].data, Some(serde_json::json!({ "k": "v" })));
 
         q.mark_delivered(&["n1".to_string()]).await.unwrap();
-        let left = q.list_undelivered("dev-1").await.unwrap();
+        let left = q
+            .list_undelivered("dev-1", NoticeReach::Household)
+            .await
+            .unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, "n2");
 
@@ -322,7 +378,10 @@ mod tests {
         q.enqueue_held(notif("h1", "dev-1")).await.unwrap();
         q.enqueue(notif("n1", "dev-1")).await.unwrap();
 
-        let seen = q.list_undelivered("dev-1").await.unwrap();
+        let seen = q
+            .list_undelivered("dev-1", NoticeReach::Household)
+            .await
+            .unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].id, "n1");
         assert_eq!(
@@ -335,9 +394,149 @@ mod tests {
 
         let taken = q.take_held().await.unwrap();
         assert_eq!(taken.len(), 1);
-        assert_eq!(taken[0].id, "h1");
+        assert_eq!(taken[0].notification.id, "h1");
         assert!(q.take_held().await.unwrap().is_empty(), "taken once");
         assert!(!q.is_queued_for("h1", "dev-1").await.unwrap());
+    }
+
+    /// Ada is a guest and the tablet is nobody's. Each phone holds a copy of household words and one
+    /// notice of its own, stored the way the sender stores them, held and not.
+    async fn a_household_and_its_notices(held: bool) -> SqliteNotificationQueue {
+        use crate::notice_reach::fixtures;
+        use crate::sqlite_notification_history::SqliteNotificationHistory;
+        use pond_core::mcp::domain::notification_history::HistoryAudience;
+        use pond_core::mcp::ports::notification_history::NotificationHistory;
+
+        let q = fresh().await;
+        fixtures::household(&q.pool).await;
+        let history = SqliteNotificationHistory::new(q.pool.clone());
+        let everyone = HistoryAudience::Household {
+            except_device: None,
+        };
+        history
+            .record(&notif("brief", "broadcast"), &everyone)
+            .await
+            .unwrap();
+        for phone in ["phone-liz", "phone-ada", "tablet"] {
+            // A member's reminder is recorded under its own id, a battery alert once per phone.
+            let own = notif(&format!("reminder-{phone}"), phone);
+            let battery = notif(&format!("battery:{phone}"), phone);
+            for n in [&own, &battery] {
+                let to = HistoryAudience::Devices(vec![phone.into()]);
+                history.record(n, &to).await.unwrap();
+            }
+            let mut copy = own.clone();
+            copy.id = format!("{}:{phone}", own.id);
+            for n in [notif(&format!("brief:{phone}"), phone), copy, battery] {
+                match held {
+                    true => q.enqueue_held(n).await.unwrap(),
+                    false => q.enqueue(n).await.unwrap(),
+                }
+            }
+        }
+        q
+    }
+
+    #[tokio::test]
+    async fn a_guests_phone_is_served_its_own_notices_and_no_stored_household_one() {
+        let q = a_household_and_its_notices(false).await;
+        for phone in ["phone-ada", "tablet"] {
+            let own = q
+                .list_undelivered(phone, NoticeReach::OwnOnly)
+                .await
+                .unwrap();
+            let ids: Vec<&str> = own.iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(ids, [format!("reminder-{phone}:{phone}")]);
+        }
+        let all = q
+            .list_undelivered("phone-liz", NoticeReach::Household)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 3, "a member is served everything");
+
+        assert!(q
+            .is_addressed_to("reminder-phone-ada:phone-ada", "phone-ada")
+            .await
+            .unwrap());
+        for (id, device) in [
+            ("brief:phone-ada", "phone-ada"),
+            ("battery:phone-ada", "phone-ada"),
+            ("reminder-phone-ada:phone-ada", "tablet"),
+            ("never-recorded", "phone-ada"),
+        ] {
+            assert!(!q.is_addressed_to(id, device).await.unwrap(), "{id}");
+        }
+    }
+
+    /// A summary is recorded in no history, so its id alone says whether a guest's phone may have it.
+    #[tokio::test]
+    async fn a_guests_phone_is_served_a_quiet_hours_summary_of_its_own_notices_only() {
+        use pond_core::mcp::domain::notice_delivery::morning_notice;
+        let q = a_household_and_its_notices(false).await;
+        let summary = |phone: &str, household: bool| {
+            let held = ["one", "two"].map(|id| HeldNotice {
+                notification: notif(id, phone),
+                household,
+            });
+            morning_notice(phone, &held, Utc::now(), "UTC")
+        };
+        let (own, theirs) = (summary("phone-ada", false), summary("phone-ada", true));
+        q.enqueue(own.clone()).await.unwrap();
+        q.enqueue(theirs.clone()).await.unwrap();
+
+        let served = q
+            .list_undelivered("phone-ada", NoticeReach::OwnOnly)
+            .await
+            .unwrap();
+        assert!(served.iter().any(|n| n.id == own.id));
+        assert!(!served.iter().any(|n| n.id == theirs.id));
+        assert!(q.is_addressed_to(&own.id, "phone-ada").await.unwrap());
+        assert!(!q.is_addressed_to(&own.id, "tablet").await.unwrap());
+        assert!(!q.is_addressed_to(&theirs.id, "phone-ada").await.unwrap());
+    }
+
+    /// Waking a phone again, or reading a notice out for it, is for one that may fetch it.
+    #[tokio::test]
+    async fn a_guests_phone_is_not_woken_again_for_a_household_notice() {
+        let q = a_household_and_its_notices(false).await;
+        let long_ago = Utc::now() - chrono::Duration::days(1);
+        let waiting = q.list_unfetched(long_ago).await.unwrap();
+        let of = |phone: &str| {
+            waiting
+                .iter()
+                .filter(|u| u.notification.target == phone)
+                .map(|u| u.notification.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of("phone-ada"), ["reminder-phone-ada:phone-ada"]);
+        assert_eq!(of("tablet"), ["reminder-tablet:tablet"]);
+        assert_eq!(of("phone-liz").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn quiet_hours_release_nothing_of_the_households_to_a_guests_phone() {
+        let q = a_household_and_its_notices(true).await;
+        let released = q.take_held().await.unwrap();
+        let of = |phone: &str| {
+            released
+                .iter()
+                .filter(|h| h.notification.target == phone)
+                .map(|h| (h.notification.id.clone(), h.household))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of("phone-ada"),
+            [("reminder-phone-ada:phone-ada".to_string(), false)]
+        );
+        assert_eq!(
+            of("phone-liz"),
+            [
+                ("brief:phone-liz".to_string(), true),
+                ("reminder-phone-liz:phone-liz".to_string(), false),
+                ("battery:phone-liz".to_string(), true),
+            ]
+        );
+        assert!(q.take_held().await.unwrap().is_empty(), "none is kept back");
     }
 
     #[tokio::test]
@@ -417,13 +616,20 @@ mod tests {
             "a device that does not own the row is refused"
         );
         assert_eq!(
-            q.list_undelivered("dev-1").await.unwrap().len(),
+            q.list_undelivered("dev-1", NoticeReach::Household)
+                .await
+                .unwrap()
+                .len(),
             1,
             "and the refusal leaves the owner's row waiting"
         );
 
         assert!(q.acknowledge("n1", "dev-1").await.unwrap());
-        assert!(q.list_undelivered("dev-1").await.unwrap().is_empty());
+        assert!(q
+            .list_undelivered("dev-1", NoticeReach::Household)
+            .await
+            .unwrap()
+            .is_empty());
         assert!(
             q.acknowledge("n1", "dev-1").await.unwrap(),
             "acknowledging twice is still the owner's row"
@@ -486,31 +692,53 @@ mod tests {
 
         // Both devices were offline, so both rows are still waiting.
         assert_eq!(
-            queue.list_undelivered("phone-liz").await.unwrap().len(),
+            queue
+                .list_undelivered("phone-liz", NoticeReach::Household)
+                .await
+                .unwrap()
+                .len(),
             1,
             "the first device's row must survive the second device's INSERT OR REPLACE"
         );
-        assert_eq!(queue.list_undelivered("watch-liz").await.unwrap().len(), 1);
+        assert_eq!(
+            queue
+                .list_undelivered("watch-liz", NoticeReach::Household)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Also the vacuity control: an enqueue that wrote nothing would pass only this one.
         assert!(
-            queue.list_undelivered("tablet").await.unwrap().is_empty(),
+            queue
+                .list_undelivered("tablet", NoticeReach::Household)
+                .await
+                .unwrap()
+                .is_empty(),
             "an unattributed device is nobody's, so a targeted proposal never lands on it"
         );
 
         // One device comes back online and drains; the other's row is untouched.
-        let waiting = queue.list_undelivered("phone-liz").await.unwrap();
+        let waiting = queue
+            .list_undelivered("phone-liz", NoticeReach::Household)
+            .await
+            .unwrap();
         queue
             .mark_delivered(&[waiting[0].id.clone()])
             .await
             .unwrap();
         assert!(queue
-            .list_undelivered("phone-liz")
+            .list_undelivered("phone-liz", NoticeReach::Household)
             .await
             .unwrap()
             .is_empty());
         assert_eq!(
-            queue.list_undelivered("watch-liz").await.unwrap().len(),
+            queue
+                .list_undelivered("watch-liz", NoticeReach::Household)
+                .await
+                .unwrap()
+                .len(),
             1,
             "delivering to one device must not mark the other's copy delivered"
         );

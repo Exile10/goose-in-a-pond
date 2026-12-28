@@ -102,7 +102,8 @@ impl Location {
     }
 
     /// Coordinates and a label for a weather lookup, or `None` when there is nothing to ask.
-    /// The label prefers the name: the provider geocodes it, so a name alone is enough.
+    /// The label prefers the name: the provider geocodes it, so a name alone is enough. A place with
+    /// none is "Home", never its position, since everyone who may ask about the weather is shown it.
     pub fn weather_target(&self) -> Option<(f64, f64, String)> {
         if !self.has_coordinates() && !self.is_named() {
             return None;
@@ -110,7 +111,7 @@ impl Location {
         let label = if self.is_named() {
             self.name.clone()
         } else {
-            format!("{:.3}, {:.3}", self.latitude, self.longitude)
+            "Home".to_string()
         };
         Some((self.latitude, self.longitude, label))
     }
@@ -535,9 +536,9 @@ mod tests {
     }
 
     #[test]
-    fn coordinates_without_a_name_are_labelled_by_position() {
+    fn coordinates_without_a_name_are_labelled_home_and_never_by_position() {
         let target = resolve(&with("", "UTC", -1.286, 36.817)).weather_target();
-        assert_eq!(target, Some((-1.286, 36.817, "-1.286, 36.817".to_string())));
+        assert_eq!(target, Some((-1.286, 36.817, "Home".to_string())));
     }
 
     #[test]

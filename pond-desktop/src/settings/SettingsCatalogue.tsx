@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@heroui/react";
 import { Switch } from "../components/Switch";
 
@@ -33,6 +33,7 @@ import { modelLabel, rolesFor } from "../sections/models/modelsView";
 import { diffSettings, foldServerState } from "./state";
 import { parseText, summariseRetitle, textValue } from "./catalogueView";
 import { ErrorBanner, SkeletonList } from "../components/shared";
+import { forThisViewer, keptLine, useViewer, viewerTurn } from "../hooks/useViewer";
 import { FactoryResetModal } from "./FactoryResetModal";
 import {
   CATALOGUE,
@@ -287,6 +288,7 @@ function EntryRow({
   onChange,
   extra,
   dev = false,
+  kept = null,
 }: {
   entry: Entry;
   value: unknown;
@@ -296,6 +298,8 @@ function EntryRow({
   extra?: React.ReactNode;
   /** Developer view: reveals field names, types and the consumer marks. */
   dev?: boolean;
+  /** What to say in place of a value the pond did not send, or may not have sent, to this browser. */
+  kept?: string | null;
 }) {
   // A control nothing reads is not offered: it would be a decision that changes nothing.
   const inert = entry.consumer === "none";
@@ -363,7 +367,13 @@ function EntryRow({
         )}
       </div>
 
-      {control.kind !== "radio" && (
+      {kept && (
+        <div className="scat__ctl">
+          <span className="muted">{kept}</span>
+        </div>
+      )}
+
+      {!kept && control.kind !== "radio" && (
         <div className="scat__ctl">
           {control.kind === "toggle" && (
             <span
@@ -494,11 +504,13 @@ function EntryRow({
 
 // ─── Page ─────────────────────────────────────────────────────────────────
 
-export function SettingsCatalogueView({
-  onBack,
-}: { onBack?: () => void } = {}) {
+export function SettingsCatalogueView({ onBack }: { onBack?: () => void } = {}) {
+  const { viewer, turn } = useViewer();
   const [settings, setSettings] = useState<Partial<Settings>>({});
   const [baseline, setBaseline] = useState<Partial<Settings>>({});
+  /** The viewer's `turn` they were read in. Until it is this one, a blank may be one held back. */
+  const [readIn, setReadIn] = useState<number | null>(null);
+  const isRead = readIn === turn;
   const [models, setModels] = useState<ModelEntry[] | null>(null);
   const [zones, setZones] = useState<ZoneChoice[]>([]);
   const [audio, setAudio] = useState<AudioDeviceStatus | null>(null);
@@ -564,11 +576,13 @@ export function SettingsCatalogueView({
     }
   }, []);
 
+  const baselineRef = useRef(baseline);
+  baselineRef.current = baseline;
   const load = useCallback(() => {
     setLoading(true);
     setLoadError(null);
-    api
-      .getSettings()
+    const asked = viewerTurn();
+    forThisViewer(api.getSettings())
       .then((s) => {
         // Checked, not trusted: `request` casts any body (e.g. `dev:vite`'s index.html) to `T`.
         if (!s || typeof s !== "object" || Array.isArray(s)) {
@@ -577,14 +591,16 @@ export function SettingsCatalogueView({
           );
           return;
         }
-        setSettings(s);
+        // What was typed stays, but never over a value that has changed or was kept back until now.
+        setSettings((typed) => ({ ...typed, ...diffSettings(baselineRef.current, s) }));
         setBaseline(structuredClone(s));
+        setReadIn(asked);
       })
       .catch((e) => setLoadError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
   }, []);
 
-  useEffect(load, [load]);
+  useEffect(load, [load, turn]);
 
   useEffect(() => {
     // A registry failure only degrades lookups to text boxes; not a load error.
@@ -949,7 +965,7 @@ export function SettingsCatalogueView({
           </button>
           <Button
             variant="primary"
-            isDisabled={!dirty || saving || errorCount > 0}
+            isDisabled={!isRead || !dirty || saving || errorCount > 0}
             onPress={save}
           >
             {saveLabel}
@@ -964,7 +980,7 @@ export function SettingsCatalogueView({
           )}
           onComplete={() => {
             setCalibrating(false);
-            // Calibration writes server-side, so re-read; `foldServerState` keeps other edits in progress.
+            // Calibration writes server-side, so re-read, which keeps other edits in progress.
             void load();
           }}
           onCancel={() => setCalibrating(false)}
@@ -1009,8 +1025,8 @@ export function SettingsCatalogueView({
         </p>
       )}
 
-      {loading ? (
-        <SkeletonList rows={8} />
+      {loading || viewer === null || !isRead ? (
+        !loadError && <SkeletonList rows={8} />
       ) : (
         <>
           <section
@@ -1348,6 +1364,7 @@ export function SettingsCatalogueView({
                           onChange={patch}
                           extra={extraFor(e)}
                           dev={dev}
+                          kept={e.membersOnly && !baseline[e.key] ? keptLine(viewer) : null}
                         />
                       ))}
                     </section>

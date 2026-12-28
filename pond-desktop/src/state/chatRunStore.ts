@@ -228,7 +228,8 @@ export interface RefusedDraft {
 /** App state and dispatch from `AppContextProvider`; the module-scope driver has neither. */
 export interface ChatRunBridge {
   readonly serverOnline: boolean;
-  onSessionId(sessionId: string): void;
+  /** Null once the conversation is let go of. */
+  onSessionId(sessionId: string | null): void;
   onResponseMeta(meta: LastResponseMeta): void;
   onContextCard(card: ContextCardType): void;
 }
@@ -455,12 +456,15 @@ function waitingOnQuestions(): boolean {
 /**
  * Words typed while the turn waits on its questions answer the first open one as "Other": the
  * pond hands them to the waiting turn, whose card then shows them. Only while the chat's batch
- * is still open, so they never start a second turn beside the first; otherwise they queue.
+ * is still open, so they never start a second turn beside the first; otherwise they queue. Once
+ * the conversation was left meanwhile, they go nowhere.
  */
 async function answerWaitingQuestions(text: string): Promise<void> {
   const sessionId = state.sessionId;
+  const left = () => state.sessionId !== sessionId;
   try {
     const open = sessionId ? await api.listQuestionBatches(sessionId) : [];
+    if (left()) return;
     if (open.some((b) => b.purpose === "chat" && b.state !== "waiting")) {
       const stream = api.chatStream(text, sessionId);
       const first = await stream.next();
@@ -470,6 +474,7 @@ async function answerWaitingQuestions(text: string): Promise<void> {
   } catch (e) {
     console.warn("Could not answer the waiting questions:", e);
   }
+  if (left()) return;
   state.queued = [...state.queued, text];
   commit();
 }
@@ -685,7 +690,7 @@ async function consume(
                   note: mergeStoredNote(m.note, readNote(lastAgent.note)),
                 };
               if (m.id === forUser && lastUser)
-                return { ...m, backendId: lastUser.id };
+                return { ...m, backendId: lastUser.id, note: mergeStoredNote(m.note, readNote(lastUser.note)) };
               return m;
             }),
           );
@@ -809,10 +814,12 @@ async function runTurn(turn: SendTurn): Promise<void> {
       );
       // Handed back, not revoked: the composer's tray renders them again.
       for (const url of previewUrls) state.ownedPreviews.delete(url);
+      // The draft says so; nothing of a conversation this screen may not read stays above it.
+      if (isMissing(e)) leaveMissingConversation([]);
       state.refusedDraft = {
         text,
         attachments,
-        message: e.message,
+        message: isMissing(e) ? NOT_HERE : e.message,
         code: refusalCode(e),
         ...(turn.deepResearch ? { deepResearch: true } : {}),
       };
@@ -1030,6 +1037,29 @@ function replaceMessages(next: Message[]): void {
   commit();
 }
 
+export const NOT_HERE =
+  "This conversation isn't available on this screen. Your next message starts a new one.";
+
+/** The pond's answer for a conversation that is gone, or that this screen may not read. */
+export function isMissing(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 404;
+}
+
+/** Let go of a conversation the pond says is not there, or every message sent in it fails again. */
+function leaveMissingConversation(left: Message[]): void {
+  console.warn("The pond has no such conversation for this screen; starting afresh");
+  state.sessionId = undefined;
+  state.bridge?.onSessionId(null);
+  replaceMessages(left);
+}
+
+const notHereMessage = (): Message => ({
+  id: ++_msgId,
+  role: "agent",
+  text: NOT_HERE,
+  error: true,
+});
+
 /** Lay down a persisted transcript, then fetch the images it refers to. */
 function replayHistory(raw: readonly SessionMessage[]): void {
   const { messages, images } = sessionMessagesToMessages(raw);
@@ -1060,7 +1090,9 @@ export async function openSession(
     if (state.sessionId !== sessionId) return;
     replayHistory(msgs ?? []);
   } catch (err) {
-    console.warn("Could not open conversation (non-fatal):", err);
+    if (isMissing(err)) {
+      if (state.sessionId === sessionId) leaveMissingConversation([notHereMessage()]);
+    } else console.warn("Could not open conversation (non-fatal):", err);
   } finally {
     state.loadingSession = false;
     commit();
@@ -1080,7 +1112,9 @@ export async function followExternalSession(sessionId: string): Promise<void> {
     if (state.sessionId !== sessionId) return;
     replayHistory(msgs ?? []);
   } catch (err) {
-    console.warn("Could not load session history (non-fatal):", err);
+    if (isMissing(err)) {
+      if (state.sessionId === sessionId) leaveMissingConversation([notHereMessage()]);
+    } else console.warn("Could not load session history (non-fatal):", err);
   }
 }
 

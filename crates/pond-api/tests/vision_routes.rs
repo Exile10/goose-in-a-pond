@@ -146,12 +146,21 @@ async fn with_consent_on_the_same_routes_answer_for_themselves() {
         let (status, body) = call(&router, Method::GET, uri, Some(&token), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
     }
+    let (status, amina) = call(
+        &router,
+        Method::POST,
+        "/api/v1/profiles",
+        Some(&token),
+        Some(json!({"display_name": "Amina"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{amina}");
     let (status, body) = call(
         &router,
         Method::POST,
         "/api/v1/faces/register-from-camera",
         Some(&token),
-        Some(json!({"profile_id": "anyone"})),
+        Some(json!({"profile_id": amina["id"]})),
     )
     .await;
     assert_eq!(

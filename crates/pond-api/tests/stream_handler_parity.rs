@@ -185,7 +185,7 @@ fn the_two_handler_bodies_are_really_two_different_handlers() {
 #[test]
 fn agent_chat_stream_knows_who_is_speaking_before_it_builds_the_service() {
     let body = handler_body(AGENT);
-    let resolved = position(body, "let turn_scope = resolve_turn_scope(", AGENT);
+    let resolved = position(body, "resolve_turn_scope(&state", AGENT);
     let built = position(body, "ChatService::new(", AGENT);
     let scoped = position(body, ".with_profile_scope(turn_scope", AGENT);
 

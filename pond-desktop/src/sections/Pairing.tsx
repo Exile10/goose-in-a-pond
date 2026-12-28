@@ -11,6 +11,7 @@ import { PageHeader } from "../components/shared";
 import { PairingLockBrief } from "../network/PairingLockBrief";
 import { openSettingsAt } from "../settings/openCategory";
 import { useAppDispatch } from "../state/useAppContext";
+import { useRequestedPlace } from "../state/useRequestedPlace";
 
 interface PairingInfo {
   code: string;
@@ -48,6 +49,8 @@ export function Pairing() {
     openSettingsAt("connections");
     dispatch({ type: "SET_SECTION", payload: "settings" });
   };
+  // A notice about a phone waiting to be let in is answered here, so the answer comes first.
+  const asked = useRequestedPlace("pairing_requests");
   const [info, setInfo] = useState<PairingInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -154,6 +157,8 @@ export function Pairing() {
         }
       />
 
+      {asked && <div style={{ marginBottom: 24 }}><PairingLockBrief asked={asked} /></div>}
+
       {error && <p className="muted-12 text-error" style={{ marginBottom: 16 }}>{error}</p>}
 
       <div style={{ display: "flex", gap: 32, flexWrap: "wrap", alignItems: "flex-start" }}>
@@ -255,7 +260,7 @@ export function Pairing() {
           </div>
           {/* Only what pairing a phone needs here; the lock's controls, the recovery PIN and the
               ways phones reach the Pond from outside are in Settings > Connections. */}
-          <div style={{ marginTop: 20 }}><PairingLockBrief /></div>
+          {!asked && <div style={{ marginTop: 20 }}><PairingLockBrief /></div>}
           <button type="button" className="net__btn" style={{ marginTop: 12 }} onClick={openConnections}>
             <Settings2 size={13} aria-hidden="true" />
             {i18n.t("pairing.moreSettings")}

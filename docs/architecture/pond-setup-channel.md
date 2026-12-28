@@ -108,6 +108,29 @@ central is refused while a session is open. A session closes when the phone disc
 on an unreadable frame, or on any sealing failure. Nothing else closes it: not advertising
 stopping, not the pond joining a network, not the household's switch.
 
+## Classic Bluetooth
+
+Added 2026-12-22, Linux ponds and Android phones only (iOS gives an app no classic Bluetooth). It
+exists because some controllers cannot serve BLE: the Jetson's RTL8822CU takes a phone's BLE
+connection and passes on its data, but never sends the host the connection-complete event, so BlueZ
+has no connection to answer on. Newer firmware did not change that.
+
+- **Service.** An RFCOMM service with UUID `9c261256-10c4-423a-9244-c5dbbd9e342c`, registered with
+  bluetoothd beside the GATT service and on whenever that is. bluetoothd accepts only a phone already
+  bonded with the pond, which pairing for music or calls has done.
+- **Wire.** RFCOMM is a stream and the framing below needs chunk boundaries, so each chunk goes
+  behind a two-byte big-endian length, both ways. A chunk is 1 to 512 bytes; any other length closes
+  the session.
+- **Everything else is the same channel:** one session at a time across both transports, the same
+  messages, sealing, time limits and household switch. The bond proves nothing to the pond: a phone
+  still proves its pairing by CPace, and the phone still checks the pin in `hello`.
+- **The phone** asks its bonded devices first, then listens for advertisements. It leaves out audio
+  devices, phones and the like, because a bonded device's services are only as fresh as its pairing.
+
+**Going quiet.** A controller that takes a connection stops advertising. When it never reports the
+connection, BlueZ still counts the advertisement as active and the pond stays silent, so the pond
+registers its advertisement again every 60 s while no session is open.
+
 ## Framing
 
 A message is one UTF-8 JSON object of at most 16 KiB. On the wire it is a 4-byte big-endian length

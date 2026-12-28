@@ -10,6 +10,7 @@ import { useEmbedderHealth } from "../hooks/useEmbedderHealth";
 import { ConnectionsPanel } from "../connections/ConnectionsPanel";
 import { UberAccountsPanel } from "../connections/UberAccountsPanel";
 import { WebSearchPanel } from "../connections/WebSearchPanel";
+import { useViewerTurn } from "../hooks/useViewer";
 import { useAppState } from "../state/useAppContext";
 import i18n from "../i18n";
 import { isKept, segmentLabel } from "../memory/labels";
@@ -45,6 +46,7 @@ function relativeWhen(iso?: string): string {
 
 export function Context() {
   const { sessionId } = useAppState();
+  const turn = useViewerTurn();
   const [view, setView] = useState<View>("remembered");
   const [memories, setMemories] = useState<MemoryFragment[]>([]);
   const embedder = useEmbedderHealth();
@@ -78,7 +80,7 @@ export function Context() {
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, turn]);
 
   const live = useMemo(
     () => memories.filter((m) => !m.lifecycle || m.lifecycle === "active"),

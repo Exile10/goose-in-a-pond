@@ -657,7 +657,7 @@ export function WifiPanel({ variant }: { variant: Variant }) {
 
 function changeNote(reason: string | null): string {
   return `Changing the network is off for this device: ${endSentence(
-    reason?.trim() || "only the phone that set up this pond, or a household member's device, can change it",
+    reason?.trim() || "only a household member's device can change it",
   )}`;
 }
 

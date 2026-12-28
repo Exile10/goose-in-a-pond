@@ -1,9 +1,19 @@
 use anyhow::Result;
 use async_trait::async_trait;
 
-/// What `listen` returns for speech the transcriber could not put into words, when the model
-/// hears the recording itself: Whisper's English model makes nothing of Swahili, for one.
-pub const UNWORDED_SPEECH: &str = "[spoken]";
+/// What `listen` returns for speech nobody put into words, when the model hears the recording
+/// itself. It is the mark a voice note without words is stored as, so a turn's row and its
+/// transcript event read the same wherever the recording came from.
+pub const UNWORDED_SPEECH: &str = crate::models::domain::audio_input::VOICE_NOTE_PLACEHOLDER;
+
+/// The recording behind what a `listen()` returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeardAudio {
+    /// 16 kHz mono WAV.
+    pub wav: Vec<u8>,
+    /// How much of it is speech, from an input that measures it.
+    pub voiced_ms: Option<u32>,
+}
 
 /// Early transcript (`Ready`), or `Invalidated` when speech resumed: drop work begun on it.
 #[derive(Clone)]
@@ -38,9 +48,9 @@ pub trait VoiceInput: Send + Sync {
     /// from then rather than from now, and without waiting for speech to start again.
     fn prime_with_onset(&self, _onset: std::time::Instant) {}
 
-    /// The recording behind the last `listen()` that returned words, as 16 kHz mono WAV, handed
-    /// over once. `None` from an input that keeps no recording.
-    fn take_heard_audio(&self) -> Option<Vec<u8>> {
+    /// The recording behind the last `listen()` that returned something, handed over once. `None`
+    /// from an input that keeps no recording.
+    fn take_heard_audio(&self) -> Option<HeardAudio> {
         None
     }
 }
@@ -50,10 +60,4 @@ pub trait VoiceInput: Send + Sync {
 #[async_trait]
 pub trait ModelHears: Send + Sync {
     async fn model_hears(&self) -> bool;
-
-    /// Whether this turn's recording can reach the encoder now, as memory stands; a turn it
-    /// cannot reach goes as words.
-    async fn room_to_hear(&self) -> bool {
-        true
-    }
 }

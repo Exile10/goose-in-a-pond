@@ -1092,22 +1092,8 @@ impl GooseAdapter {
                 }
             }
         }
-        // Try using the GIAP session_id as-is (e.g. if Goose already stored it).
-        if self
-            .session_manager
-            .get_session(giap_sid, false)
-            .await
-            .is_ok()
-        {
-            self.remember_goose_session(giap_sid, giap_sid).await;
-            tracing::info!(
-                giap_sid = %giap_sid,
-                goose_sid = %giap_sid,
-                branch = "id-as-is",
-                "resolved the engine session"
-            );
-            return giap_sid.to_string();
-        }
+        // Never by the id itself: the engine's are `YYYYMMDD_N`, so a caller could name one and be
+        // handed the conversation it holds.
         // Create a brand-new Goose session; use the GIAP id as the human name.
         match self
             .session_manager
@@ -1135,7 +1121,8 @@ impl GooseAdapter {
             }
             Err(e) => {
                 tracing::warn!("Failed to create Goose session for '{}': {e}", giap_sid);
-                giap_sid.to_string()
+                // No engine session has such an id, so the turn fails rather than finding one.
+                format!("unpaired-{giap_sid}")
             }
         }
     }
@@ -1190,7 +1177,14 @@ impl GooseAdapter {
             if m.message.content.trim().is_empty() {
                 continue;
             }
-            rows.push((role, m.message.content));
+            let content = match role {
+                TrimRole::User => {
+                    pond_core::models::domain::audio_input::as_history(&m.message.content)
+                        .to_string()
+                }
+                _ => m.message.content,
+            };
+            rows.push((role, content));
             ids.push(m.id);
         }
         while matches!(rows.last(), Some((TrimRole::User, _))) {
@@ -2302,13 +2296,13 @@ impl GooseAdapter {
         message: &str,
         memories: &str,
         skills: &str,
-        scope: &ProfileScope,
+        permitted: Vec<String>,
         minimal: bool,
+        window_tokens: usize,
     ) -> SessionGroups {
         use pond_core::mcp::services::tool_selection as sel;
 
         // Filtered up front, which sticks: selection filters core groups by `permitted` too.
-        let permitted = self.permitted_groups(scope);
         self.remember_permitted(giap_session_id, &permitted).await;
 
         // Held unclamped, so a wider speaker's groups survive a narrower turn; every return
@@ -2390,6 +2384,20 @@ impl GooseAdapter {
             None => sel::select_groups(&permitted, scores.as_deref(), floor),
             Some(_) => sel::select_groups_for_later_message(&permitted, scores.as_deref(), floor),
         };
+        let unscored_basis = selection.basis;
+        let selection = sel::fit_unscored_to_window(selection, &permitted, window_tokens);
+        if matches!(selection.basis, sel::SelectionBasis::SmallWindowHatch) {
+            tracing::warn!(
+                target: "giap::trace",
+                kind = "tool_selection_hatch_for_window",
+                session_id = %giap_session_id,
+                unscored = ?unscored_basis,
+                window_tokens,
+                groups_total = permitted.len(),
+                "tool selection could not score this message, and every group would overflow the \
+                 model's window; offering the toolkit hatch instead"
+            );
+        }
 
         if matches!(selection.basis, sel::SelectionBasis::Unmeasured) {
             tracing::info!(
@@ -2570,14 +2578,19 @@ impl GooseAdapter {
         (groups, added)
     }
 
-    /// The groups this scope may ever hold; the rule is `tool_selection::permitted_groups`.
-    fn permitted_groups(&self, scope: &ProfileScope) -> Vec<String> {
+    /// The groups this turn may ever hold; the rule is `tool_selection::permitted_groups`.
+    fn permitted_groups(&self, scope: &ProfileScope, from_visitor: bool) -> Vec<String> {
         let available = registered_extensions();
-        let kept = pond_core::mcp::services::tool_selection::permitted_groups(available, scope);
+        let kept = pond_core::mcp::services::tool_selection::permitted_groups(
+            available,
+            scope,
+            from_visitor,
+        );
         if kept.len() != available.len() {
             tracing::info!(
                 withheld = available.len() - kept.len(),
-                "unidentified speaker: personal-data tool groups withheld"
+                from_visitor,
+                "unidentified speaker or visitor: personal-data tool groups withheld"
             );
         }
         kept
@@ -3432,13 +3445,21 @@ impl GooseAdapter {
 
         // ── 4b. Upcoming schedules & vision runtime context ─────────────────
         if !turn_scope.excludes_everything() {
-            if let Some(sched_ctx) = pond_mcp_server::upcoming_schedules_context().await {
+            let reader = match (request.from_visitor, &turn_scope) {
+                (false, _) => pond_mcp_server::ScheduleReader::Household,
+                (true, ProfileScope::Owner(guest)) => {
+                    pond_mcp_server::ScheduleReader::Visitor(Some(guest))
+                }
+                (true, _) => pond_mcp_server::ScheduleReader::Visitor(None),
+            };
+            if let Some(sched_ctx) = pond_mcp_server::upcoming_schedules_context(reader).await {
                 dynamic_suffix_for_user_msg.push_str("\n\n");
                 dynamic_suffix_for_user_msg.push_str(&sched_ctx);
             }
             // A voice turn goes without the camera's status, which changes every turn and is
-            // decoded before the first word; its vision tools can still ask the camera.
-            if !is_voice {
+            // decoded before the first word; its vision tools can still ask the camera. A visitor's
+            // goes without it too: the status names who the camera last saw.
+            if !is_voice && !request.from_visitor {
                 if let Some(vision_ctx) = pond_mcp_server::vision_runtime_context().await {
                     dynamic_suffix_for_user_msg.push_str("\n\n");
                     dynamic_suffix_for_user_msg.push_str(&vision_ctx);
@@ -3601,8 +3622,9 @@ impl GooseAdapter {
                     request.message_or_heard(),
                     &memory_block_for_user_msg,
                     &skill_selection_signal,
-                    &turn_scope,
+                    self.permitted_groups(&turn_scope, request.from_visitor),
                     settings.tool_selection_is_minimal(),
+                    effective_ctx as usize,
                 )
                 .await;
             let selected: HashSet<String> =
@@ -3708,11 +3730,26 @@ impl GooseAdapter {
         if !dormant_groups_note.is_empty() {
             shim_appendix.push(dormant_groups_note.clone());
         }
-        // An unidentified speaker's personal tools are withheld below; told so, the model says
-        // it rather than reaching for a tool that is not there.
+        // Personal tools are withheld below from an unidentified speaker and from a household
+        // run; told so, the model says it rather than reaching for a tool that is not there.
         if turn_scope.excludes_everything() {
+            tracing::info!(
+                target: "giap::trace",
+                kind = "nothing_personal_rule",
+                session_id = %session_id,
+                unattended = request.unattended,
+            );
             shim_appendix.push(
-                pond_core::models::services::prompt_builder::UNKNOWN_SPEAKER_RULE.to_string(),
+                pond_core::models::services::prompt_builder::nothing_personal_rule(
+                    request.unattended,
+                )
+                .to_string(),
+            );
+        }
+        if request.from_visitor {
+            shim_appendix.push(
+                pond_core::models::services::prompt_builder::visitor_rule(request.unattended)
+                    .to_string(),
             );
         }
         self.shim_controls
@@ -3760,6 +3797,36 @@ impl GooseAdapter {
                 tools
             }
         });
+
+        // A guest with a profile is a known speaker, so the subtraction above leaves them the
+        // cameras. Who sent the turn or left it behind decides, so a voice in the room and the
+        // household's own schedules keep what they had.
+        let (allowed_tools, entitled_tools): (HashSet<String>, Option<HashSet<String>>) =
+            if request.from_visitor {
+                use pond_core::mcp::services::tool_selection::subtract_visitor_denied_tools;
+                let before = allowed_tools.len();
+                let kept: HashSet<String> = subtract_visitor_denied_tools(allowed_tools.iter())
+                    .into_iter()
+                    .collect();
+                tracing::info!(
+                    target: "giap::trace",
+                    kind = "visitor_tools_withheld",
+                    session_id = %session_id,
+                    removed = before - kept.len(),
+                    kept = kept.len(),
+                    "a visitor's turn: the cameras and sensor history were withheld"
+                );
+                (
+                    kept,
+                    entitled_tools.map(|tools| {
+                        subtract_visitor_denied_tools(tools.iter())
+                            .into_iter()
+                            .collect()
+                    }),
+                )
+            } else {
+                (allowed_tools, entitled_tools)
+            };
 
         // The groups the household turned off for the Voice agent, and the questions card no
         // voice can draw, from both sets: only ever narrower than the prime's.
@@ -4019,7 +4086,10 @@ impl GooseAdapter {
                     .unwrap_or(&allowed_tools)
                     .iter()
                     .map(String::as_str),
-            ),
+            )
+            .started_unattended(request.unattended)
+            .with_visitor(request.from_visitor)
+            .with_device_locked(request.device_locked),
             cancel_token.clone(),
         );
 
@@ -5125,6 +5195,8 @@ impl AgentPort for GooseAdapter {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: false,
+            from_visitor: false,
         };
 
         let shape = if voice_mode {
@@ -5493,6 +5565,24 @@ impl AgentPort for GooseAdapter {
             }
             Err(e) => Err(anyhow!("Tool dispatch failed: {}", e.message)),
         }
+    }
+
+    fn words_used_for(
+        &self,
+        recording: &pond_core::models::domain::message::AudioAttachment,
+    ) -> Option<pond_core::user_data::domain::message_note::Heard> {
+        use pond_core::user_data::domain::message_note::{Heard, HeardBy};
+        let text = crate::held_recordings::settled_words(&recording.data)?;
+        tracing::info!(
+            target: "giap::trace",
+            kind = "voice_note_words",
+            chars = text.chars().count(),
+            "the transcriber's words stood in for a voice note"
+        );
+        Some(Heard {
+            text,
+            by: HeardBy::Whisper,
+        })
     }
 
     /// Deletes the engine session paired with a deleted GIAP session, if one was ever paired.
@@ -6407,6 +6497,45 @@ mod tests {
 
     use super::*;
 
+    /// A caller picks its conversation's id, and the engine's own ids are easy to guess.
+    #[tokio::test]
+    async fn a_conversation_named_like_an_engine_session_is_not_given_that_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut adapter = GooseAdapter::new(
+            Arc::new(pond_core::user_data::mocks::mock_settings::MockSettingsRepository::new()),
+            Arc::new(
+                pond_core::user_data::mocks::mock_prompt_template::MockPromptTemplateRepository::default(),
+            ),
+            Arc::new(
+                pond_core::user_data::mocks::mock_prompt_extra::MockPromptExtraRepository::default(),
+            ),
+            Arc::new(pond_core::user_data::mocks::mock_skill::MockSkillRepository::default()),
+            Arc::new(pond_core::user_data::mocks::mock_memory::MockMemoryRepository::default()),
+            "http://127.0.0.1:8080".to_string(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Never the developer's own store.
+        adapter.session_manager = Arc::new(SessionManager::new(dir.path().to_path_buf()));
+
+        let lizs = adapter.resolve_goose_session("lizs-conversation").await;
+        assert_eq!(
+            adapter.resolve_goose_session("lizs-conversation").await,
+            lizs,
+            "control: hers is found again"
+        );
+        let named_like_it = adapter.resolve_goose_session(&lizs).await;
+        assert_ne!(named_like_it, lizs);
+        let session = adapter
+            .session_manager
+            .get_session(&named_like_it, false)
+            .await
+            .unwrap();
+        assert_eq!(session.name, lizs, "it has a session of its own");
+    }
+
     #[test]
     fn a_compacted_turn_does_not_count_as_already_shown() {
         let messages = vec![
@@ -7101,7 +7230,7 @@ mod tests {
                 .position(|l| l.contains(needle))
                 .unwrap_or_else(|| panic!("`{needle}` is gone from the turn; re-anchor this test"))
         };
-        let gate = at("if !is_voice {");
+        let gate = at("if !is_voice && !request.from_visitor {");
         let vision = at("pond_mcp_server::vision_runtime_context()");
         assert!(
             gate < vision && vision - gate <= 2,
@@ -7131,6 +7260,31 @@ mod tests {
             voice < authority,
             "delegation must not regain a group turned off"
         );
+    }
+
+    /// A visitor's subtraction must reach both readers of the set: the shim, and the authority a
+    /// helper's tools and `get_user_profile` are answered from.
+    #[test]
+    fn a_visitors_camera_tools_are_withheld_before_both_readers() {
+        let lines = stream_body_code();
+        let at = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("`{needle}` is gone from the turn; re-anchor this test"))
+        };
+        let visitor = at("subtract_visitor_denied_tools(allowed_tools.iter())");
+        let allow_set = at("session_controls.set_allowed_tools(allowed_tools.clone())");
+        let authority = at("self.turn_authorities.publish(");
+        assert!(visitor < allow_set && visitor < authority);
+        assert!(at("self.permitted_groups(&turn_scope, request.from_visitor)") < visitor);
+        assert!(at(".with_visitor(request.from_visitor)") > authority);
+        assert!(at(".with_device_locked(request.device_locked)") > authority);
+        assert!(at("prompt_builder::visitor_rule(request.unattended)") < allow_set);
+        // Nor is what the camera sees written into the turn's own words.
+        let gate = at("if !is_voice && !request.from_visitor {");
+        let status = at("pond_mcp_server::vision_runtime_context()");
+        assert!(gate < status && status - gate <= 2);
     }
 
     /// A phone's spoken turn is a voice turn on a serve adapter, whose instance flag is off.
@@ -10211,6 +10365,8 @@ mod tests {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: false,
+            from_visitor: false,
         };
 
         let mut stream = adapter.chat_stream(request).await.unwrap();

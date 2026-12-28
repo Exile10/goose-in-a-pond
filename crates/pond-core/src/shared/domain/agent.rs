@@ -75,6 +75,20 @@ pub struct AgentRequest {
     /// its scope to `Guest`), and the model is told why, so it can say to unlock the phone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_locked: bool,
+    /// A schedule or an automation started this turn, so nobody is speaking. It words the turn's
+    /// instructions and lets a household run use the household's devices; whose data it may read is
+    /// `profile_scope`'s alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
+    /// The turn came from a guest's device, or one linked to nobody in a home of several: it holds
+    /// no camera tool and is not told whose Pond this is as if that were who is asking.
+    ///
+    /// Set where an app's request comes in, from the device that sent it, and on a run a guest
+    /// left behind: a schedule they made or their own reminder. A voice nobody recognises in the
+    /// room and the household's own schedules may also reach the engine as `Guest`, but no visitor
+    /// asked, so this stays `false` and what they may do is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_visitor: bool,
 }
 
 /// What a turn from a locked phone tells the model ([`AgentRequest::device_locked`]): why it has
@@ -348,6 +362,7 @@ pub enum InterruptReason {
 /// {"event":"wake","who":null}                 // or {"profile_id":"..","name":".."}
 /// {"event":"interrupt","why":"wake_word"}     // voice | wake_word | button
 /// {"event":"waiting","reason":"making_room","message":"..."}  // until the turn's next event
+/// {"event":"heard","text":"..."}              // before turn_complete, or never
 /// ```
 ///
 /// `wake` and `interrupt` come only from a loop with an interrupt watch (the ear); without one
@@ -390,7 +405,10 @@ pub enum WorkflowEvent {
     AudioLevel { rms: f32 },
     /// The wake word was heard; `who` is the member Voice Match recognised, if any.
     Wake { who: Option<VoiceSpeaker> },
-    /// The turn in flight was ended early, persisting nothing.
+    /// The words the transcriber made out in this turn's request, whose `transcript` had none. Only
+    /// when the model was given them in place of the sound.
+    Heard { text: String },
+    /// The turn in flight was ended early; what there was of it is kept, marked interrupted.
     Interrupt { why: InterruptReason },
     /// The turn waits before its reply can start; `message` is for the household.
     Waiting { reason: TurnWait, message: String },
@@ -629,6 +647,17 @@ mod ndjson_golden_tests {
     }
 
     #[test]
+    fn heard_line_matches_contract() {
+        let heard = WorkflowEvent::Heard {
+            text: "how far is Ndenderu".into(),
+        };
+        assert_eq!(
+            heard.to_ndjson().unwrap(),
+            r#"{"event":"heard","text":"how far is Ndenderu"}"#
+        );
+    }
+
+    #[test]
     fn legacy_variants_are_not_serialized_to_ndjson() {
         assert!(WorkflowEvent::UserInput("hi".to_string())
             .to_ndjson()
@@ -672,6 +701,8 @@ mod agent_request_scope_tests {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: false,
+            from_visitor: false,
         }
     }
 

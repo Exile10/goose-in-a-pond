@@ -10,6 +10,7 @@ vi.mock("../api/PondApiClient", () => ({
     listLongTasks: vi.fn(),
     getLongTask: vi.fn(),
     cancelLongTask: vi.fn(),
+    extendLongTask: vi.fn(),
   },
 }));
 
@@ -191,7 +192,40 @@ describe("asking after a task that is under way", () => {
   });
 });
 
+describe("a poll under way when the conversation changes", () => {
+  it.each(["an answer", "a failure"])("brings nothing back with %s", async (how) => {
+    vi.mocked(api.listLongTasks).mockResolvedValueOnce([taskOf()]).mockResolvedValue([]);
+    let end: () => void = () => {};
+    vi.mocked(api.getLongTask).mockReturnValueOnce(new Promise((resolve, reject) => {
+      end = () => (how === "an answer" ? resolve(taskOf()) : reject(new Error("offline")));
+    }));
+    const { result, rerender } = renderHook(({ id }) => useLongTasks(id, []), { initialProps: { id: "sess-1" as string | null } });
+    await settle();
+    await pass(LONG_TASK_POLL_MS);
+    expect(reads()).toBe(1);
+    rerender({ id: null });
+    end();
+    await settle();
+    expect(result.current.tasks).toEqual({});
+    expect(result.current.unreadable).toEqual({});
+    await pass(10 * LONG_TASK_SLOW_POLL_MS);
+    expect(reads()).toBe(1);
+  });
+});
+
 describe("a task that cannot be read", () => {
+  it("is neither kept nor asked after again once the pond has it no more", async () => {
+    vi.mocked(api.listLongTasks).mockResolvedValue([taskOf()]);
+    vi.mocked(api.getLongTask).mockRejectedValue(new ApiError(404, "Not Found"));
+    const { result } = renderHook(() => useLongTasks("sess-1", []));
+    await settle();
+    await pass(LONG_TASK_POLL_MS);
+    expect(result.current.tasks).toEqual({});
+    expect(result.current.gone[TASK_ID]).toBe(true);
+    await pass(10 * LONG_TASK_SLOW_POLL_MS);
+    expect(reads()).toBe(1);
+  });
+
   it("is gone when the pond has no such task, and is not asked after again", async () => {
     vi.mocked(api.listLongTasks).mockResolvedValue([]);
     vi.mocked(api.getLongTask).mockRejectedValue(new ApiError(404, "Not Found"));
@@ -283,6 +317,30 @@ describe("stopping a task", () => {
 });
 
 describe("moving between conversations", () => {
+  it.each([
+    ["stop", "answers"], ["stop", "had already ended it"], ["stop", "fails"],
+    ["extend", "answers"], ["extend", "had already ended it"], ["extend", "fails"],
+  ] as const)("brings nothing of the last one along when its %s %s late", async (ask, how) => {
+    vi.mocked(api.listLongTasks).mockImplementation(async (id) => (id === "a" ? [taskOf()] : []));
+    vi.mocked(api.getLongTask).mockResolvedValue(taskOf());
+    let end: () => void = () => {};
+    vi.mocked(ask === "stop" ? api.cancelLongTask : api.extendLongTask).mockReturnValue(new Promise<never>((resolve, reject) => {
+      end = () => (how === "answers" ? resolve(undefined as never) : reject(new ApiError(how === "fails" ? 500 : 409, "no")));
+    }));
+    const { result, rerender } = renderHook(({ id }) => useLongTasks(id, []), { initialProps: { id: "a" } });
+    await settle();
+    act(() => void result.current[ask]!(TASK_ID));
+    rerender({ id: "b" });
+    await settle();
+    end();
+    await settle();
+    expect(result.current.tasks).toEqual({});
+    expect(result.current.stopErrors).toEqual({});
+    expect(result.current.stopping).toEqual({});
+    expect(result.current.extending).toEqual({});
+    expect(reads()).toBe(0);
+  });
+
   it("starts clean in another conversation", async () => {
     vi.mocked(api.listLongTasks).mockImplementation(async (id) => (id === "a" ? [taskOf()] : []));
     const { result, rerender } = renderHook(({ id }) => useLongTasks(id, []), { initialProps: { id: "a" as string | null } });

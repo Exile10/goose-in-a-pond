@@ -96,14 +96,17 @@ audio stays with the owners of the original videos. Whatever ships it must carry
 ## Segments for a host-side wake detector
 
 With `Config.segments` on, the wake CNN never runs. Outside Listen the ear instead reports each
-stretch of speech on the echo-cancelled signal as `Event::Segment { start, end, cut }`, for the host
-to transcribe and match against a custom phrase. A segment uses the endpointer's rule (Silero's
+stretch of speech on the echo-cancelled signal as `Event::Segment { start, end, voiced, cut }`, for the
+host to transcribe and match against a custom phrase. A segment uses the endpointer's rule (Silero's
 hysteresis, 800 ms of quiet), reaches 200 ms back before Silero's onset and is dropped under 250 ms
 of voiced time. It is cut at `Endpoint::segment_max_ms` (8 s) with `cut` set while the speech goes
 on: the host reads only a segment's opening, and a television or a room of talk otherwise ran a
 segment to 30 s and hid a wake past its opening. A wake in a cut segment listens from the wake's
 start, so the request is endpointed whole. Listening cancels the segment in progress, since its
-audio belongs to the turn. `tests/replay.rs` checks segments come out bit for bit the same for any
+audio belongs to the turn. `voiced` counts the segment's speech in samples; on `Event::Utterance` it
+counts the request's own, past the wake phrase and the ping (see
+[When the chat model hears the room](../voice-pipeline-efficiency.md#when-the-chat-model-hears-the-room)).
+`tests/replay.rs` checks segments come out bit for bit the same for any
 chunking and never while listening.
 
 ## Echo canceller

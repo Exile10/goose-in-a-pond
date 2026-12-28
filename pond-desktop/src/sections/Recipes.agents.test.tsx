@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor, within, cleanup } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within, cleanup } from "@testing-library/react";
 import { api } from "../api/PondApiClient";
+import { __resetViewerForTests } from "../hooks/useViewer";
 import { ApiError, type AgentRecipe, type AgentSuggestion, type RecipeValidation } from "../api/types";
 import { clearOpenAgent, peekOpenAgent, requestOpenAgent } from "../agents/openAgent";
 import { agentRow, readyReport, reportOf } from "../agents/prefillFixtures";
@@ -8,6 +9,7 @@ import { Recipes } from "./Recipes";
 
 vi.mock("../api/PondApiClient", () => ({
   api: {
+    deviceSelf: vi.fn(),
     listRecipes: vi.fn(),
     createRecipe: vi.fn(),
     updateRecipe: vi.fn(),
@@ -91,9 +93,11 @@ const MORNING_COPY: AgentRecipe = {
 };
 
 beforeEach(() => {
+  __resetViewerForTests();
   vi.resetAllMocks();
   clearOpenAgent();
   vi.mocked(api.listRecipes).mockResolvedValue([GREETER, DAILY]);
+  vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "owner" });
   vi.mocked(api.listExtensions).mockResolvedValue({ extensions: [] });
   const baseProfile = {
     avatar_emoji: "",
@@ -331,5 +335,52 @@ describe("start-up copies on the Recipes screen", () => {
     expect(screen.queryByText("Start-up copy")).toBeNull();
     expect(screen.queryByRole("region", { name: "Built-in agents" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Rebuild all" })).toBeNull();
+  });
+});
+
+it("leaves a new recipe being written alone when a slow save of another ends", async () => {
+  let end: (saved: AgentRecipe) => void = () => {};
+  vi.mocked(api.updateRecipe).mockReturnValue(new Promise((resolve) => { end = resolve; }));
+  render(<Recipes />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Daily summary" }));
+  fireEvent.click(screen.getByRole("button", { name: /Update recipe/ }));
+  expect(api.updateRecipe).toHaveBeenCalled();
+  fireEvent.click(screen.getAllByRole("button", { name: "Cancel" })[0]);
+  fireEvent.click(screen.getByRole("button", { name: /Add Recipe/ }));
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Rubbish" } });
+  await act(async () => end(DAILY));
+  expect(screen.getByLabelText<HTMLInputElement>("Title").value).toBe("Rubbish");
+});
+
+describe("what the pond keeps back from a visitor", () => {
+  const agentsKept = "Not shown on this device: any agents other people here made";
+  const recipesKept = "Not shown on this device: any recipes other people here made";
+
+  it.each([
+    ["a guest", { id: "kofi", display_name: "Kofi" }, "guest"],
+    ["linked to nobody", null, null],
+  ] as const)("is said, rather than that there are none, to a browser that is %s", async (_who, profile, role) => {
+    vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile, role });
+    vi.mocked(api.listRecipes).mockResolvedValue([]);
+    render(<Recipes />);
+    expect(await screen.findByText(agentsKept)).toBeTruthy();
+    expect(screen.getByText(recipesKept)).toBeTruthy();
+    expect(screen.queryByText(/No agents yet/)).toBeNull();
+    expect(screen.queryByText(/No other recipes yet/)).toBeNull();
+  });
+
+  it("is said beside a guest's own agents", async () => {
+    vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: { id: "amina", display_name: "Amina" }, role: "guest" });
+    vi.mocked(api.listRecipes).mockResolvedValue([GREETER]);
+    render(<Recipes />);
+    expect(await screen.findByText(agentsKept)).toBeTruthy();
+    expect(screen.getByRole("article", { name: "Greeter" })).toBeTruthy();
+  });
+
+  it("is nothing for the household, whose empty list is empty", async () => {
+    vi.mocked(api.listRecipes).mockResolvedValue([]);
+    render(<Recipes />);
+    expect(await screen.findByText(/No agents yet/)).toBeTruthy();
+    expect(screen.queryByText(/Not shown on this device/)).toBeNull();
   });
 });

@@ -1,18 +1,19 @@
 # Wake-word calibration
 
-The live wake word is Whisper transcription matching: `WhisperKeywordDetector`
-(`crates/pond-adapters-whisper/src/lib.rs`) transcribes a 1.4 s window every 200 ms and fires
-when the transcript contains a trigger as whole words. Calibration teaches it how Whisper hears
-the phrase in this household's voices: the user reads a few sentences containing the phrase, and
-the server stores the phrase *as heard* (a mishearing such as "gus" for "goose") as an extra
-trigger.
+Two detectors can listen for the wake word: Whisper, matching what it transcribes, and the ear's
+"hey goose" CNN. Where the ear does not run (`vad_backend` is `rms`, or its model is missing),
+`WhisperKeywordDetector` (`crates/pond-adapters-whisper/src/lib.rs`) transcribes a 1.4 s window
+every 200 ms and fires when the transcript contains a trigger as whole words. Calibration teaches
+it how Whisper hears the phrase in this household's voices: the user reads a few sentences
+containing the phrase, and the server stores the phrase *as heard* (a mishearing such as "jarv" for
+"jarvis") as an extra trigger.
 
 Where the ear runs ([pond-ear](developer/pond-ear.md)), Whisper keeps the wake word but reads
 only the speech segments the ear endpoints on echo-cancelled audio, never a window on a timer,
-and matches them against the same triggers (`pond_voice::text::wake_triggers`). The ear's "hey
-goose" CNN is used only when `voice_wake_detector` is `hey_goose`, or `auto` once a calibration
-shows the CNN hears the household; nothing records that result yet, so `auto` means Whisper.
-Calibration has no effect on the CNN.
+and matches them against the same triggers (`pond_voice::text::wake_triggers`). The CNN takes over
+when `voice_wake_detector` is `hey_goose`, or `auto` once it has heard the household's own takes:
+[the wake detector](voice-match.md#the-wake-detector) has the rule. The variants described here
+have no effect on the CNN.
 
 ## What the detector matches
 
@@ -28,9 +29,9 @@ Triggers, built by `WhisperKeywordDetector::new` and `with_transcriptions`:
 2. Each stored variant in `voice_wake_word_transcriptions`, reduced to the phrase as heard by
    `extract_wake_variant` (a variant stored as a whole sentence is cut down when the detector
    loads).
-3. For "goose" and "hey goose" only, built-in mishearings (`builtin_fuzzy_variants`): "goos",
-   "gooes", "gus", "gooch", "hey goose", "a goose", "the goose" for "goose"; "hey goos",
-   "hey gus", "a goose", "hey gooch" for "hey goose".
+
+For "goose" and "hey goose" the triggers are fixed: those two phrases and nothing else. A stored
+variant changes nothing there; it only helps a phrase of the household's own.
 
 Matching is whole words (`pond_voice::text::contains_trigger`), so "goose" never fires on
 "mongoose". There is no second-window re-check. The same triggers are stripped from the start of
@@ -110,7 +111,7 @@ Only when no Whisper model loaded at startup does the route post to `voice_whisp
 
 ### `DELETE /api/v1/voice/calibrate`
 
-Clears every stored variant. The detector keeps `voice_wake_word` and the built-ins. Same
+Clears every stored variant. The detector keeps `voice_wake_word`. Same
 exposure. Response: `{"cleared": true, "message": "Wake-word calibration data cleared"}`.
 
 ## Clients
@@ -139,6 +140,43 @@ exposure. Response: `{"cleared": true, "message": "Wake-word calibration data cl
   stop any running voice session first or the two will contend for the microphone.
 
 Calibration is optional: the detector always fires on the wake word itself.
+
+## Comparing the two detectors on a household
+
+`auto` decides from five short takes a member, and the pond keeps only whether the CNN heard each
+one, never the audio. Whether the CNN is as good as Whisper *in this home* takes recordings, made
+with everyone's consent and deleted afterwards. `wake_bench` makes and scores them, with room
+voice switched off so the two do not share the microphone. The recordings go outside the checkout,
+where no commit can pick them up; that directory is the one to delete afterwards:
+
+```bash
+mkdir -p ~/wake-bench
+# Once per member and per way of speaking, on the pond's own microphone.
+cargo run --release -p pond-adapters-whisper --example wake_bench -- \
+  record ~/wake-bench/amina-far --member Amina --condition far
+# Hours of TV and talk in which nobody says the phrase.
+cargo run --release -p pond-adapters-whisper --example wake_bench -- \
+  listen --minutes 120 --save ~/wake-bench/tv.wav
+# Both detectors on all of it.
+cargo run --release -p pond-adapters-whisper --example wake_bench -- \
+  score ~/wake-bench/amina-far ~/wake-bench/zawadi-near \
+  --talk ~/wake-bench/tv.wav --json ~/wake-bench/result.json
+```
+
+The last lines say how often each detector heard each member, its false wakes per hour of talk, and
+whether the CNN is no worse than Whisper: it must hear every member at least as often as Whisper
+does, and wake no more often on talk and ordinary lines, nor on the lines that only sound like the
+phrase. Clearing it takes five wake lines a member, at least one of them heard by either, and an
+hour of actual speech in the talk (a silent recording counts for nothing); with less it can only be
+found worse. `--wake-model` and `--threshold` score another CNN or another cut on
+it; `--model` scores the Whisper the pond really uses (`active_whisper_model`), which defaults to
+base.en here. `listen --save` holds the recording in memory until it ends, about 230 MB an hour
+beside the detectors' own copy, so an hour or two at a time on the nano.
+
+### Results
+
+None yet for a household. The CNN's numbers on synthetic voices, and on four real clips, are in its
+[model card](../crates/pond-ear/models/hey-goose.md).
 
 ## Settings
 

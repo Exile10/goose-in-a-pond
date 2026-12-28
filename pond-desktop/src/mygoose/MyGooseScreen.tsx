@@ -18,6 +18,7 @@ import {
   type MyGooseTab,
   type Variant,
 } from "./myGooseWords";
+import { useRequestedPlace } from "../state/useRequestedPlace";
 import { RefusalContext, useSaid, type Refusal } from "./useLoaded";
 import { Said } from "./MyGooseParts";
 import { PlansPanel } from "./PlansPanel";
@@ -32,7 +33,11 @@ import { CardDeck } from "./CardDeck";
 type Open =
   | { view: "home" }
   | { view: "anchor"; anchorId: string }
-  | { view: "deliverable"; anchorId: string; anchorTitle: string; deliverableId: string };
+  /** `anchorId` is null for one a notice opened: which plan it is for comes with it. */
+  | { view: "deliverable"; anchorId: string | null; anchorTitle: string; deliverableId: string };
+
+/** The part of My Goose a notice about each of these is on. */
+const TAB_FOR_PLACE = { questions: "questions", specialists: "specialists", goose_activity: "activity" } as const;
 
 export function MyGooseScreen({ variant, onAsk }: { variant: Variant; onAsk?: (prompt: string) => void }) {
   const [tab, setTab] = useState<MyGooseTab>("plans");
@@ -42,6 +47,21 @@ export function MyGooseScreen({ variant, onAsk }: { variant: Variant; onAsk?: (p
   const headingRef = useRef<HTMLHeadingElement>(null);
   const wasOpen = useRef(false);
   const anchorTitles = useRef(new Map<string, string>());
+
+  // The one thing a notice named, wherever on this screen it is.
+  const asked = useRequestedPlace("anchor", "deliverable", "questions", "idea_cards", "goose_activity", "specialists");
+  useEffect(() => {
+    if (!asked) return;
+    if (asked.kind === "anchor") {
+      setOpen({ view: "anchor", anchorId: asked.anchorId });
+    } else if (asked.kind === "deliverable") {
+      setOpen({ view: "deliverable", anchorId: null, anchorTitle: MY_GOOSE_TITLE, deliverableId: asked.deliverableId });
+    } else {
+      setOpen({ view: "home" });
+      if (asked.kind !== "idea_cards") setTab(TAB_FOR_PLACE[asked.kind]);
+    }
+  }, [asked]);
+  const tabAsked = asked !== null && asked.kind in TAB_FOR_PLACE;
 
   const refuse = useCallback((why: Refusal) => setRefusal((current) => current ?? why), []);
 
@@ -79,6 +99,15 @@ export function MyGooseScreen({ variant, onAsk }: { variant: Variant; onAsk?: (p
     );
   }
 
+  const deck = (
+    <CardDeck
+      variant={variant}
+      place="mygoose"
+      onAsk={onAsk}
+      firstId={asked?.kind === "idea_cards" ? asked.cardId : null}
+    />
+  );
+
   return (
     <RefusalContext.Provider value={refuse}>
       <div className={`mg mg--${variant}`}>
@@ -89,7 +118,10 @@ export function MyGooseScreen({ variant, onAsk }: { variant: Variant; onAsk?: (p
             anchorTitle={open.anchorTitle}
             variant={variant}
             say={say}
-            onBack={() => setOpen({ view: "anchor", anchorId: open.anchorId })}
+            onBack={(ownAnchor) => {
+              const anchorId = open.anchorId ?? ownAnchor;
+              setOpen(anchorId ? { view: "anchor", anchorId } : { view: "home" });
+            }}
           />
         ) : null}
         {open.view === "anchor" ? (
@@ -110,15 +142,24 @@ export function MyGooseScreen({ variant, onAsk }: { variant: Variant; onAsk?: (p
               </h1>
               <p className="mg__intro">{MY_GOOSE_INTRO}</p>
             </header>
-            <CardDeck variant={variant} place="mygoose" onAsk={onAsk} />
+            {/* A notice about a tab opens on that tab, so the ideas wait below it. */}
+            {tabAsked ? null : deck}
             <InkTabs label={TABS_LABEL} value={tab} tabs={TABS} onChange={setTab} className="mg-tabs" />
             {tab === "plans" ? (
               <PlansPanel variant={variant} say={say} onOpen={openAnchor} onAnswerQuestions={() => setTab("questions")} />
             ) : null}
-            {tab === "questions" ? <QuestionsPanel variant={variant} say={say} onSeePlans={() => setTab("plans")} /> : null}
+            {tab === "questions" ? (
+              <QuestionsPanel
+                variant={variant}
+                say={say}
+                onSeePlans={() => setTab("plans")}
+                firstId={asked?.kind === "questions" ? asked.batchId : null}
+              />
+            ) : null}
             {tab === "about" ? <AboutYouPanel variant={variant} say={say} /> : null}
             {tab === "specialists" ? <SpecialistsPanel variant={variant} say={say} /> : null}
             {tab === "activity" ? <ActivityPanel variant={variant} say={say} /> : null}
+            {tabAsked ? deck : null}
           </>
         ) : null}
         <Said text={said} />

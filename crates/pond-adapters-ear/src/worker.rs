@@ -1,6 +1,7 @@
 //! The ear's own thread: the only reader of its microphone claim and the only caller of the ear,
 //! so every rule about wakes, turns and interrupts is decided here, in sample order.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,13 +10,14 @@ use pond_audio::{MicHandle, MicReader, MicState};
 use pond_core::models::ports::interrupt::{Interrupt, InterruptReason};
 use pond_core::models::services::voice::quiet;
 use pond_core::shared::domain::agent::{ThrottledAudioLevelSink, VoiceSpeaker, WorkflowState};
+use pond_ear::ear::machine::BARGE_IN_MS;
 use pond_ear::{Event, Household, State};
 use tokio::sync::oneshot;
 
 use crate::echo::Spoken;
 use crate::hearing::Hearing;
 use crate::reference::{Reference, RATE};
-use crate::Cue;
+use crate::{Attending, Cue};
 
 /// How long the thread waits for a command before it reads the microphone again.
 const POLL: Duration = Duration::from_millis(10);
@@ -30,8 +32,10 @@ const STASH_TOLERANCE: usize = RATE as usize / 20;
 /// Other audio stays paused while the words after a wake are captured, renewed as capture goes
 /// on, and after the capture for the reply's turn to take over.
 const QUIET_WHILE_LISTENING: Duration = Duration::from_secs(2);
-const QUIET_UNTIL_THE_TURN: Duration = Duration::from_secs(5);
+pub(crate) const QUIET_UNTIL_THE_TURN: Duration = Duration::from_secs(5);
 const QUIET_RENEW: Duration = Duration::from_millis(500);
+/// How much of an interrupt the ear had confirmed as speech when it fired.
+const BARGE_IN: usize = RATE as usize * BARGE_IN_MS as usize / 1000;
 
 /// What a listen heard.
 #[derive(Clone, Debug)]
@@ -40,12 +44,17 @@ pub(crate) enum Heard {
         start: usize,
         end: usize,
         pcm: Vec<f32>,
+        /// Samples of speech in it, the wake phrase that opened it left out.
+        voiced: usize,
         /// Already transcribed by the segment matcher.
         transcript: Option<String>,
         /// The household member Voice Match heard, when anyone is enrolled.
         speaker: Option<String>,
     },
     Silence,
+    /// The listen is over whatever was said: the ear is paused, or the wake word opened a request
+    /// of its own, kept for the next one who waits for a wake.
+    Ended,
 }
 
 /// A wake and the request it opened, endpointed.
@@ -54,16 +63,38 @@ pub(crate) struct Woke {
     pub start: usize,
     pub end: usize,
     pub pcm: Vec<f32>,
+    /// Samples of speech after the wake phrase.
+    pub voiced: usize,
     pub speaker: Option<VoiceSpeaker>,
     pub transcript: Option<String>,
+    /// The words the segment matcher found the wake phrase in, for the echo check when the whole
+    /// was not transcribed.
+    pub opening: Option<String>,
     /// The segment cap ended the wake's segment with speech going on: the request runs past it.
     pub cut: bool,
 }
 
 pub(crate) enum ListenFrom {
     Now,
-    At(usize),
+    At {
+        sample: usize,
+        /// Whether a wake promised a request, or it only listens on after a noise.
+        asked: bool,
+    },
     Since(Instant),
+    /// A request that began at `start` and has not been said yet by `after`: its recording
+    /// reaches back to `start`, and the wait for it counts from now.
+    GoingOn {
+        start: usize,
+        after: usize,
+    },
+}
+
+impl ListenFrom {
+    /// Whether a request is promised or has begun, so other audio stays paused for all of it.
+    pub(crate) fn has_a_request(&self) -> bool {
+        !matches!(self, Self::Now | Self::At { asked: false, .. })
+    }
 }
 
 /// A segment for the matcher to transcribe.
@@ -71,6 +102,8 @@ pub(crate) struct Segment {
     pub start: usize,
     pub end: usize,
     pub pcm: Vec<f32>,
+    /// Samples of speech in it, the wake phrase included.
+    pub voiced: usize,
     pub cut: bool,
 }
 
@@ -94,6 +127,8 @@ pub(crate) enum Cmd {
     },
     /// The matcher heard the wake phrase in a segment.
     SegmentWake(Woke),
+    /// A request heard is still being read.
+    Reading,
     /// The pond is about to say this.
     Spoken(String),
     /// Hear no wake and start nothing until then; `None` ends a pause.
@@ -101,6 +136,38 @@ pub(crate) enum Cmd {
     Speaker(Box<pond_ear::ear::parts::SpeakerNet>),
     Household(Household),
     Shutdown,
+}
+
+/// When somebody was last heard speaking, for whoever would stop the ear: the loop learns of a wake
+/// only once the whole request behind it has been said.
+pub(crate) struct Engaged {
+    last: Mutex<Instant>,
+    /// Segments not yet matched against the wake phrase.
+    matching: AtomicUsize,
+}
+
+impl Engaged {
+    pub fn new() -> Engaged {
+        Engaged {
+            last: Mutex::new(Instant::now()),
+            matching: AtomicUsize::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    pub fn quiet_for(&self) -> Duration {
+        match self.matching.load(Ordering::SeqCst) {
+            0 => self
+                .last
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed(),
+            _ => Duration::ZERO,
+        }
+    }
 }
 
 pub(crate) struct Worker {
@@ -111,7 +178,9 @@ pub(crate) struct Worker {
     pub segments: Option<tokio::sync::mpsc::Sender<Segment>>,
     pub latency: usize,
     pub cue: Option<Cue>,
+    pub attending: Option<Attending>,
     pub audio_level: Option<Arc<ThrottledAudioLevelSink>>,
+    pub engaged: Arc<Engaged>,
     pub state: WorkerState,
 }
 
@@ -124,6 +193,8 @@ pub(crate) struct WorkerState {
     interrupted: bool,
     listen: Option<oneshot::Sender<Heard>>,
     wakes: Vec<oneshot::Sender<Result<Woke, String>>>,
+    /// The loop waits for the wake word, so a wake kept for it will be collected.
+    wakes_awaited: bool,
     interrupts: Vec<oneshot::Sender<Interrupt>>,
     /// A wake heard while the loop waited: its request is still being endpointed.
     wake_turn: Option<Option<VoiceSpeaker>>,
@@ -137,8 +208,11 @@ pub(crate) struct WorkerState {
     /// When the last push ended, and the parts' clock after it.
     last_push: (Instant, usize),
     dropped: u64,
+    /// The person was promised quiet: other audio stays paused while they are listened to.
     quiet_listening: bool,
-    quiet_renewed: Instant,
+    /// It was, and what that listen heard may still be being read.
+    quiet_reading: bool,
+    attended: Instant,
     /// What the pond said lately, to tell its echo from a person.
     spoken: Arc<Mutex<Spoken>>,
     /// When the turn under way began thinking; what it says is kept for the whole turn.
@@ -156,6 +230,7 @@ impl WorkerState {
             interrupted: false,
             listen: None,
             wakes: Vec::new(),
+            wakes_awaited: false,
             interrupts: Vec::new(),
             wake_turn: None,
             pending_woke: None,
@@ -167,7 +242,8 @@ impl WorkerState {
             last_push: (now, 0),
             dropped: 0,
             quiet_listening: false,
-            quiet_renewed: now,
+            quiet_reading: false,
+            attended: now,
             spoken,
             turn_began: None,
             paused_until: None,
@@ -261,6 +337,17 @@ impl Worker {
         for event in std::mem::take(events) {
             self.event(event);
         }
+        if self.hearing.speaking()
+            || self.hearing.state() == State::Listen
+            || matches!(
+                self.state.host,
+                WorkflowState::Thinking | WorkflowState::Speak
+            )
+            || self.state.wake_turn.is_some()
+            || self.wake_kept()
+        {
+            self.engaged.touch();
+        }
     }
 
     fn paused(&self) -> bool {
@@ -295,7 +382,9 @@ impl Worker {
                     _ => self.state.wake_turn = Some(speaker),
                 }
             }
-            Event::Utterance { start, end, .. } => {
+            Event::Utterance {
+                start, end, voiced, ..
+            } => {
                 let mut pcm = Vec::new();
                 self.hearing.audio(start, end, &mut pcm);
                 let speaker = self.speaker_of(start, end);
@@ -303,24 +392,34 @@ impl Worker {
                     start,
                     end,
                     pcm,
+                    voiced,
                     transcript: None,
                     speaker,
                 });
             }
             Event::Silence { .. } => self.heard(Heard::Silence),
             Event::Segment {
-                start, end, cut, ..
+                start,
+                end,
+                voiced,
+                cut,
+                ..
             } => {
                 let mut pcm = Vec::new();
                 self.hearing.audio(start, end, &mut pcm);
                 if let Some(segments) = &self.segments {
                     // Full while one is still being transcribed: a backlog is not worth decoding.
-                    let _ = segments.try_send(Segment {
+                    self.engaged.matching.fetch_add(1, Ordering::SeqCst);
+                    let sent = segments.try_send(Segment {
                         start,
                         end,
                         pcm: pcm.clone(),
+                        voiced,
                         cut,
                     });
+                    if sent.is_err() {
+                        self.engaged.matching.fetch_sub(1, Ordering::SeqCst);
+                    }
                 }
                 if self.state.host != WorkflowState::Speak {
                     let speaker = self.speaker_of(start, end);
@@ -330,6 +429,7 @@ impl Worker {
                             start,
                             end,
                             pcm,
+                            voiced,
                             transcript: None,
                             speaker,
                         },
@@ -359,9 +459,42 @@ impl Worker {
         if let Some(cue) = &self.cue {
             cue();
         }
-        linger(QUIET_WHILE_LISTENING);
+        self.quieten();
+    }
+
+    /// Other audio stays paused until this listen ends.
+    fn quieten(&mut self) {
         self.state.quiet_listening = true;
-        self.state.quiet_renewed = Instant::now();
+        self.attend();
+    }
+
+    /// What was heard is still to be read before its turn takes the speaker: until then an
+    /// announcement would only be cut off by it, and paused audio would come back between them.
+    fn hold_until_the_turn(&mut self) {
+        self.state.quiet_reading = self.state.quiet_listening;
+        self.still_reading();
+    }
+
+    /// [`Self::hold_until_the_turn`] once more: reading may outlast one hold.
+    fn still_reading(&self) {
+        if let Some(attending) = &self.attending {
+            attending(QUIET_UNTIL_THE_TURN);
+        }
+        if self.state.quiet_reading {
+            linger(QUIET_UNTIL_THE_TURN);
+        }
+    }
+
+    /// Announcements wait until this listen ends, or the pond would answer its own; `watch`
+    /// renews it.
+    fn attend(&mut self) {
+        if let Some(attending) = &self.attending {
+            attending(QUIET_WHILE_LISTENING);
+        }
+        if self.state.quiet_listening {
+            linger(QUIET_WHILE_LISTENING);
+        }
+        self.state.attended = Instant::now();
     }
 
     fn instant_of(&self, sample: usize) -> Instant {
@@ -397,12 +530,16 @@ impl Worker {
     }
 
     fn heard(&mut self, heard: Heard) {
-        if self.state.quiet_listening && matches!(heard, Heard::Utterance { .. }) {
-            linger(QUIET_UNTIL_THE_TURN);
+        if matches!(heard, Heard::Utterance { .. }) {
+            self.hold_until_the_turn();
         }
         self.state.quiet_listening = false;
         let mut heard = heard;
-        if let Some(waiter) = self.state.listen.take() {
+        // Whoever says the wake word asks for themselves, whoever the listen was waiting for.
+        let woken = self.state.wakes_awaited
+            && self.state.wake_turn.is_some()
+            && matches!(heard, Heard::Utterance { .. });
+        if let Some(waiter) = self.state.listen.take_if(|_| !woken) {
             match waiter.send(heard) {
                 Ok(()) => {
                     self.state.wake_turn = None;
@@ -414,15 +551,21 @@ impl Worker {
         if let Some(speaker) = self.state.wake_turn.take() {
             // A wake then silence was no wake at all; the wait goes on.
             if let Heard::Utterance {
-                start, end, pcm, ..
+                start,
+                end,
+                pcm,
+                voiced,
+                ..
             } = heard
             {
                 self.woke(Woke {
                     start,
                     end,
                     pcm,
+                    voiced,
                     speaker,
                     transcript: None,
+                    opening: None,
                     cut: false,
                 });
             }
@@ -430,7 +573,7 @@ impl Worker {
         }
         let start = match &heard {
             Heard::Utterance { start, .. } => *start,
-            Heard::Silence => self.state.turn_start,
+            Heard::Silence | Heard::Ended => self.state.turn_start,
         };
         self.state.stash = Some((start, heard));
     }
@@ -440,60 +583,135 @@ impl Worker {
         for waiter in self.state.wakes.drain(..) {
             taken |= waiter.send(Ok(woke.clone())).is_ok();
         }
-        if !taken {
-            self.state.pending_woke = Some((woke, Instant::now()));
+        if taken {
+            return;
         }
+        self.state.pending_woke = Some((woke, Instant::now()));
+        if !self.state.wakes_awaited {
+            return;
+        }
+        // The loop collects the wake once the listen under way lets it.
+        if let Some(waiter) = self.state.listen.take() {
+            tracing::info!(
+                target: "giap::trace",
+                kind = "room_wake_in_a_listen",
+                "the wake word ended a listen; its request is a new one"
+            );
+            let _ = waiter.send(Heard::Ended);
+        }
+    }
+
+    /// A wake is waiting to be collected by a loop that will ask for it.
+    fn wake_kept(&self) -> bool {
+        self.state.wakes_awaited
+            && self
+                .state
+                .pending_woke
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() < PENDING_FOR)
     }
 
     /// Returns false to stop the thread.
     fn command(&mut self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::Loop(state) => self.follow(state),
+            // What is said while the ear is paused reaches nobody, so nobody waits for it.
+            Cmd::Listen { reply, .. } if self.paused() => {
+                tracing::info!(
+                    target: "giap::trace",
+                    kind = "room_listen_while_paused",
+                    "a listen asked for while the ear is paused ended at once"
+                );
+                let _ = reply.send(Heard::Ended);
+            }
+            // The wake came between two listens of one request, or as the reply ended.
+            Cmd::Listen { reply, .. } if self.wake_kept() => {
+                let _ = reply.send(Heard::Ended);
+            }
             Cmd::Listen { from, reply } => {
                 const REVERB_MARGIN_SAMPLES: usize = 3_200;
-                let tap_floor = self
-                    .state
-                    .reference
-                    .cursor()
-                    .map(|c| c + REVERB_MARGIN_SAMPLES)
-                    .unwrap_or(0);
+                let tap_floor = match from {
+                    // An interrupt began over the reply and was told from its echo already, so
+                    // the reply's end is no bound on it.
+                    ListenFrom::Since(_) => 0,
+                    _ => self
+                        .state
+                        .reference
+                        .cursor()
+                        .map_or(0, |c| c + REVERB_MARGIN_SAMPLES),
+                };
+                let now = self.hearing.samples();
                 let start = match from {
-                    ListenFrom::Now => self.hearing.samples().max(tap_floor),
-                    ListenFrom::At(sample) => sample.max(tap_floor),
-                    ListenFrom::Since(instant) => self.sample_of(instant).max(tap_floor),
+                    ListenFrom::Now => now.max(tap_floor),
+                    ListenFrom::At { sample, .. } => sample.max(tap_floor),
+                    ListenFrom::Since(instant) => self.sample_of(instant),
+                    ListenFrom::GoingOn { after, .. } => after.max(tap_floor),
+                };
+                let began = match from {
+                    ListenFrom::GoingOn { start, .. } => Some(start),
+                    _ => None,
                 };
                 self.state.interrupted = false;
-                if let Some((began, _)) = &self.state.stash {
-                    if *began >= tap_floor && began + STASH_TOLERANCE >= start {
-                        if let Some((_, heard)) = self.state.stash.take() {
+                if let Some((stashed, _)) = &self.state.stash {
+                    if *stashed >= tap_floor && stashed + STASH_TOLERANCE >= start {
+                        if let Some((_, mut heard)) = self.state.stash.take() {
+                            if let (
+                                Some(began),
+                                Heard::Utterance {
+                                    start, end, pcm, ..
+                                },
+                            ) = (began, &mut heard)
+                            {
+                                *start = began;
+                                self.hearing.audio(began, *end, pcm);
+                            }
                             let _ = reply.send(heard);
                         }
                         return true;
                     }
                 }
                 self.state.stash = None;
+                match from.has_a_request() {
+                    true => self.quieten(),
+                    false => self.attend(),
+                }
                 if self.hearing.state() != State::Listen {
-                    self.hearing.listen(start);
-                    self.state.turn_start = start;
+                    match from {
+                        ListenFrom::GoingOn { start, .. } => {
+                            self.hearing.listen_on(start, now.max(tap_floor), 0);
+                        }
+                        // The speech that interrupted is the start of what is said.
+                        ListenFrom::Since(_) => {
+                            let voiced = now.saturating_sub(start).min(BARGE_IN);
+                            self.hearing.listen_on(start, now, voiced);
+                        }
+                        ListenFrom::Now | ListenFrom::At { .. } => {
+                            self.hearing.listen(start);
+                        }
+                    }
+                    self.state.turn_start = began.unwrap_or(start);
                 }
                 self.state.listen = Some(reply);
             }
-            Cmd::Wake { reply } => match self.mic.state() {
-                MicState::Denied => {
-                    let _ = reply.send(Err(
-                        "microphone is disabled in Settings (mic_enabled = false)".into(),
-                    ));
-                }
-                MicState::Failed(e) => {
-                    let _ = reply.send(Err(format!("microphone could not be opened: {e}")));
-                }
-                _ => match self.state.pending_woke.take() {
-                    Some((woke, at)) if at.elapsed() < PENDING_FOR => {
-                        let _ = reply.send(Ok(woke));
+            Cmd::Wake { reply } => {
+                self.state.wakes_awaited = true;
+                match self.mic.state() {
+                    MicState::Denied => {
+                        let _ = reply.send(Err(
+                            "microphone is disabled in Settings (mic_enabled = false)".into(),
+                        ));
                     }
-                    _ => self.state.wakes.push(reply),
-                },
-            },
+                    MicState::Failed(e) => {
+                        let _ = reply.send(Err(format!("microphone could not be opened: {e}")));
+                    }
+                    _ => match self.state.pending_woke.take() {
+                        Some((woke, at)) if at.elapsed() < PENDING_FOR => {
+                            let _ = reply.send(Ok(woke));
+                        }
+                        _ => self.state.wakes.push(reply),
+                    },
+                }
+            }
             Cmd::Interrupt { reply } => {
                 let turn = matches!(
                     self.state.host,
@@ -519,10 +737,15 @@ impl Worker {
                 let echo = woke
                     .transcript
                     .as_deref()
+                    .or(woke.opening.as_deref())
                     .and_then(|heard| self.state.spoken.lock().unwrap().echo_of(heard));
                 if let Some(share) = echo {
                     tracing::info!(
-                        heard = woke.transcript.as_deref().unwrap_or_default(),
+                        heard = woke
+                            .transcript
+                            .as_deref()
+                            .or(woke.opening.as_deref())
+                            .unwrap_or_default(),
                         share,
                         state = ?self.state.host,
                         "ear: own echo ignored"
@@ -533,12 +756,14 @@ impl Worker {
                 let who = self.speaker_of(woke.start, woke.end);
                 woke.speaker = speaker_named(self.hearing.household(), who.clone());
                 self.cue();
-                linger(QUIET_UNTIL_THE_TURN);
+                self.hold_until_the_turn();
                 self.state.quiet_listening = false;
                 if woke.cut {
                     // The rest of the request is still being said: endpoint it whole from the wake.
                     self.state.stash = None;
-                    self.hearing.listen(woke.start);
+                    let now = self.hearing.samples();
+                    self.hearing.listen_on(woke.start, now, woke.voiced);
+                    self.quieten();
                     self.state.turn_start = woke.start;
                     match self.state.host {
                         WorkflowState::Thinking | WorkflowState::Speak => {
@@ -557,6 +782,7 @@ impl Worker {
                                 start,
                                 end: woke.end,
                                 pcm: woke.pcm,
+                                voiced: woke.voiced,
                                 transcript: woke.transcript,
                                 speaker: who,
                             },
@@ -566,6 +792,7 @@ impl Worker {
                     _ => self.woke(woke),
                 }
             }
+            Cmd::Reading => self.still_reading(),
             Cmd::Spoken(text) => {
                 let now = Instant::now();
                 let mut spoken = self.state.spoken.lock().unwrap();
@@ -581,7 +808,7 @@ impl Worker {
                     self.state.pending_woke = None;
                     // A follow-up waiting now would take the next taught sentence for a request.
                     if let Some(waiter) = self.state.listen.take() {
-                        let _ = waiter.send(Heard::Silence);
+                        let _ = waiter.send(Heard::Ended);
                     }
                 }
             }
@@ -608,13 +835,17 @@ impl Worker {
                 let waking =
                     self.state.wake_turn.is_some() && self.hearing.state() == State::Listen;
                 if !waking {
+                    self.state.wake_turn = None;
                     self.hearing.set_state(State::Wait);
                 }
             }
+            // A second wake's listen, still open here, ends with nothing heard: it is no wake.
             WorkflowState::Thinking if !self.state.interrupted => {
+                self.state.wake_turn = None;
                 self.hearing.set_state(State::Think);
             }
             WorkflowState::Speak if !self.state.interrupted => {
+                self.state.wake_turn = None;
                 self.hearing.set_state(State::Speak);
             }
             WorkflowState::Listen => {
@@ -632,12 +863,8 @@ impl Worker {
         if self.state.listen.as_ref().is_some_and(|w| w.is_closed()) {
             self.state.listen = None;
         }
-        if self.state.quiet_listening
-            && self.hearing.state() == State::Listen
-            && self.state.quiet_renewed.elapsed() >= QUIET_RENEW
-        {
-            linger(QUIET_WHILE_LISTENING);
-            self.state.quiet_renewed = Instant::now();
+        if self.hearing.state() == State::Listen && self.state.attended.elapsed() >= QUIET_RENEW {
+            self.attend();
         }
         if self.state.last_audio.elapsed() < MIC_STALL {
             return;
@@ -657,6 +884,7 @@ impl Worker {
 pub(crate) async fn match_segments(
     mut segments: tokio::sync::mpsc::Receiver<Segment>,
     cmds: Sender<Cmd>,
+    engaged: Arc<Engaged>,
     transcriber: Arc<dyn crate::Transcriber>,
     triggers: Vec<String>,
 ) {
@@ -676,5 +904,8 @@ pub(crate) async fn match_segments(
             Ok(Err(e)) => tracing::debug!(error = %e, "ear: segment not transcribed"),
             Err(e) => tracing::warn!(error = %e, "ear: segment transcription panicked"),
         }
+        // The wake sent above counts as speech until the loop has it.
+        engaged.touch();
+        engaged.matching.fetch_sub(1, Ordering::SeqCst);
     }
 }

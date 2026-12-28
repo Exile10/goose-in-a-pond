@@ -1,6 +1,8 @@
 //! What a long task runs next, and what each helper is told. Pure: the lane loop in `pond-server`
 //! does the I/O, so every decision here is tested without a model.
-use crate::mcp::domain::tool_group::{group_of_tool, HOUSEHOLD_READ_TOOLS};
+use crate::mcp::domain::tool_group::{
+    group_of_tool, groups_denied_to_visitors, HOUSEHOLD_READ_TOOLS,
+};
 use crate::models::domain::message::Role;
 use crate::shared::domain::long_task::StepAgent;
 use crate::shared::domain::long_task::{
@@ -11,6 +13,7 @@ use crate::shared::domain::long_task::{
 use crate::shared::domain::orchestration::{
     AgentRole, DelegationAuthority, RoleError, RolePersonalData, TaskRun, TaskStatus,
 };
+use crate::shared::services::agent_activations::{local_clock_label, local_date_label};
 use crate::shared::services::long_task_roles::{self as roles, TASK_WORK_EXTENSION};
 use crate::user_data::domain::profile::ProfileScope;
 use crate::user_data::domain::recipe::AgentRecipe;
@@ -29,16 +32,31 @@ pub const LONG_TASK_ROOT_GROUPS: &[&str] = &[
 
 /// The authority every run of a long task starts from, the prefill compile's included, so both
 /// build the same prompt: the ceiling above plus the house's read-only tools.
-pub fn long_task_authority(session_id: &str, scope: ProfileScope) -> DelegationAuthority {
+///
+/// `for_a_guest` is whether the task's member is a guest now: it holds then nothing a guest's own
+/// chat would not, so no camera event and no sensor history. Such a run builds its own prompt.
+pub fn long_task_authority(
+    session_id: &str,
+    scope: ProfileScope,
+    for_a_guest: bool,
+) -> DelegationAuthority {
+    let held = |group: &str| !(for_a_guest && groups_denied_to_visitors().contains(&group));
     DelegationAuthority::root(
         session_id,
         scope,
         LONG_TASK_ROOT_GROUPS
             .iter()
+            .filter(|group| held(group))
             .map(|group| (*group).to_string())
             .collect(),
     )
-    .with_read_tools(HOUSEHOLD_READ_TOOLS.iter().copied())
+    .with_read_tools(
+        HOUSEHOLD_READ_TOOLS
+            .iter()
+            .copied()
+            .filter(|tool| group_of_tool(tool).is_some_and(held)),
+    )
+    .with_visitor(for_a_guest)
 }
 
 /// Whether a run of a long task can hold anything of `group`: the whole of it, or its reads.
@@ -303,7 +321,9 @@ pub fn conversation_brief(earlier: &[(Role, &str)]) -> Option<String> {
                 Role::Assistant => "The assistant",
                 Role::System | Role::Tool => return None,
             };
-            (!text.is_empty()).then(|| format!("{who}: {text}"))
+            let unsaid = text.is_empty()
+                || (*role == Role::User && crate::models::domain::audio_input::is_wordless(text));
+            (!unsaid).then(|| format!("{who}: {text}"))
         })
         .collect();
     if lines.is_empty() {
@@ -652,8 +672,13 @@ fn answer_step(task: &LongTask) -> String {
     text
 }
 
-fn date_line(now: DateTime<Utc>) -> String {
-    format!("Today is {} (UTC).\n", now.format("%A %-d %B %Y, %H:%M"))
+/// The day and time on the home's clock: a run repeats what it is told here to the person.
+fn date_line(now: DateTime<Utc>, timezone: &str) -> String {
+    format!(
+        "Today is {}. The time at home is {}.\n",
+        local_date_label(now, timezone),
+        local_clock_label(now, now, timezone)
+    )
 }
 
 /// What the planner sees: the goal, who can do steps, what is done and why anything failed.
@@ -688,8 +713,9 @@ pub fn planner_brief(
     reason: &PlanReason,
     context: Option<&str>,
     now: DateTime<Utc>,
+    timezone: &str,
 ) -> String {
-    let mut brief = date_line(now);
+    let mut brief = date_line(now, timezone);
     brief.push_str(&format!("Goal: {}\n", task.goal()));
     if let Some(context) = context {
         brief.push_str(&format!(
@@ -795,6 +821,7 @@ pub fn worker_brief(
     artifacts: &[ArtifactSummary],
     bodies: &HashMap<String, String>,
     now: DateTime<Utc>,
+    timezone: &str,
 ) -> String {
     let time_up = task.budget().deadline_passed(now);
     // Out of time, the answering step is given everything saved, not only what it depended on.
@@ -803,7 +830,7 @@ pub fn worker_brief(
     } else {
         given_artifacts(step, artifacts)
     };
-    let mut brief = date_line(now);
+    let mut brief = date_line(now, timezone);
     brief.push_str(&format!("The task's goal: {}\n", task.goal()));
     brief.push_str(&answer_step(task));
     if time_up {
@@ -855,12 +882,13 @@ pub fn verifier_brief(
     artifacts: &[ArtifactSummary],
     context: Option<&str>,
     now: DateTime<Utc>,
+    timezone: &str,
 ) -> String {
     let saved: Vec<&ArtifactSummary> = artifacts
         .iter()
         .filter(|a| a.step_key.as_ref() == Some(step.key()) || report.artifacts().contains(&a.id))
         .collect();
-    let mut brief = date_line(now);
+    let mut brief = date_line(now, timezone);
     brief.push_str(&format!("The task's goal: {}\n", task.goal()));
     if let Some(context) = context.and_then(clip_brief) {
         brief.push_str(&format!("What the person said about it:\n{context}\n"));

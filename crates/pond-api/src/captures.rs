@@ -382,7 +382,7 @@ fn kept_type(bytes: &[u8]) -> Option<&'static str> {
     MIME_TYPES.contains(&mime).then_some(mime)
 }
 
-fn hash_of(bytes: &[u8]) -> String {
+pub(crate) fn hash_of(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))

@@ -307,6 +307,35 @@ impl EngineJob {
     }
 }
 
+/// Settled tasks kept per kind of background job, so the engine log can still show the steps of
+/// the latest few; older ones only hold disk space and fill the administrator's task list.
+pub const KEPT_TASKS_PER_KIND: usize = 5;
+
+/// The kinds whose settled tasks are pruned. A deliverable's task is the source of what the member
+/// sees, and pictures delete their own when they settle; memory jobs have no task.
+const PRUNED_KINDS: [JobKind; 5] = [
+    JobKind::FactSheet,
+    JobKind::Cards,
+    JobKind::Questions,
+    JobKind::Rule,
+    JobKind::Heartbeat,
+];
+
+/// The long tasks of one member's settled background jobs past the newest
+/// [`KEPT_TASKS_PER_KIND`] of each kind. `jobs` is newest first, as the job store lists them.
+pub fn tasks_to_prune(jobs: &[EngineJob]) -> Vec<String> {
+    let mut kept: std::collections::HashMap<JobKind, usize> = std::collections::HashMap::new();
+    jobs.iter()
+        .filter(|job| PRUNED_KINDS.contains(&job.kind) && !job.state.is_open())
+        .filter_map(|job| {
+            let task = job.task_id.as_deref().filter(|id| is_engine_task(id))?;
+            let seen = kept.entry(job.kind).or_default();
+            *seen += 1;
+            (*seen > KEPT_TASKS_PER_KIND).then(|| task.to_string())
+        })
+        .collect()
+}
+
 /// Open jobs in the order they run after the member's own tasks: by class, a deadline by its
 /// nearest `due_at`, the rest oldest first.
 pub fn sort_for_running(jobs: &mut [EngineJob]) {
@@ -353,6 +382,43 @@ mod tests {
         assert!(is_engine_task("engine-7f3a"));
         assert!(!is_engine_task("agent-engine-1"));
         assert!(!is_engine_task("follow-up-2"));
+    }
+
+    fn settled(kind: JobKind, task: &str, minutes_old: i64) -> EngineJob {
+        let mut job = job(kind, JobClass::Upkeep, minutes_old);
+        job.start(Some(task), now()).unwrap();
+        job.settle(JobState::Passed, "done", now()).unwrap();
+        job
+    }
+
+    #[test]
+    fn only_the_newest_settled_tasks_of_each_background_kind_are_kept() {
+        let mut jobs: Vec<EngineJob> = (0..8)
+            .map(|i| settled(JobKind::Cards, &format!("engine-cards-{i}"), i))
+            .chain((0..3).map(|i| settled(JobKind::FactSheet, &format!("engine-sheet-{i}"), i)))
+            .collect();
+        jobs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let pruned = tasks_to_prune(&jobs);
+        assert_eq!(
+            pruned,
+            vec!["engine-cards-5", "engine-cards-6", "engine-cards-7"],
+            "the oldest cards go; three fact sheets are all kept"
+        );
+    }
+
+    #[test]
+    fn open_jobs_deliverables_and_tasks_that_are_not_the_engines_are_never_pruned() {
+        let mut jobs: Vec<EngineJob> = (0..7)
+            .map(|i| settled(JobKind::Deliverable, &format!("engine-digest-{i}"), i))
+            .collect();
+        for i in 0..7 {
+            let mut open = job(JobKind::Cards, JobClass::Upkeep, i);
+            open.start(Some(&format!("engine-open-{i}")), now())
+                .unwrap();
+            jobs.push(open);
+            jobs.push(settled(JobKind::Questions, &format!("agent-{i}"), i));
+        }
+        assert!(tasks_to_prune(&jobs).is_empty());
     }
 
     #[test]

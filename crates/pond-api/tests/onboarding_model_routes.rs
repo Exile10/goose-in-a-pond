@@ -326,8 +326,13 @@ async fn a_reset_ponds_wizard_picks_the_model_and_then_only_the_owner_may() {
 
     let ((status, saved), (activated, answer)) = pick().await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{saved}");
-    assert_eq!(saved["error"], "only the owner may change the model");
+    // Still linked to nobody, the phone may save no setting at all now, a model least of all.
+    assert_eq!(
+        saved["error"],
+        "a guest may not change how this household is set up"
+    );
     assert_eq!(activated, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["error"], "only the owner may change the model");
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
-//! A conversation is read back only by its own member's devices, or by anyone when it is nobody's:
-//! another member's history and pictures read as missing, by id as much as by listing.
+//! A conversation is read back only by its own member's devices; nobody's, by any member and by the
+//! device it began on. Any other reads as missing, by id as much as by listing.
 
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use pond_core::security::ports::handshake::{
 };
 use pond_core::user_data::domain::profile::CreateProfileRequest;
 use pond_core::user_data::domain::session::{
-    IdentificationSource, SessionIdentity, SessionMessage,
+    IdentificationSource, SessionIdentity, SessionMessage, SessionSurface,
 };
 use pond_core::user_data::ports::device_attribution::DeviceAttribution;
 use pond_core::user_data::ports::device_registry::RegisterDeviceRequest;
@@ -87,7 +87,8 @@ async fn register_phone(state: &pond_api::AppState, name: &str) -> String {
 }
 
 /// Two members with a phone each, a third phone paired to nobody, and one conversation each:
-/// Amina's, Otieno's and a shared one, every one carrying a picture.
+/// Amina's, Otieno's, a shared one and one of nobody's begun on the third phone, every one carrying
+/// a picture.
 async fn pond() -> Pond {
     let built = pond_api::test_support::app_state().await;
     let mut state = built.state;
@@ -132,6 +133,7 @@ async fn pond() -> Pond {
             "Otieno asked about his overdraft",
         ),
         ("shared-chat", None, "Somebody asked when the bins go out"),
+        ("tablet-chat", None, "The tablet was asked for a timer"),
     ] {
         storage.create_session(session.into()).await.unwrap();
         let mut message = ChatMessage::user(words);
@@ -161,6 +163,10 @@ async fn pond() -> Pond {
         }
     }
 
+    storage
+        .mark_surface("tablet-chat", SessionSurface::Phone, Some(&nobody))
+        .await
+        .unwrap();
     state.handshake = Arc::new(Phones {
         amina: amina_phone,
         otieno: otieno_phone,
@@ -240,12 +246,12 @@ async fn a_member_reads_their_own_and_shared_conversations_never_anothers() {
 }
 
 #[tokio::test]
-async fn a_phone_paired_to_nobody_reads_only_conversations_that_are_nobodys() {
+async fn a_phone_paired_to_nobody_reads_only_what_was_begun_on_it() {
     let p = pond().await;
 
-    let (status, body) = get(&p, "nobody-token", "/api/v1/sessions/shared-chat/messages").await;
+    let (status, body) = get(&p, "nobody-token", "/api/v1/sessions/tablet-chat/messages").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    for member_chat in ["amina-chat", "otieno-chat"] {
+    for member_chat in ["amina-chat", "otieno-chat", "shared-chat"] {
         let (status, body) = get(
             &p,
             "nobody-token",
@@ -254,7 +260,9 @@ async fn a_phone_paired_to_nobody_reads_only_conversations_that_are_nobodys() {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{member_chat}: {body}");
         assert!(
-            !body.contains("biopsy") && !body.contains("overdraft"),
+            !["biopsy", "overdraft", "bins"]
+                .iter()
+                .any(|word| body.contains(word)),
             "{member_chat}: {body}"
         );
     }
@@ -280,7 +288,13 @@ async fn a_conversations_pictures_follow_its_messages() {
         "an unattributed phone fetched Otieno's picture"
     );
 
-    // Controls: the owner and a shared conversation's readers get the bytes.
+    let (status, _) = get(&p, "nobody-token", &url("shared-chat", &shared_picture)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "nor the household's");
+
+    // Controls: the owner, a shared conversation's readers and the device one began on.
+    let own = attachment_of(&p, "tablet-chat").await;
+    let (status, body) = get(&p, "nobody-token", &url("tablet-chat", &own)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = get(&p, "otieno-token", &url("otieno-chat", &otieno_picture)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = get(&p, "amina-token", &url("shared-chat", &shared_picture)).await;

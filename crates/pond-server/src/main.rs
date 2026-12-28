@@ -18,6 +18,7 @@ mod llm_memory_consolidator;
 mod my_goose_mind;
 use pond_server::tls_identity;
 mod model_download;
+mod music_duck;
 mod news_runner;
 mod node_path;
 mod onnx_gpu;
@@ -648,7 +649,7 @@ fn run_kokoro_gpu_helper(model: &std::path::Path) -> ! {
     // runtime will do, and a helper never downloads one.
     if std::env::var_os("ORT_DYLIB_PATH").is_none() {
         if let Some(lib) =
-            onnx_gpu::installed_runtime(&default_data_dir(), ORT_VERSION, on_jetson())
+            onnx_gpu::installed_runtime(&default_data_dir(), ORT_GPU_VERSIONS, on_jetson())
         {
             pond_core::shared::services::process_env::set("ORT_DYLIB_PATH", &lib);
         }
@@ -671,7 +672,7 @@ fn kokoro_gpu_speech(
     kokoro_dir: &std::path::Path,
     settings: SqliteSettingsRepository,
 ) -> Option<pond_adapters_kokoro::GpuSpeech> {
-    onnx_gpu::installed_runtime(data_dir, ORT_VERSION, on_jetson())?;
+    onnx_gpu::installed_runtime(data_dir, ORT_GPU_VERSIONS, on_jetson())?;
     let program = std::env::current_exe().ok()?;
     let model = kokoro_dir.join(pond_adapters_kokoro::model_filename("fp32"));
     let command = pond_adapters_kokoro::HelperCommand {
@@ -806,7 +807,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         Some(Commands::OnnxEngines) => {
             let _log = tracing_setup::init_tracing(false, &data_dir);
             apply_face_recognition_defaults();
-            onnx_gpu::run_engines(&data_dir, ORT_VERSION, on_jetson())
+            onnx_gpu::run_engines(&data_dir, ORT_GPU_VERSIONS, on_jetson())
         }
         Some(Commands::BleHelper) => run_ble_helper(),
         Some(Commands::KokoroGpuHelper { model }) => run_kokoro_gpu_helper(&model),
@@ -1687,6 +1688,10 @@ async fn run_server(
         // Paused for as long as the audio bus is held: every sound, a whole turn included.
         started.follow(pond_audio_out::bus().subscribe_held());
     }
+    // A phone playing music through the pond over Bluetooth is lowered while the pond speaks.
+    music_duck::spawn(pond_audio_out::bus().subscribe_held());
+    // Paired speakers and headsets stay connected, several at once, across drops and restarts.
+    pond_api::bluetooth_keeper::spawn();
 
     let tts: Option<Arc<dyn pond_core::models::ports::voice_output::VoiceOutput>> =
         match &kokoro_engine {
@@ -3139,6 +3144,8 @@ async fn run_server(
     // Created before the Matter runtime, which publishes sensor updates onto it.
     let event_bus: Arc<dyn pond_core::shared::ports::event_bus::EventBus> =
         Arc::new(InProcessEventBus::new());
+    // Members who linked their phone: arrived and departed, from whether it answers over Bluetooth.
+    pond_api::phone_presence::spawn(db.system.clone(), event_bus.clone());
 
     // Vision presence tracker: holds background inference chores while a person is in view.
     {
@@ -3435,24 +3442,25 @@ async fn run_server(
 
     // ── Fill the deferred schedule executor now that the agent exists ─────────
     {
-        let real_executor = Arc::new(
-            AgentScheduleExecutor::new(
-                agent.clone(),
-                session_storage.clone(),
-                Some(device_control.clone()),
-                settings.schedule_max_concurrent,
-                tts.clone(),
-                Some(settings_repo.clone()),
-            )
-            .with_profiles(Arc::new(SqliteProfileRepository::new(db.system.clone())))
-            .with_device_registry(device_registry.clone())
-            .with_member_delivery(pond_mcp_server::member_notifier),
-        );
+        let mut real_executor = AgentScheduleExecutor::new(
+            agent.clone(),
+            session_storage.clone(),
+            Some(device_control.clone()),
+            settings.schedule_max_concurrent,
+            tts.clone(),
+            Some(settings_repo.clone()),
+        )
+        .with_profiles(Arc::new(SqliteProfileRepository::new(db.system.clone())))
+        .with_device_registry(device_registry.clone())
+        .with_member_delivery(pond_mcp_server::member_notifier);
+        if let Some(scheduler) = &scheduler {
+            real_executor = real_executor.with_schedules(scheduler.clone());
+        }
         deferred_executor
-            .init(
-                real_executor
-                    as Arc<dyn pond_core::user_data::ports::schedule_execution::ScheduleExecutor>,
-            )
+            .init(Arc::new(real_executor)
+                as Arc<
+                    dyn pond_core::user_data::ports::schedule_execution::ScheduleExecutor,
+                >)
             .await;
         tracing::info!("schedule executor initialized — agent-prompt schedules are now active");
     }
@@ -3972,7 +3980,8 @@ async fn run_server(
                 boot_id: boot_id.clone(),
                 uptime_seconds: pond_infra::host_run::read_uptime_seconds(),
                 process_seconds: process_started.elapsed().as_secs(),
-                clock_synchronized: runtime.clock_synchronized(),
+                clock_synchronized: pond_server::host_clock::synchronized(),
+                clock: chrono::Utc::now(),
                 node_state: runtime.state(),
             },
         )
@@ -4020,6 +4029,7 @@ async fn run_server(
         db.system.clone(),
         settings_repo.clone(),
         targeted_notification_sender.clone(),
+        profile_repo.clone(),
         event_bus.clone(),
     );
     // Read now, as the extensions were registered: an unreadable row leaves booking off.
@@ -4076,9 +4086,22 @@ async fn run_server(
     // Rehydration opened these before phones could be told; ask now, in the background.
     if let Some(scheduler) = scheduler.clone() {
         let sender = notification_sender.clone();
+        let members = targeted_notification_sender.clone();
+        let profiles = profile_repo.clone();
+        let sessions = session_storage.clone();
         tokio::spawn(async move {
-            pond_server::system_notices::announce_missed_runs(scheduler.as_ref(), sender.as_ref())
-                .await;
+            pond_server::schedule_executors::settle_private_reminders(
+                scheduler.as_ref(),
+                profiles.as_ref(),
+                sessions.as_ref(),
+            )
+            .await;
+            pond_server::system_notices::announce_missed_runs(
+                scheduler.as_ref(),
+                sender.as_ref(),
+                members.as_ref(),
+            )
+            .await;
         });
     }
     {
@@ -4521,6 +4544,16 @@ async fn run_server(
             None
         };
 
+        // One model for parcel checks and their warm-up. The warm-up loads the picture encoder
+        // while the board still has room, only when cameras may be watched at all.
+        let picture_model: Arc<dyn pond_server::engine_runner::EngineModel> = Arc::new(
+            pond_server::engine_runner::ProviderModel::new(llm_provider.clone()),
+        );
+        if settings.vision_enabled && settings.cameras_enabled {
+            tokio::spawn(pond_server::parcel_judge::warm_picture_model(
+                picture_model.clone(),
+            ));
+        }
         let supervisor = pond_adapters_vision::VisionSupervisor::new(
             settings_repo.clone(),
             camera_storage.clone(),
@@ -4528,12 +4561,42 @@ async fn run_server(
             pond_adapters_vision::LiveCameraRegistry::global().clone(),
         )
         .with_classifier(classifier)
+        .with_parcel_judge(Arc::new(pond_server::parcel_judge::ModelParcelJudge::new(
+            picture_model.clone(),
+        )))
         .with_face_recognizer(face_recognition.clone())
         .with_profile_repo(profile_repo.clone())
         .with_snapshots(pond_adapters_vision::SnapshotConfig::new(
             data_dir.join("snapshots"),
         ));
         tokio::spawn(supervisor.run());
+
+        // The doorstep ear: off until `vision_listen_for_deliveries` is turned on, and only with
+        // serve's Whisper to write speech down. Silero is not fetched for it: the voice setup
+        // fetches it, and without it the ear waits and says so.
+        if let Some(whisper) = serve_whisper.clone() {
+            let silero = model_download::silero_model_path(&data_dir);
+            let detector: pond_adapters_vision::DetectorFactory = Arc::new(move || {
+                let detector = pond_adapters_silero::SileroDetector::new(&silero)?;
+                Ok(Box::new(detector) as Box<dyn pond_voice::dsp::SpeechDetector + Send>)
+            });
+            let ear = pond_adapters_vision::DoorstepEar::new(
+                settings_repo.clone(),
+                pond_adapters_vision::EarParts {
+                    storage: camera_storage.clone(),
+                    bus: event_bus.clone(),
+                    registry: pond_adapters_vision::LiveCameraRegistry::global().clone(),
+                    transcriber: Arc::new(serve_whisper::DoorstepTranscriber(whisper)),
+                    judge: Arc::new(pond_server::delivery_judge::ModelDeliveryJudge::new(
+                        Arc::new(pond_server::engine_runner::ProviderModel::new(
+                            llm_provider.clone(),
+                        )),
+                    )),
+                },
+                detector,
+            );
+            tokio::spawn(ear.run());
+        }
     }
 
     // The printed card's code and its claim latch live beside the TLS identity, not in the
@@ -6751,13 +6814,12 @@ async fn run_chat(
                 });
             }
         }
-        let name = settings.user_name.trim();
-        let greeting = if name.is_empty() {
-            "Hi, ready to take your first request.".to_string()
-        } else {
-            format!("Hi {name}, ready to take your first request.")
-        };
-        let _ = voice_out.speak(&greeting).await;
+        use pond_core::user_data::ports::profile::ProfileRepository as _;
+        let members = SqliteProfileRepository::new(db.system.clone()).list().await;
+        let alone = members.is_ok_and(|members| members.len() <= 1);
+        let _ = voice_out
+            .speak(&ready_greeting(&settings.user_name, alone))
+            .await;
     }
 
     // ── Emit `ready` (contract) ────────────────────────────────────────────────
@@ -7129,8 +7191,21 @@ async fn run_quiet_compaction(
                     }
                 }
             };
+            // The summary call runs as the pond's own background work. With no hold of its own it
+            // claimed the bus as a person's turn, the lane read that claim as someone coming back
+            // and cancelled this pass a few milliseconds in, and the next tick 15 s later did the
+            // same: on the Orin on 2026-12-17 a LiteRT conversation at 89% of its window was
+            // started and cancelled every 15 s for minutes, each cancelled call holding the GPU
+            // until a WebGPU WaitForCompletion timeout. A turn waits for the pass before it claims
+            // the model, and one that claims it anyway (a wake) still cuts a chore.
+            let compact = pond_core::models::domain::inference_bus::running_under(
+                pond_core::models::domain::inference_bus::InferenceHold::Lane(
+                    pond_core::models::domain::inference_bus::InferenceClaim::Chore,
+                ),
+                state.agent.compact_session(&session_id),
+            );
             let stopped = tokio::select! {
-                outcome = state.agent.compact_session(&session_id) => {
+                outcome = compact => {
                     // Whatever it found, so a pass that fails or finds nothing is not retried
                     // every quiet tick.
                     state.context_monitor.start_compaction_cooldown(&session_id);
@@ -7365,15 +7440,25 @@ async fn run_proactive_reviewer(
             tracing::debug!(error = %e, "proactive reviewer: expiry sweep failed");
         }
 
-        // Re-read per tick so a new member is seen; a failed read counts as none, so nothing runs.
-        let members: Vec<String> = profiles
-            .list()
-            .await
-            .map(|p| p.into_iter().map(|p| p.id).collect())
-            .unwrap_or_default();
-
+        // Re-read per tick so a new member and a changed role are seen. A failed read addresses
+        // nobody: whoever spoke last may be a guest, who is told nothing the cameras saw.
         // Not a `continue`: see the one `acquire` below.
-        let audience = review::audience_for_review(&sessions, now, &members);
+        let audience = match profiles.list().await {
+            Ok(roster) => {
+                use pond_core::user_data::domain::profile::Role;
+                let guests: Vec<String> = roster
+                    .iter()
+                    .filter(|p| p.role == Role::Guest)
+                    .map(|p| p.id.clone())
+                    .collect();
+                let members: Vec<String> = roster.into_iter().map(|p| p.id).collect();
+                review::audience_for_review(&sessions, now, &members, &guests)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "proactive reviewer: could not read who lives here");
+                None
+            }
+        };
         // Nobody addressable means no review; traced, as silence would look like a broken feature.
         if audience.is_none() {
             tracing::trace!(
@@ -7705,6 +7790,17 @@ async fn run_proactive_reviewer(
     }
 }
 
+/// What the voice says when it is ready. It names the main member only while nobody else lives
+/// here: in a home of several, whoever is in the room may be somebody else.
+fn ready_greeting(main_member: &str, alone: bool) -> String {
+    match main_member.trim() {
+        name if alone && !name.is_empty() => {
+            format!("Hi {name}, ready to take your first request.")
+        }
+        _ => "Hi, ready to take your first request.".to_string(),
+    }
+}
+
 /// Installs the long-task tools' deps. Called after `build_goose_backend`, whose orchestrator and
 /// turn authorities they share; the tools read them per call, so registration order is moot.
 fn install_long_task_deps(
@@ -7943,6 +8039,7 @@ async fn run_long_task_runner(
         let helpers = LongTaskHelpers {
             orchestration: orchestration.clone(),
             tasks: tasks.clone(),
+            profiles: engine.profiles.clone(),
         };
         if compile_due {
             use pond_core::shared::services::agent_prefill;
@@ -8004,6 +8101,18 @@ async fn run_long_task_runner(
             continue;
         };
         let task = pond_server::engine_runner::begin(&engine, task, chrono::Utc::now()).await;
+        // A guest's task is offered the shipped helpers and their own agents, as their chat is.
+        let offered = if helpers.is_a_guests(&task).await {
+            let member = task.owner_profile_id();
+            let own: Vec<_> = household
+                .iter()
+                .filter(|recipe| recipe.belongs_to(member))
+                .cloned()
+                .collect();
+            runner::step_roles(&own)
+        } else {
+            offered
+        };
         match advance_long_task(
             &task,
             tasks.as_ref(),
@@ -8041,9 +8150,28 @@ struct LongTaskHelpers {
         Arc<pond_core::shared::services::turn_authority::TurnAuthorityRegistry>,
     )>,
     tasks: Arc<dyn pond_core::shared::ports::long_task::LongTaskRepository>,
+    /// Read each run for whether the task's member is a guest now.
+    profiles: Arc<dyn pond_core::user_data::ports::profile::ProfileRepository + Send + Sync>,
 }
 
 impl LongTaskHelpers {
+    /// Whether the task is a guest's by the role its member has now, not when they asked: a member
+    /// made a guest since reads no more of the house through their task than through their chat.
+    async fn is_a_guests(&self, task: &pond_core::shared::domain::long_task::LongTask) -> bool {
+        use pond_core::user_data::domain::profile::ProfileScope;
+        match task.scope() {
+            ProfileScope::Household => false,
+            ProfileScope::Guest => true,
+            ProfileScope::Owner(member) => {
+                pond_core::user_data::services::run_say::held_to_a_guest(
+                    member,
+                    Some(self.profiles.as_ref()),
+                )
+                .await
+            }
+        }
+    }
+
     /// One helper life for `task`, bound to `work` so its tools reach only this task. With
     /// `reply_draft`, a reply holding work is saved when the helper saved nothing.
     async fn run(
@@ -8064,7 +8192,8 @@ impl LongTaskHelpers {
         };
         let run_id = uuid::Uuid::new_v4().to_string();
         let session_id = runner::long_task_session_id(task.id(), &run_id);
-        let authority = runner::long_task_authority(&session_id, task.scope().clone());
+        let for_a_guest = self.is_a_guests(task).await;
+        let authority = runner::long_task_authority(&session_id, task.scope().clone(), for_a_guest);
         let spec = authority
             .delegate(
                 role,
@@ -8176,6 +8305,7 @@ impl LongTaskHelpers {
         let authority = runner::long_task_authority(
             &session_id,
             pond_core::user_data::domain::profile::ProfileScope::household(),
+            false,
         );
         let spec = authority
             .delegate(
@@ -8457,6 +8587,7 @@ async fn advance_long_task(
                 &reason,
                 context.as_deref(),
                 now,
+                &before_hooks.timezone().await,
             );
             let end = helpers
                 .run(task, planner, StepWork::Plan, brief, false, None)
@@ -8537,7 +8668,14 @@ async fn advance_long_task(
                     bodies.insert(id, artifact.body().to_string());
                 }
             }
-            let mut brief = runner::worker_brief(task, &step, &artifacts, &bodies, now);
+            let mut brief = runner::worker_brief(
+                task,
+                &step,
+                &artifacts,
+                &bodies,
+                now,
+                &before_hooks.timezone().await,
+            );
             brief.push_str(runner::last_step_line(&steps, &step).unwrap_or_default());
             brief.push_str(&before_hooks.block_for(role, task.scope(), now).await);
             brief.push_str(&activations::hand_back_offer(role, offered));
@@ -8590,6 +8728,7 @@ async fn advance_long_task(
                         &saved,
                         context.as_deref(),
                         chrono::Utc::now(),
+                        &before_hooks.timezone().await,
                     );
                     Some(
                         helpers
@@ -9038,6 +9177,11 @@ async fn run_status() -> Result<()> {
 // need a system ORT or `ORT_DYLIB_PATH`; 1.24.0 lacks linux-aarch64 (Jetson). Re-check to bump.
 const ORT_VERSION: &str = "1.24.2";
 
+/// The Jetson's GPU ONNX Runtimes the pond loads, most preferred first: a source build of the pin
+/// (`ORTGPU_VERSION` in `scripts/lib/onnxruntime-setup.sh`), then NVIDIA's JetPack 6 package
+/// (`ORTGPU_PKG_VERSION`). Both offer C API 24, which is all `ort` needs from a 1.24.x runtime.
+const ORT_GPU_VERSIONS: &[&str] = &[ORT_VERSION, "1.24.0"];
+
 /// Approximate size of the platform library in MB (for the progress message).
 const ORT_APPROX_SIZE_MB: u64 = 30;
 
@@ -9048,8 +9192,10 @@ fn ensure_onnx_runtime() {
         return;
     }
 
-    // ── 1b. The Jetson's GPU runtime, once giap.sh has built and installed it ─
-    if let Some(lib) = onnx_gpu::installed_runtime(&default_data_dir(), ORT_VERSION, on_jetson()) {
+    // ── 1b. The Jetson's GPU runtime, once giap.sh has installed it ──────────
+    if let Some(lib) =
+        onnx_gpu::installed_runtime(&default_data_dir(), ORT_GPU_VERSIONS, on_jetson())
+    {
         pond_core::shared::services::process_env::set("ORT_DYLIB_PATH", &lib);
         return;
     }
@@ -9452,6 +9598,7 @@ async fn run_calibrate(
     println!();
     println!("  The wake-word detector will now match any of these variants.");
     println!("  Run `pond-server chat --voice` to test it.");
+    println!("  A pond already running uses it once its room voice is switched off and on.");
     println!();
 
     mic_handle.shutdown();
@@ -11346,6 +11493,8 @@ async fn run_agent_cmd(action: AgentAction) -> Result<()> {
                 interview: None,
                 device_place: None,
                 device_locked: false,
+                unattended: false,
+                from_visitor: false,
             };
             stream_agent_response(&agent, request).await?;
         }
@@ -11430,6 +11579,8 @@ async fn run_agent_cmd(action: AgentAction) -> Result<()> {
                     interview: None,
                     device_place: None,
                     device_locked: false,
+                    unattended: false,
+                    from_visitor: false,
                 };
                 if let Err(e) = stream_agent_response(&agent, request).await {
                     eprintln!("\n  error: {e}");
@@ -12098,6 +12249,17 @@ fn init_interview_tools(pool: &sqlx::Pool<sqlx::Sqlite>) {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_voice_names_the_main_member_only_while_nobody_else_lives_here() {
+        assert!(super::ready_greeting(" Jerry ", true).starts_with("Hi Jerry, "));
+        for (name, alone) in [("Jerry", false), ("", true)] {
+            assert_eq!(
+                super::ready_greeting(name, alone),
+                "Hi, ready to take your first request."
+            );
+        }
+    }
+
     /// A blocking thread that never finishes must not keep the process from exiting.
     #[test]
     fn shutdown_does_not_wait_for_a_stuck_blocking_thread() {

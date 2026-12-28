@@ -37,8 +37,9 @@ pub struct Notification {
 /// member's) falls back to that screen too.
 ///
 /// `models`, `extensions` and `remote_access` (2026-10-27), `my_pond` (2026-11-08), `todos`,
-/// `anchor`, `deliverable` and `questions` are newer than the app's allow-list: an app that does
-/// not know one opens where it was, exactly as for a notice with no hint.
+/// `anchor`, `deliverable`, `questions` and `check_in`, then `reliability` and `vision_events`
+/// (2026-12-24), are newer than the app's allow-list: an app that does not know one opens where it
+/// was, exactly as for a notice with no hint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenScreen {
     /// The schedules list, with the schedule and the run the notification reports on.
@@ -74,8 +75,16 @@ pub enum OpenScreen {
     Deliverable { deliverable_id: String },
     /// The questions Goose is waiting on.
     Questions,
+    /// The list of notices themselves, for a notice that stands for several.
+    Notifications,
     /// My Goose's idea cards, at one card when there is a `card_id`; not the chat's context cards.
     Cards,
+    /// The member's health check-in for today.
+    CheckIn,
+    /// How well the Pond has been staying up: its power and internet cuts.
+    Reliability,
+    /// What the cameras saw, at one camera's events when the notice is about a known one.
+    VisionEvents { camera_id: Option<String> },
 }
 
 impl OpenScreen {
@@ -130,6 +139,7 @@ impl OpenScreen {
             Self::Extensions => "extensions",
             Self::RemoteAccess => "remote_access",
             Self::MyPond => "my_pond",
+            Self::Notifications => "notifications",
             Self::Watch { watch_id } => {
                 if let Some(watch_id) = watch_id {
                     fields.insert("watch_id".into(), watch_id.as_str().into());
@@ -163,6 +173,14 @@ impl OpenScreen {
             }
             Self::Questions => "questions",
             Self::Cards => "idea_cards",
+            Self::CheckIn => "check_in",
+            Self::Reliability => "reliability",
+            Self::VisionEvents { camera_id } => {
+                if let Some(camera_id) = camera_id {
+                    fields.insert("camera_id".into(), camera_id.as_str().into());
+                }
+                "vision_events"
+            }
         };
         fields.insert("open".into(), screen.into());
         fields
@@ -175,6 +193,11 @@ pub trait NotificationSender: Send + Sync {
     /// Send a notification to one device: queued for it, woken through the push relay, and
     /// published live.
     async fn send(&self, notification: Notification) -> Result<()>;
+
+    /// Send one device what quiet hours held, as [`Self::send`] does but without a line in the
+    /// household's history: what it stands for was recorded when it was raised, and a second
+    /// record would read as a second event.
+    async fn hand_over(&self, notification: Notification) -> Result<()>;
 
     /// A transient status for whichever screens are connected right now (the model warming up):
     /// published live as a broadcast, never queued for a phone, never pushed and never kept in the
@@ -319,6 +342,25 @@ mod tests {
             json!({"open": "remote_access"})
         );
         assert_eq!(OpenScreen::MyPond.data(), json!({"open": "my_pond"}));
+        assert_eq!(
+            OpenScreen::Reliability.data(),
+            json!({"open": "reliability"})
+        );
+    }
+
+    #[test]
+    fn a_vision_hint_names_the_camera_when_it_is_known() {
+        assert_eq!(
+            OpenScreen::VisionEvents {
+                camera_id: Some("front-door".into())
+            }
+            .data(),
+            json!({"open": "vision_events", "camera_id": "front-door"})
+        );
+        assert_eq!(
+            OpenScreen::VisionEvents { camera_id: None }.data(),
+            json!({"open": "vision_events"})
+        );
     }
 
     #[test]

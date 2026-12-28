@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from "vitest";
 
 vi.mock("../../api/PondApiClient", () => ({
   api: {
@@ -7,13 +7,16 @@ vi.mock("../../api/PondApiClient", () => ({
     listRooms: vi.fn().mockResolvedValue([]),
     listSchedules: vi.fn(),
     listRecipes: vi.fn().mockResolvedValue([]),
+    deviceSelf: vi.fn().mockResolvedValue({ device_id: "d1", profile: null, role: "owner" }),
     getWeather: vi.fn().mockResolvedValue({ enabled: false }),
     getNowPlaying: vi.fn().mockResolvedValue({ connected: false }),
   },
 }));
 
+import { renderHook } from "@testing-library/react";
 import { api } from "../../api/PondApiClient";
-import { getHomeData, refreshHomeData, refreshWeather, refreshNowPlaying,
+import { __resetViewerForTests, viewerMayHaveChanged } from "../../hooks/useViewer";
+import { getHomeData, refreshHomeData, useRoutinesViewer, refreshWeather, refreshNowPlaying,
          resumeNowPlayingPolling,
          __resetHubDataForTests, __tickNowPlayingPollForTests,
          __getRoutinesForTests } from "./hubDataStore";
@@ -24,6 +27,7 @@ const apiMock = api as unknown as {
   listRooms: ReturnType<typeof vi.fn>;
   listSchedules: ReturnType<typeof vi.fn>;
   listRecipes: ReturnType<typeof vi.fn>;
+  deviceSelf: ReturnType<typeof vi.fn>;
   getWeather: ReturnType<typeof vi.fn>;
   getNowPlaying: ReturnType<typeof vi.fn>;
 };
@@ -62,7 +66,8 @@ describe("hubDataStore", () => {
     expect(home.cameras).toEqual([]);
     // The flag says the emptiness was answered for, not merely not-yet-loaded.
     expect(home.devicesAreReal).toBe(true);
-    expect(home.user).toBe("Jerry");
+    // Blank is also what a visitor is sent, so no stand-in may pass for the name.
+    expect(home.user).toBe("");
   });
 
   it("seeds nothing at all before the first load", () => {
@@ -548,5 +553,297 @@ describe("now-playing polling", () => {
 
     resumeNowPlayingPolling();
     expect(__tickNowPlayingPollForTests()).toBe(true);
+  });
+});
+
+describe("Home once this browser is someone else's", () => {
+  const LIZ = { id: "liz", display_name: "Liz" };
+
+  beforeEach(async () => {
+    __resetViewerForTests();
+    __resetHubDataForTests();
+    apiMock.listDevices.mockResolvedValue([]);
+    apiMock.listRooms.mockResolvedValue([]);
+    apiMock.listSchedules.mockResolvedValue([]);
+    apiMock.listRecipes.mockResolvedValue([]);
+    apiMock.getSettings.mockReset();
+    apiMock.getSettings.mockResolvedValue({ user_name: "" });
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: null });
+    await refreshHomeData();
+  });
+  afterEach(() => {
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: "owner" });
+  });
+
+  it("reads the name again as soon as it is linked to a member", async () => {
+    expect(getHomeData().user).toBe("");
+    apiMock.getSettings.mockResolvedValue({ user_name: "Ada" });
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "member" });
+    viewerMayHaveChanged();
+    await vi.waitFor(() => expect(getHomeData().user).toBe("Ada"));
+  });
+
+  it("drops the name on the focus after a member is made a guest", async () => {
+    apiMock.getSettings.mockResolvedValue({ user_name: "Ada" });
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "member" });
+    await refreshHomeData();
+    expect(getHomeData().user).toBe("Ada");
+
+    apiMock.getSettings.mockResolvedValue({ user_name: "" });
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "guest" });
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => expect(getHomeData().user).toBe(""));
+  });
+
+  it("reads the name again though the routines could not be read", async () => {
+    apiMock.getSettings.mockResolvedValue({ user_name: "Ada" });
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "member" });
+    apiMock.listRecipes.mockRejectedValue(new Error("offline"));
+    viewerMayHaveChanged();
+    await vi.waitFor(() => expect(getHomeData().user).toBe("Ada"));
+  });
+
+  it("reads the name again when the first ask after the link fails", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    apiMock.getSettings.mockResolvedValue({ user_name: "Ada" });
+    apiMock.deviceSelf.mockRejectedValueOnce(new Error("offline"));
+    viewerMayHaveChanged();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getHomeData().user).toBe("");
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "member" });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(getHomeData().user).toBe("Ada");
+  });
+
+  describe("when part of it cannot be read after the change", () => {
+    const linked = () => {
+      apiMock.getSettings.mockResolvedValue({ user_name: "Ada" });
+      apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "member" });
+    };
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      linked();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    it.each([
+      ["listDevices", [{ id: "l", name: "Lamp", device_type: "light" }], () => getHomeData().devices.map((d) => d.name), ["Lamp"]],
+      ["listSchedules", [{ id: "s1", name: "Bins" }], () => getHomeData().scenes.map((s) => s.name), ["Bins"]],
+      ["getSettings", { user_name: "Ada" }, () => getHomeData().user, "Ada"],
+    ] as const)("asks %s again after a short pause", async (route, answer, shown, expected) => {
+      apiMock[route].mockResolvedValue(answer);
+      apiMock[route].mockRejectedValueOnce(new Error("429"));
+      viewerMayHaveChanged();
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(shown()).not.toEqual(expected);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(shown()).toEqual(expected);
+      const reads = apiMock[route].mock.calls.length;
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(apiMock[route]).toHaveBeenCalledTimes(reads);
+    });
+
+    it("asks for the rooms again, so a device is not left in none", async () => {
+      apiMock.listDevices.mockResolvedValue([{ id: "l", name: "Lamp", device_type: "light", room_id: "room-living" }]);
+      apiMock.listRooms.mockResolvedValue(TEST_ROOMS);
+      apiMock.listRooms.mockRejectedValueOnce(new Error("429"));
+      viewerMayHaveChanged();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(getHomeData().devices[0].room).toBe("Living Room");
+    });
+
+    it("never says there are no devices meanwhile, and goes on asking each minute", async () => {
+      apiMock.listDevices.mockRejectedValue(new Error("429"));
+      viewerMayHaveChanged();
+      await vi.advanceTimersByTimeAsync(22_000);
+      expect(getHomeData().user).toBe("Ada");
+      expect(getHomeData().devicesAreReal).toBe(false);
+      const reads = apiMock.listDevices.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(apiMock.listDevices).toHaveBeenCalledTimes(reads + 1);
+      apiMock.listDevices.mockResolvedValue([]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(getHomeData().devicesAreReal).toBe(true);
+    });
+
+    it("stops asking for them once someone else is looking", async () => {
+      apiMock.listDevices.mockRejectedValue(new Error("429"));
+      viewerMayHaveChanged();
+      await vi.advanceTimersByTimeAsync(0);
+      apiMock.listDevices.mockResolvedValue([]);
+      apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "guest" });
+      viewerMayHaveChanged();
+      await vi.advanceTimersByTimeAsync(0);
+      const reads = apiMock.listDevices.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(apiMock.listDevices).toHaveBeenCalledTimes(reads);
+    });
+
+    it("asks again though a load found the change by itself", async () => {
+      apiMock.listDevices.mockResolvedValue([{ id: "l", name: "Lamp", device_type: "light" }]);
+      apiMock.listDevices.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error("429"));
+      await refreshHomeData();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(getHomeData().devices.map((d) => d.name)).toEqual(["Lamp"]);
+    });
+
+    it("leaves none of the last person's devices up when that load fails", async () => {
+      apiMock.listDevices.mockResolvedValue([{ id: "l", name: "Lamp", device_type: "light" }]);
+      await refreshHomeData();
+      apiMock.listDevices.mockRejectedValue(new Error("429"));
+      apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: "guest" });
+      await refreshHomeData();
+      expect(getHomeData().devices).toEqual([]);
+      expect(getHomeData().devicesAreReal).toBe(false);
+    });
+
+    it("keeps what the same person was last shown when a later read fails", async () => {
+      apiMock.listDevices.mockResolvedValue([{ id: "l", name: "Lamp", device_type: "light" }]);
+      await refreshHomeData();
+      apiMock.listDevices.mockRejectedValue(new Error("429"));
+      await refreshHomeData();
+      expect(getHomeData().devices.map((d) => d.name)).toEqual(["Lamp"]);
+    });
+  });
+
+  it("still knows a member when a later load could not read the role", async () => {
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "member" });
+    await refreshHomeData();
+    apiMock.deviceSelf.mockRejectedValue(new Error("offline"));
+    await refreshHomeData();
+    const { result } = renderHook(() => useRoutinesViewer());
+    expect(result.current).toEqual({ visitor: false, known: true, memberId: "liz" });
+  });
+
+  /** A member's name, held back until `answer`, with the role read as a guest's. */
+  function nameArrivesLate() {
+    let answer: (settings: unknown) => void = () => {};
+    apiMock.getSettings.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    apiMock.getSettings.mockResolvedValue({ user_name: "" });
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "guest" });
+    return () => answer({ user_name: "Ada" });
+  }
+
+  it("keeps no name read as a member once the role comes back as a guest's", async () => {
+    apiMock.getSettings.mockResolvedValue({ user_name: "Ada" });
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "member" });
+    await refreshHomeData();
+    apiMock.getSettings.mockClear();
+    const answer = nameArrivesLate();
+    const loading = refreshHomeData();
+    await new Promise((resolve) => setTimeout(resolve));
+    answer();
+    await loading;
+    expect(apiMock.getSettings).toHaveBeenCalledTimes(2);
+    expect(getHomeData().user).toBe("");
+  });
+
+  it("keeps no such name on the first load either", async () => {
+    __resetViewerForTests();
+    __resetHubDataForTests();
+    const answer = nameArrivesLate();
+    const loading = refreshHomeData();
+    answer();
+    await loading;
+    expect(getHomeData().user).toBe("");
+  });
+
+  it("shows nothing of the last person's while the next one's is read", async () => {
+    apiMock.getSettings.mockResolvedValue({ user_name: "Ada" });
+    apiMock.listSchedules.mockResolvedValue([{ id: "s1", name: "Ring the clinic" }]);
+    apiMock.listRecipes.mockResolvedValue([{ name: "Physio", yaml: "" }]);
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "member" });
+    await refreshHomeData();
+    await vi.waitFor(() => expect(getHomeData().scenes).toHaveLength(1));
+
+    apiMock.getWeather.mockReturnValueOnce(new Promise(() => {}));
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "guest" });
+    viewerMayHaveChanged();
+    await vi.waitFor(() => expect(getHomeData().user).toBe(""));
+    expect(getHomeData().scenes).toEqual([]);
+    expect(__getRoutinesForTests()).toEqual([]);
+  });
+
+  it("shows nothing of the last person's while a load that met the change itself goes on", async () => {
+    apiMock.getSettings.mockResolvedValue({ user_name: "Ada" });
+    apiMock.listSchedules.mockResolvedValue([{ id: "s1", name: "Ring the clinic" }]);
+    apiMock.listRecipes.mockResolvedValue([{ name: "Physio", yaml: "" }]);
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "member" });
+    await refreshHomeData();
+    await vi.waitFor(() => expect(getHomeData().scenes).toHaveLength(1));
+
+    let weather: (answer: unknown) => void = () => {};
+    apiMock.getWeather.mockReturnValueOnce(new Promise((resolve) => { weather = resolve; }));
+    apiMock.getSettings.mockResolvedValue({ user_name: "" });
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "guest" });
+    const loading = refreshHomeData();
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(getHomeData().user).toBe("");
+    expect(getHomeData().scenes).toEqual([]);
+    expect(__getRoutinesForTests()).toEqual([]);
+    weather({ enabled: false });
+    await loading;
+  });
+
+  it("drops the last person's routines when they arrive after the change", async () => {
+    apiMock.listRecipes.mockResolvedValue([]);
+    let answer: (recipes: unknown) => void = () => {};
+    apiMock.listRecipes.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "member" });
+    apiMock.getSettings.mockResolvedValue({ user_name: "Ada" });
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => expect(getHomeData().user).toBe("Ada"));
+    answer([{ name: "Physio", yaml: "" }]);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(__getRoutinesForTests()).toEqual([]);
+  });
+
+  it("reads it all again once it learns that this is no visitor", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    __resetViewerForTests();
+    __resetHubDataForTests();
+    apiMock.deviceSelf.mockRejectedValue(new Error("offline"));
+    apiMock.getSettings.mockResolvedValue({ user_name: "" });
+    await refreshHomeData();
+    const { result } = renderHook(() => useRoutinesViewer());
+    expect(result.current?.known).toBe(false);
+
+    apiMock.getSettings.mockResolvedValue({ user_name: "Ada" });
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: LIZ, role: "member" });
+    viewerMayHaveChanged();
+    await vi.waitFor(() => expect(getHomeData().user).toBe("Ada"));
+    expect(result.current).toEqual({ visitor: false, known: true, memberId: "liz" });
+  });
+
+  it("corrects only the wording once it learns that this is a visitor", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    __resetViewerForTests();
+    __resetHubDataForTests();
+    apiMock.deviceSelf.mockRejectedValue(new Error("offline"));
+    await refreshHomeData();
+    const { result } = renderHook(() => useRoutinesViewer());
+    expect(result.current?.known).toBe(false);
+
+    apiMock.getSettings.mockClear();
+    apiMock.deviceSelf.mockResolvedValue({ device_id: "d1", profile: null, role: null });
+    viewerMayHaveChanged();
+    await vi.waitFor(() => expect(result.current?.known).toBe(true));
+    expect(apiMock.getSettings).not.toHaveBeenCalled();
+  });
+
+  it("reads the routines and no more on a focus that changed nobody", async () => {
+    apiMock.getSettings.mockClear();
+    apiMock.listRecipes.mockClear();
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => expect(apiMock.listRecipes).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(apiMock.getSettings).not.toHaveBeenCalled();
   });
 });

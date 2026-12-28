@@ -133,17 +133,17 @@ describe("buildProfilePatch", () => {
     expect(off["accessibility_atypical_speech"]).toBe("false");
   });
 
-  it("omits an empty value rather than writing a blank one", () => {
-    // The prompt builder renders a present-but-empty key ("The user's birthday is .").
+  it("sends a field the user cleared as empty, which the pond takes as removing it", () => {
     const patch = buildProfilePatch(
       "about-you",
       draft({ birthday: "", preferredName: "  " }),
-      ALL_ABOUT_YOU_FIELDS,
-    )!;
-    expect(patch).not.toHaveProperty("birthday");
-    expect(patch).not.toHaveProperty("preferred_name");
-    // A real value on the same step still comes through.
-    expect(patch["accessibility_atypical_speech"]).toBe("false");
+      new Set<keyof OnboardingDraft>(["birthday", "preferredName"]),
+    );
+    expect(patch).toEqual({ birthday: "", preferred_name: "" });
+  });
+
+  it("sends the language its step shows, chosen or not, since setup cannot read an older one", () => {
+    expect(buildProfilePatch("locale", draft({ language: "sw" }), new Set())).toEqual({ language: "sw" });
   });
 
   it("returns nothing for a step that carries no member preferences", () => {

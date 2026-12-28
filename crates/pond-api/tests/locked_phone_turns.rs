@@ -7,7 +7,7 @@ mod household;
 use std::sync::Arc;
 
 use axum::http::{Method, StatusCode};
-use household::{household_with, Household, JERRY};
+use household::{household_with, Household, ADA, JERRY};
 use pond_core::models::ports::agent::Agent;
 use pond_core::shared::mocks::mock_agent::MockAgent;
 use pond_core::user_data::domain::profile::ProfileScope;
@@ -77,6 +77,36 @@ async fn a_locked_phones_own_conversation_stays_nobodys_and_carries_on() {
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(agent.last_request().unwrap().session_id, "orb");
+}
+
+/// What the household said to the pond, or a guest on another phone, is not for whoever holds this
+/// one either.
+#[tokio::test]
+async fn a_locked_phone_goes_on_only_with_what_began_on_it() {
+    let (h, agent) = household_and_agent().await;
+    let storage = &h.state.session_storage;
+    storage.create_session("the-ponds".into()).await.unwrap();
+    let body = json!({"session_id": "from-ada", "message": "hello", "device_locked": true});
+    let (status, _) = h
+        .send(Method::POST, "/api/v1/chat/stream", ADA, Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for asked in ["the-ponds", "from-ada", "goose-household"] {
+        for uri in [
+            "/api/v1/chat",
+            "/api/v1/chat/stream",
+            "/api/v1/agent/chat/stream",
+        ] {
+            let body = json!({"session_id": asked, "message": "and then?", "device_locked": true});
+            let (status, answer) = h.send(Method::POST, uri, JERRY, Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{uri} in {asked}: {answer}");
+            let sent = agent.last_request().unwrap();
+            assert_ne!(sent.session_id, asked, "{uri}");
+            assert_eq!(sent.profile_scope, ProfileScope::Guest, "{uri}");
+            assert!(sent.device_locked, "{uri}");
+        }
+    }
 }
 
 #[tokio::test]

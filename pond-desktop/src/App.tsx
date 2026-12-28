@@ -6,6 +6,7 @@ import { VoiceMode } from "./modes/voice";
 import { OnboardingWizard } from "./components/onboarding";
 import { SignInRequired } from "./components/SignInRequired";
 import { api } from "./api/PondApiClient";
+import { useViewerRestarts } from "./hooks/useViewer";
 import { useTheme } from "./hub/state/themeStore";
 
 /**
@@ -24,6 +25,7 @@ function InkScope({ children }: { children: React.ReactNode }) {
 export function App() {
   const { mode, needsOnboarding, signInRequired } = useAppState();
   const dispatch = useAppDispatch();
+  const restarts = useViewerRestarts();
 
   if (signInRequired) {
     return (
@@ -50,5 +52,6 @@ export function App() {
     );
   }
 
-  return <InkScope>{mode === "voice" ? <VoiceMode /> : <GuiMode />}</InkScope>;
+  // Voice mode starts over for someone who may not have the last viewer's conversation.
+  return <InkScope>{mode === "voice" ? <VoiceMode key={restarts} /> : <GuiMode />}</InkScope>;
 }

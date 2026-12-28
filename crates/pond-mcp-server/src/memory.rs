@@ -13,9 +13,10 @@ use pond_core::user_data::domain::member_profile::{
 use pond_core::user_data::domain::memory::{
     cosine_similarity, MemoryEventKind, MemoryFragment, MemoryLifecycle,
 };
-use pond_core::user_data::domain::profile::ProfileScope;
+use pond_core::user_data::domain::profile::{ProfileScope, Role};
 use pond_core::user_data::ports::memory_repository::MemoryRepository;
 use pond_core::user_data::ports::profile::ProfileRepository;
+use pond_core::user_data::services::household_permission::may_delete_shared_memory;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
@@ -306,15 +307,30 @@ impl MemoryMcpServer {
         }))
     }
 
+    /// The members' store. Read per call, so it may be installed after this server starts.
+    fn members(&self) -> Option<Arc<dyn ProfileRepository + Send + Sync>> {
+        self.profiles.clone().or_else(installed_members)
+    }
+
+    /// The role behind a scope: a household of one is its owner, and an unreadable member has none.
+    async fn role_of(&self, scope: &ProfileScope) -> Option<Role> {
+        match scope {
+            ProfileScope::Owner(id) => match self.members()?.get(id).await {
+                Ok(member) => member.map(|m| m.role),
+                Err(error) => {
+                    tracing::warn!(%error, "could not read a member's role; treating it as none");
+                    None
+                }
+            },
+            ProfileScope::Household => Some(Role::Owner),
+            ProfileScope::Guest => None,
+        }
+    }
+
     /// The member a scope files under: the name to use in advice, and every name a fact about
     /// them may use. Empty for the household, and when the member cannot be read.
     async fn names_for(&self, scope: &ProfileScope) -> (String, Vec<String>) {
-        // The process's store is read per call, so it may be installed after this server starts.
-        let profiles = self
-            .profiles
-            .clone()
-            .or_else(|| MEMORY_PROFILES.get().cloned());
-        let (Some(id), Some(profiles)) = (scope.owner_id(), profiles) else {
+        let (Some(id), Some(profiles)) = (scope.owner_id(), self.members()) else {
             return (String::new(), Vec::new());
         };
         let Ok(Some(profile)) = profiles.get(id).await else {
@@ -668,6 +684,21 @@ impl MemoryMcpServer {
                 "Nothing was forgotten. Call recall_memories to see how it is worded, then \
                  send words from it.",
             ))),
+            [one]
+                if one.profile_id.is_none()
+                    && !may_delete_shared_memory(self.role_of(&scope).await).is_allowed() =>
+            {
+                tracing::warn!(
+                    kind = "shared_memory_delete_refused",
+                    memory_id = %one.id,
+                    "a member who is not the owner asked Goose to forget a shared memory"
+                );
+                Ok(said(format!(
+                    "Nothing was forgotten: the whole household shares that memory, so only the \
+                     owner can have it forgotten. Tell them that. It says: {}",
+                    one.content
+                )))
+            }
             [one] => {
                 self.memory_repo.delete(&one.id).await.map_err(internal)?;
                 let _ = self
@@ -810,6 +841,11 @@ static MEMORY_PROFILES: OnceLock<Arc<dyn ProfileRepository + Send + Sync>> = Onc
 /// Without it that check is skipped.
 pub fn init_memory_profiles(profiles: Arc<dyn ProfileRepository + Send + Sync>) {
     let _ = MEMORY_PROFILES.set(profiles);
+}
+
+/// The members' store installed with [`init_memory_profiles`].
+pub(crate) fn installed_members() -> Option<Arc<dyn ProfileRepository + Send + Sync>> {
+    MEMORY_PROFILES.get().cloned()
 }
 
 /// Spawn function compatible with Goose's `SpawnServerFn` type.
@@ -1336,6 +1372,48 @@ mod tests {
                 .unwrap(),
         );
         assert!(got.contains("Nothing was forgotten"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_has_a_shared_memory_forgotten() {
+        use pond_core::user_data::domain::profile::CreateProfileRequest;
+        use pond_core::user_data::mocks::mock_profile::MockProfileRepository;
+
+        let pond = Pond::new().await;
+        let profiles = Arc::new(MockProfileRepository::new());
+        let mut ids = Vec::new();
+        for (name, role) in [("Liz", Role::Member), ("Jerry", Role::Owner)] {
+            let id = profiles
+                .create(CreateProfileRequest {
+                    display_name: name.into(),
+                    avatar_emoji: String::new(),
+                })
+                .await
+                .unwrap()
+                .id;
+            profiles.set_role(&id, role, None).await.unwrap();
+            ids.push(id);
+        }
+        let _liz = pond.turn("engine-liz", ProfileScope::Owner(ids[0].clone()));
+        let _jerry = pond.turn("engine-jerry", ProfileScope::Owner(ids[1].clone()));
+        let server = pond.server(false).with_profiles(profiles);
+
+        let liz = meta_for("engine-liz");
+        for what in ["shared-1", "loud alarms"] {
+            let got = text(&server.run_forget(&liz, forget(what)).await.unwrap());
+            assert!(got.contains("only the owner"), "{got}");
+        }
+        assert_eq!(pond.owner_of("shared-1").await, Some(None), "it is kept");
+
+        let own = save("Liz likes tea.", "likes");
+        server.run_save(&liz, own).await.unwrap();
+        let got = text(&server.run_forget(&liz, forget("tea")).await.unwrap());
+        assert!(got.contains("Forgotten: Liz likes tea."), "{got}");
+
+        let jerry = meta_for("engine-jerry");
+        let got = text(&server.run_forget(&jerry, forget("shared-1")).await.unwrap());
+        assert!(got.contains("Forgotten"), "{got}");
+        assert_eq!(pond.owner_of("shared-1").await, None);
     }
 
     #[tokio::test]

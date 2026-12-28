@@ -1,5 +1,7 @@
 //! `GET /api/v1/audio/devices`: the microphone and speaker in use and why. `POST
-//! /api/v1/audio/devices/test`: test every device again and use what works.
+//! /api/v1/audio/devices/test`: test every device again and use what works. Both name every device
+//! the pond hears or speaks through, the household's Bluetooth headphones among them, so both are
+//! only for those who live here (`audience.rs`).
 
 use std::sync::{Arc, RwLock};
 

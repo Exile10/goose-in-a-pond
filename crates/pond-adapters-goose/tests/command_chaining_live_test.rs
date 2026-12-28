@@ -164,6 +164,7 @@ impl SchedulerPort for RecordingScheduler {
             last_run: None,
             next_run: None,
             created_at: chrono::Utc::now(),
+            made_by: req.made_by,
         };
         self.created.lock().unwrap().push(schedule.clone());
         Ok(schedule)
@@ -288,6 +289,8 @@ async fn run_utterance(session_id: &str, utterance: &str) -> ChainRun {
         interview: None,
         device_place: None,
         device_locked: false,
+        unattended: false,
+        from_visitor: false,
     };
 
     let started = Instant::now();

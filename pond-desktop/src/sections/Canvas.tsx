@@ -5,8 +5,11 @@ import {
   ChevronLeft, ChevronRight, Grid3X3, Rows3,
 } from "lucide-react";
 import { useAppState, useAppDispatch } from "../state/useAppContext";
+import { useChatDraft } from "../hooks/useChatDraft";
+import { viewerRestarts } from "../hooks/useViewer";
 import { api } from "../api/PondApiClient";
 import { spokenClip } from "../modes/voice/webAudioUtils";
+import { isMissing, NOT_HERE } from "../state/chatRunStore";
 import { nextCardId } from "../state/reducer";
 import { readWaitReason } from "../api/types";
 import type { ChatEvent } from "../api/types";
@@ -89,7 +92,7 @@ export function Canvas() {
       text: "Welcome to Canvas. I'll render visual results here when tools return structured data. Try one of the suggestions below.",
     },
   ]);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useChatDraft("canvas");
   const [dockOpen, setDockOpen] = useState(true);
   const [voiceMode, setVoiceMode] = useState(false);
   const [layout, setLayout] = useState<"grid" | "stack">("grid");
@@ -134,6 +137,7 @@ export function Canvas() {
     if (voiceRecState !== "idle" || streaming || !state.serverOnline) return;
     voiceCancelledRef.current = false;
     closeMic();
+    const begunFor = viewerRestarts();
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -161,7 +165,8 @@ export function Canvas() {
 
       const wavBlob = await new Promise<Blob | null>((resolve) => {
         ctx.pump = setInterval(() => {
-          if (voiceCancelledRef.current || !micCtxRef.current) {
+          // The next viewer's room is not to be heard, nor the last one's words sent as theirs.
+          if (voiceCancelledRef.current || !micCtxRef.current || viewerRestarts() !== begunFor) {
             if (ctx.pump) clearInterval(ctx.pump);
             setAudioLevel(0);
             resolve(null);
@@ -193,7 +198,7 @@ export function Canvas() {
       const text = result.text?.trim();
       setVoiceRecState("idle");
 
-      if (text) sendPrompt(text, wav);
+      if (text && viewerRestarts() === begunFor) sendPrompt(text, wav);
     } catch (err) {
       closeMic();
       setVoiceRecState("idle");
@@ -282,6 +287,7 @@ export function Canvas() {
     if (!text || streaming || !state.serverOnline) return;
     setDraft("");
     setStreaming(true);
+    const askedFor = viewerRestarts();
 
     setThread((t) => [
       ...t,
@@ -295,6 +301,9 @@ export function Canvas() {
         ? api.chatStream("", sessionIdRef.current, undefined, true, undefined, undefined, undefined, undefined, [spokenClip(text, spoken)])
         : api.chatStream(text, sessionIdRef.current, undefined, true);
       for await (const event of turn) {
+        // Leaving the loop hangs up. This runs on after the page is gone, and must not bring back
+        // the session the app has let go of for the next viewer.
+        if (viewerRestarts() !== askedFor) return;
         const ev = event as ChatEvent;
 
         if (ev.type !== "status" || !readWaitReason(ev.waiting)) setWait(null);
@@ -393,10 +402,17 @@ export function Canvas() {
         }
       }
     } catch (e) {
+      if (viewerRestarts() !== askedFor) return;
+      const gone = isMissing(e) && sessionIdRef.current !== undefined;
+      if (gone) {
+        console.warn("The pond has no such conversation for this screen; the next message starts afresh");
+        sessionIdRef.current = undefined;
+        dispatch({ type: "SET_SESSION_ID", payload: null });
+      }
       setThread((t) => {
         const last = t[t.length - 1];
         if (!last || last.role !== "assistant") return t;
-        return [...t.slice(0, -1), { ...last, text: `Error: ${String(e)}` }];
+        return [...t.slice(0, -1), { ...last, text: gone ? NOT_HERE : `Error: ${String(e)}`, error: true }];
       });
     } finally {
       setStreaming(false);

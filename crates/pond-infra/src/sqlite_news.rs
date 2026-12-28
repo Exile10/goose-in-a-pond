@@ -323,7 +323,8 @@ impl NewsStore for SqliteNewsStore {
     }
 
     async fn replace_topics(&self, member: &str, topics: &[Topic]) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        // Reads, then writes: claimed up front, or a write elsewhere refuses this one at once.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let old = sqlx::query("SELECT id, query, used_at FROM member_topics WHERE profile_id = ?")
             .bind(member)
             .fetch_all(&mut *tx)

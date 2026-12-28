@@ -68,21 +68,29 @@ None of these says "this person may administer the pond".
 
 ## Unlocking
 
-1. My Pond shows only on a member's phone, never a guest's (`admin_members_only`).
+1. My Pond shows only on a member's phone, never a guest's (`admin_members_only`). The role is read
+   on every request, before any passcode or key: a guest's try is refused without being counted, and
+   an unlock or a kept key stops counting the moment its member becomes a guest. Answering a waiting
+   phone and resetting the pond follow the same rule. A role that cannot be read refuses.
 2. The phone sends the card to `POST /api/v1/admin/unlock`.
 3. Success unlocks that device only, for 15 minutes from its last admin request. A restart, a
    new card, or `POST /admin/lock` ends it sooner.
 4. Every other `/api/v1/admin/*` route answers `403 admin_locked` until then.
 5. Each unlock, refusal and destructive action is an audit event. Other members' phones are told
    when administration is unlocked.
-6. The phone confirms every delete, cache clear, power-mode change and restart, with the safe
+6. The card also sets a forgotten recovery PIN (`POST /api/v1/pairing/recovery-pin/recover`), and
+   here a phone linked to nobody may offer it, as the pond's own screen may: the card is the
+   household's last way back in, and the main member's replacement phone may not be linked yet. A
+   guest's phone, or one whose member or role cannot be read, is refused with `admin_members_only`
+   before the card is read, so it spends no try.
+7. The phone confirms every delete, cache clear, power-mode change and restart, with the safe
    choice as the default.
 
 ## Wire contract
 
 Every route is under `/api/v1/admin`, needs a token, and is behind the onboarding guard. A caller
-that is not a member's device gets `403 {"error":"admin_members_only"}`. Sizes are bytes and times
-are RFC 3339.
+that is not a member's device, or whose member is a guest, gets
+`403 {"error":"admin_members_only"}`. Sizes are bytes and times are RFC 3339.
 
 | Route | Answer |
 |---|---|

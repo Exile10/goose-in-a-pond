@@ -45,9 +45,15 @@ impl Claim {
     fn lane(self) -> u8 {
         match self {
             Claim::Ping => 2,
-            Claim::Turn | Claim::Speech => 1,
+            Claim::Turn | Claim::Speech | Claim::Code => 1,
             _ => 0,
         }
+    }
+
+    /// Whether it does not start while somebody is listened to: its echo would be taken for what
+    /// they say, or its digits for an answer.
+    fn waits_for_them(self) -> bool {
+        matches!(self, Claim::Notice | Claim::Code)
     }
 }
 
@@ -70,6 +76,9 @@ const RECHECK: Duration = Duration::from_millis(25);
 const POLL: Duration = Duration::from_millis(25);
 /// A wait this long is worth a warning naming the holder: a turn whose end never came, say.
 const LONG_WAIT: Duration = Duration::from_secs(60);
+/// How long after a turn its follow-up counts as being listened for: the turn is saved before its
+/// listen starts.
+const UNTIL_THE_FOLLOW_UP: Duration = Duration::from_secs(2);
 
 struct Holder {
     id: u64,
@@ -110,9 +119,17 @@ impl State {
         self.next_id
     }
 
+    /// The first in the queue, but for what waits for somebody who is `listened_to`, which holds
+    /// up nobody behind it.
+    fn head(&self, listened_to: bool) -> Option<&Ticket> {
+        self.queue
+            .iter()
+            .find(|t| !(listened_to && t.claim.waits_for_them()))
+    }
+
     /// Asks the holder to yield when the head of the queue outranks it.
-    fn preempt(&mut self) {
-        let head = self.queue.front().map(|t| t.claim);
+    fn preempt(&mut self, listened_to: bool) {
+        let head = self.head(listened_to).map(|t| t.claim);
         if let (Some(head), Some(holder)) = (head, self.holder.as_mut()) {
             if head.lane() > holder.claim.lane() && !holder.yielding {
                 holder.yielding = true;
@@ -142,6 +159,8 @@ pub struct AudioBus {
     published: watch::Sender<BusState>,
     held: watch::Sender<bool>,
     speaker: Mutex<Option<Speaker>>,
+    /// Somebody is being listened to until then.
+    attending_until: Mutex<Option<Instant>>,
 }
 
 static BUS: OnceLock<AudioBus> = OnceLock::new();
@@ -166,7 +185,25 @@ impl AudioBus {
             published: watch::Sender::new(BusState::default()),
             held: watch::Sender::new(false),
             speaker: Mutex::new(None),
+            attending_until: Mutex::new(None),
         }
+    }
+
+    /// Somebody is being listened to for `span` from now: neither a notice nor a pairing code
+    /// starts. A notice does not go on either; a code begun does, until a ping takes the bus.
+    pub fn attend(&self, span: Duration) {
+        let mut until = self
+            .attending_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *until = (*until).max(Some(Instant::now() + span));
+    }
+
+    fn somebody_is_listened_to(&self) -> bool {
+        self.attending_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|until| Instant::now() < until)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -221,18 +258,20 @@ impl AudioBus {
         let mut warned = false;
         let mut state = self.state();
         let id = state.enqueue(claim);
-        state.preempt();
         self.publish(&state);
         let granted = loop {
-            if state.holder.is_none() && state.queue.front().is_some_and(|t| t.id == id) {
-                state.queue.pop_front();
+            // Asked each time, for a claim that waited for somebody and outranks who holds the bus.
+            let listened_to = self.somebody_is_listened_to();
+            state.preempt(listened_to);
+            if state.holder.is_none() && state.head(listened_to).is_some_and(|t| t.id == id) {
+                state.queue.retain(|t| t.id != id);
                 state.holder = Some(Holder {
                     id,
                     claim,
                     since: Instant::now(),
                     yielding: false,
                 });
-                state.preempt();
+                state.preempt(listened_to);
                 break true;
             }
             let now = Instant::now();
@@ -302,10 +341,11 @@ impl AudioBus {
     }
 
     fn keep(&self, id: u64) -> bool {
-        self.state()
-            .holder
-            .as_ref()
-            .is_some_and(|h| h.id == id && !h.yielding)
+        self.state().holder.as_ref().is_some_and(|h| {
+            h.id == id
+                && !h.yielding
+                && !(h.claim == Claim::Notice && self.somebody_is_listened_to())
+        })
     }
 
     fn release(&self, id: u64) {
@@ -313,6 +353,9 @@ impl AudioBus {
         let Some(holder) = state.holder.take_if(|h| h.id == id) else {
             return;
         };
+        if holder.claim == Claim::Turn {
+            self.attend(UNTIL_THE_FOLLOW_UP);
+        }
         self.publish(&state);
         drop(state);
         self.turned.notify_all();
@@ -347,15 +390,22 @@ impl Floor {
 
     /// Plays mono `samples` to the end, or until this no longer holds the bus.
     pub fn play(&self, samples: Vec<f32>, rate: u32, volume: f32) -> Result<()> {
+        self.play_whole(samples, rate, volume).map(drop)
+    }
+
+    /// As [`Self::play`], and whether it was heard to its end: `false` when it was cut off, by a
+    /// claim that goes first or by the sound moving to another speaker.
+    pub fn play_whole(&self, samples: Vec<f32>, rate: u32, volume: f32) -> Result<bool> {
         self.play_source(rodio::buffer::SamplesBuffer::new(1, rate, samples).amplify(volume))
     }
 
     /// Plays a WAV to the end, or until this no longer holds the bus.
     pub fn play_wav(&self, wav: Vec<u8>) -> Result<()> {
         self.play_source(rodio::Decoder::new(std::io::Cursor::new(wav))?)
+            .map(drop)
     }
 
-    fn play_source<S>(&self, source: S) -> Result<()>
+    fn play_source<S>(&self, source: S) -> Result<bool>
     where
         S: Source + Send + 'static,
         S::Item: Sample + Send,
@@ -370,7 +420,7 @@ impl Floor {
         while !sink.empty() {
             if !self.keep() || speaker.generation() != generation {
                 sink.stop();
-                break;
+                return Ok(false);
             }
             if stall.stuck(&sink) {
                 sink.stop();
@@ -379,7 +429,7 @@ impl Floor {
             }
             std::thread::sleep(POLL);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -523,12 +573,12 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::new()));
         let chime = waiter(bus, Claim::Chime, &order);
         until_waiting(bus, 1);
-        let code = waiter(bus, Claim::Code, &order);
+        let sample = waiter(bus, Claim::Sample, &order);
         until_waiting(bus, 2);
         drop(first);
         chime.join().unwrap();
-        code.join().unwrap();
-        assert_eq!(*order.lock().unwrap(), vec![Claim::Chime, Claim::Code]);
+        sample.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec![Claim::Chime, Claim::Sample]);
     }
 
     #[test]
@@ -586,6 +636,91 @@ mod tests {
         assert!(!turn.keep(), "the ping outranks the turn");
         assert!(ping.join().unwrap());
         assert!(bus.subscribe().borrow().is_free());
+    }
+
+    #[test]
+    fn a_notice_waits_while_somebody_is_listened_to_and_nothing_else_does() {
+        let bus = fresh();
+        let notice = now(bus, Claim::Notice).unwrap();
+        bus.attend(Duration::from_millis(200));
+        assert!(!notice.keep(), "one that is playing stops");
+        drop(notice);
+        assert!(now(bus, Claim::Notice).is_none(), "and none starts");
+        assert!(now(bus, Claim::Turn).is_some_and(|turn| turn.keep()));
+        let after = bus.claim(Claim::Notice, Some(Duration::from_secs(5)), || true);
+        assert!(after.is_some_and(|notice| notice.keep()), "until it ends");
+    }
+
+    #[test]
+    fn a_notice_that_waits_for_somebody_holds_up_nobody_behind_it() {
+        let bus = fresh();
+        bus.attend(Duration::from_secs(5));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let notice = waiter(bus, Claim::Notice, &order);
+        until_waiting(bus, 1);
+        assert!(now(bus, Claim::Chime).is_some(), "a chime plays");
+        until_waiting(bus, 1);
+        *bus.attending_until.lock().unwrap() = None;
+        notice.join().unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            [Claim::Notice],
+            "and then the notice"
+        );
+    }
+
+    /// The chat model may hear the recording itself, and would answer the pond's own digits.
+    #[test]
+    fn a_pairing_code_waits_to_start_and_once_begun_is_read_to_the_end() {
+        let bus = fresh();
+        bus.attend(Duration::from_secs(5));
+        assert!(now(bus, Claim::Code).is_none());
+        *bus.attending_until.lock().unwrap() = None;
+        let code = now(bus, Claim::Code).unwrap();
+        bus.attend(Duration::from_secs(5));
+        assert!(code.keep());
+    }
+
+    /// Somebody holds a phone that waits for it, and a briefing can last minutes.
+    #[test]
+    fn a_pairing_code_takes_the_bus_from_an_announcement_but_not_while_somebody_speaks() {
+        let bus = fresh();
+        let sample = now(bus, Claim::Sample).unwrap();
+        bus.attend(Duration::from_secs(5));
+        assert!(now(bus, Claim::Code).is_none());
+        assert!(sample.keep(), "nor is anything cut for a code that waits");
+        drop(sample);
+        *bus.attending_until.lock().unwrap() = None;
+
+        let notice = now(bus, Claim::Notice).unwrap();
+        let code = waiter(bus, Claim::Code, &Arc::default());
+        until_waiting(bus, 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while notice.keep() {
+            assert!(Instant::now() < deadline, "the announcement went on");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(notice);
+        code.join().unwrap();
+    }
+
+    /// The reply may have asked something; its listen starts a moment after it.
+    #[test]
+    fn nothing_starts_between_a_reply_and_its_follow_up() {
+        let bus = fresh();
+        let turn = now(bus, Claim::Turn).unwrap();
+        drop(turn);
+        assert!(now(bus, Claim::Code).is_none());
+        assert!(now(bus, Claim::Notice).is_none());
+        assert!(now(bus, Claim::Turn).is_some());
+    }
+
+    #[test]
+    fn a_shorter_word_that_somebody_is_listened_to_never_cuts_a_longer_one() {
+        let bus = fresh();
+        bus.attend(Duration::from_secs(5));
+        bus.attend(Duration::ZERO);
+        assert!(now(bus, Claim::Notice).is_none());
     }
 
     #[test]

@@ -69,8 +69,15 @@ const MAX_PENDING_PAKE: usize = 256;
 type HmacSha256 = Hmac<Sha256>;
 
 /// What a paired client may rely on. `routines`: device-action routines and asking before a
-/// missed run, so the app shows those controls only to a pond that has them.
-pub const POND_CAPABILITIES: &[&str] = &["chat", "devices", "settings", "routines"];
+/// missed run, so the app shows those controls only to a pond that has them. `private_schedules`:
+/// keeping who made a schedule, and taking a private one from its member's phone.
+pub const POND_CAPABILITIES: &[&str] = &[
+    "chat",
+    "devices",
+    "settings",
+    "routines",
+    "private_schedules",
+];
 
 /// Process-local plaintext codes (only hashes persist), so a restart invalidates unused ones.
 static ISSUED_CODE_CACHE: Lazy<RwLock<HashMap<String, String>>> =

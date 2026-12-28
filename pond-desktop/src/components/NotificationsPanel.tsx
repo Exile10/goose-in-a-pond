@@ -93,7 +93,7 @@ export function NotificationsPanel({ onOpenDebrief }: Props) {
             excerpt: markdownToPlainText(r.result ?? r.error ?? "").slice(0, 80),
             recipe: inferRecipe(r.schedule_name),
           }));
-          dispatch({ type: "SET_SCHEDULE_RUNS", payload: notifications });
+          dispatch({ type: "MERGE_SCHEDULE_RUNS", payload: notifications });
         })
         .catch(() => {});
     };

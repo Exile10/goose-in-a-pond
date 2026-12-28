@@ -6,6 +6,7 @@
 import { useEffect, useState } from "react";
 import { InkButton, InkCard } from "@jarida/ink/react";
 import { api } from "../../api/PondApiClient";
+import { untilRead, useViewerTurn } from "../../hooks/useViewer";
 import { timeSince } from "../../sections/timeSince";
 import { isOpenWhenUsed } from "../../sections/clientPresence";
 import { useHomeData } from "../state/hubDataStore";
@@ -27,6 +28,7 @@ function formatTime(iso: string): string {
 
 export function HomeAlerts({ onNavigate }: HomeAlertsProps) {
   const { devicesAreReal } = useHomeData();
+  const turn = useViewerTurn();
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [devices, setDevices] = useState<Device[]>([]);
   // Keyed on schedule id + its next_run, so a dismissal only lasts for that one occurrence --
@@ -36,34 +38,24 @@ export function HomeAlerts({ onNavigate }: HomeAlertsProps) {
 
   useEffect(() => {
     let cancelled = false;
-    api
-      .listSchedules()
-      .then((list) => {
-        if (!cancelled) setSchedules(list);
-      })
-      .catch(() => {
-        // Silent: an alert that failed to load is not a routine due tonight.
-      });
+    void untilRead(() => api.listSchedules(), () => cancelled).then((list) => {
+      if (list) setSchedules(list);
+    });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [turn]);
 
   useEffect(() => {
     if (!devicesAreReal) return;
     let cancelled = false;
-    api
-      .listDevices()
-      .then((list) => {
-        if (!cancelled) setDevices(list);
-      })
-      .catch(() => {
-        // Silent: same as above, no banner over no data.
-      });
+    void untilRead(() => api.listDevices(), () => cancelled).then((list) => {
+      if (list) setDevices(list);
+    });
     return () => {
       cancelled = true;
     };
-  }, [devicesAreReal]);
+  }, [devicesAreReal, turn]);
 
   const due = nextDueTonight(schedules);
   const dueKey = due ? `${due.id}:${due.next_run}` : null;

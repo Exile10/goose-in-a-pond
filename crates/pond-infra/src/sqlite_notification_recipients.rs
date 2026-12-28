@@ -1,4 +1,5 @@
-//! SQLite-backed [`NotificationRecipients`]: phone rows in `devices` with an unrevoked token.
+//! SQLite-backed [`NotificationRecipients`]: phone rows in `devices` with an unrevoked token, whose
+//! member lives here ([`lives_here`]).
 
 use std::sync::Arc;
 
@@ -9,6 +10,8 @@ use pond_core::mcp::ports::notification_recipients::{NotificationRecipients, PHO
 use pond_core::user_data::ports::idle_phones::{IdlePhone, IdlePhones};
 use pond_core::user_data::ports::settings::SettingsRepository;
 use sqlx::{Pool, Row, Sqlite};
+
+use crate::notice_reach::lives_here;
 
 pub struct SqliteNotificationRecipients {
     pool: Pool<Sqlite>,
@@ -50,20 +53,22 @@ impl NotificationRecipients for SqliteNotificationRecipients {
         // A revoked pairing (unpair, logout) keeps its device row; only a live token counts. A
         // phone seen since the cutoff has a token touched since then; one never touched counts.
         let seen_since = self.seen_since().await;
-        let ids: Vec<String> = sqlx::query_scalar(
+        let sql = format!(
             "SELECT d.id FROM devices d \
-             WHERE d.device_type = ? AND d.is_test = 0 \
+             WHERE d.device_type = ? AND d.is_test = 0 AND {} \
                AND EXISTS (SELECT 1 FROM session_tokens t \
                            WHERE t.device_id = d.id AND t.revoked_at IS NULL \
                              AND (? IS NULL OR t.last_seen_at IS NULL OR t.last_seen_at = '' \
                                   OR t.last_seen_at >= ?)) \
              ORDER BY d.created_at, d.id",
-        )
-        .bind(PHONE_CLIENT_TYPE)
-        .bind(&seen_since)
-        .bind(&seen_since)
-        .fetch_all(&self.pool)
-        .await?;
+            lives_here("d.id")
+        );
+        let ids: Vec<String> = sqlx::query_scalar(&sql)
+            .bind(PHONE_CLIENT_TYPE)
+            .bind(&seen_since)
+            .bind(&seen_since)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(ids)
     }
 }
@@ -152,6 +157,32 @@ mod tests {
             recipients.paired_phones().await.unwrap(),
             vec!["phone-paired".to_string()],
             "a desktop sees notices live, and a revoked or never-paired phone cannot fetch them"
+        );
+    }
+
+    /// What a household notice is queued and woken for: no guest's phone, and no phone nobody owns.
+    #[tokio::test]
+    async fn a_guests_phone_and_one_linked_to_nobody_are_not_recipients() {
+        use crate::notice_reach::fixtures;
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = Database::init(tmp.path()).await.unwrap().system.clone();
+        fixtures::household(&pool).await;
+        for phone in ["phone-jerry", "phone-liz", "phone-ada", "tablet"] {
+            insert_token(&pool, phone, false).await;
+        }
+        let recipients = SqliteNotificationRecipients::new(pool.clone());
+        let mut told = recipients.paired_phones().await.unwrap();
+        told.sort();
+        assert_eq!(told, ["phone-jerry", "phone-liz"]);
+
+        fixtures::set_role(&pool, "ada", "member").await;
+        fixtures::set_role(&pool, "liz", "guest").await;
+        let mut told = recipients.paired_phones().await.unwrap();
+        told.sort();
+        assert_eq!(
+            told,
+            ["phone-ada", "phone-jerry"],
+            "roles are read each time"
         );
     }
 

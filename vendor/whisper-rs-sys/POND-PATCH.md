@@ -27,7 +27,7 @@ followed link order, so a rebuild could break a build that had worked.
 Changes from the published crate: this note, `namespace.rs`, build-script wiring,
 a standalone Cargo workspace declaration, the upstream Unlicense text
 (restored from the whisper-rs repository because the published crate omitted it),
-and six native source changes, below.
+and seven native source changes, below.
 When updating Whisper, regenerate and inspect the linked symbol inventory and run
 both GPU transcription and inference in the same production process before shipping.
 
@@ -138,3 +138,29 @@ change. Upstream writes them as fixed names into generated assembly, which the f
 never reaches, so with the Objective-C renamed they would be undefined; and with llama.cpp's
 Metal backend defining the same names, Whisper could load llama.cpp's shaders. `build.rs` sets
 the prefix to `pond_whisper_` when it isolates GGML; unset, the names are upstream's.
+
+## Native source change: a cuBLAS handle outlives its backend
+
+`whisper.cpp/ggml/src/ggml-cuda/ggml-cuda.cu` keeps a freed backend's cuBLAS handle and gives it
+to the next backend on that device, instead of calling `cublasDestroy`. This is Pond's own change.
+Drop it only when Whisper and llama.cpp share one GGML, or when nothing in the process captures
+CUDA graphs.
+
+`cublasDestroy` synchronizes the whole device (NVIDIA documents it), and that is illegal while any
+stream is capturing a graph. It reports success and breaks the capture, so the thread that captured
+fails: llama.cpp's next kernel launch returns `operation failed due to a previous error during
+capture` and GGML aborts the process. Upstream guards this with `ggml_cuda_lock_counter`, but each
+GGML here has its own, so Whisper's unload could not see llama.cpp's capture. On 2026-12-23 the
+Pond aborted this way on the Jetson, with an idle Whisper being released while a prompt was
+prefilled.
+
+Whisper always makes a handle: its first layer multiplies by an F16 kernel, which only the cuBLAS
+path takes. Of the calls a load or an unload makes, `cublasDestroy` alone broke a capture when each
+was tried on the Orin; allocating, freeing, copying, mapping and unmapping the scratch pool, and
+making or destroying a stream or an event did not. At most one handle is kept
+for each backend that was alive at once, about 0.2 MB each on the Orin.
+
+There is no test in the tree, since nothing here can start a capture. It was checked on the Orin
+with a program that ran these functions through 300 loads and unloads while a second thread
+captured without pause: destroying the handle crashed it in two runs of three and broke 828 of
+2,366 captures in the third; keeping it broke none of 1,109 in two runs, and the products were right.

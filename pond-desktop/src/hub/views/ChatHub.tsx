@@ -23,7 +23,8 @@ import { SubagentTree } from "../../components/SubagentTree";
 import { LongTaskCards, LongTaskStrays } from "../../longtasks/LongTaskCards";
 import { useLongTasks } from "../../longtasks/useLongTasks";
 import { KeptResultNote } from "../../components/KeptResultNote";
-import { NoteFromLine, ReceiptChips, SuggestionOffer } from "../../components/MessageNoteView";
+import { HeardLine, InterruptedLine, NoteFromLine, ReceiptChips, SuggestionOffer, VoiceNoteText } from "../../components/MessageNoteView";
+import { typedWithVoiceNote } from "../../state/messageNote";
 import type { KeptResult } from "../../state/keptResults";
 import type { SubagentRun } from "../../components/subagentRuns";
 import { AttachmentTray } from "../../components/AttachmentTray";
@@ -44,6 +45,7 @@ import type { PreparedImage } from "../../lib/imageAttach";
 import { useSuggestedPrompts } from "../../hooks/useSuggestedPrompts";
 import { useConversationModel } from "../../hooks/useConversationModel";
 import { useDeepResearch } from "../../hooks/useDeepResearch";
+import { useViewerTurn } from "../../hooks/useViewer";
 import { NoModelPicks } from "../../components/models/NoModelPicks";
 import { MarkdownText } from "../../components/MarkdownText";
 import "./chat.css";
@@ -160,17 +162,24 @@ export function ChatHubView() {
 
   // Presentation only: shown until the first real message, never stored.
   const [seed, setSeed] = useState<Row[]>(() => makeSeed(""));
+  /** Rises when this browser becomes someone else's, who is greeted by another name or none. */
+  const turn = useViewerTurn();
 
   // Populate the greeting with the real user name once settings are loaded
   useEffect(() => {
     if (!state.serverOnline) return;
+    let live = true;
+    // The name of whoever was here before goes at once, answer or none.
+    setSeed(makeSeed(""));
     api.getSettings()
       .then((s) => {
+        if (!live) return;
         setSeed(makeSeed(s.user_name?.trim() ?? ""));
         setShowTurnStats(s.show_turn_stats ?? false);
       })
       .catch(() => {});
-  }, [state.serverOnline]);
+    return () => { live = false; };
+  }, [state.serverOnline, turn]);
   const [text, setText] = useState("");
   const { enterSends } = useEnterSends();
   const [showTurnStats, setShowTurnStats] = useState(false);
@@ -438,6 +447,8 @@ export function ChatHubView() {
                 )}
                 {m.who === "goose" && m.text
                   ? <MarkdownText source={m.text} />
+                  : m.who !== "goose" && typedWithVoiceNote(m.text) !== null
+                  ? <VoiceNoteText text={m.text} />
                   : m.text || (m.streaming
                     ? m.status
                       ? m.waiting
@@ -450,6 +461,8 @@ export function ChatHubView() {
                 <KeptResultNote key={`${kept.callId}-${i}`} result={kept} />
               ))}
               {m.who === "goose" && <ReceiptChips note={m.note} />}
+              {m.who !== "goose" && <HeardLine note={m.note} />}
+              <InterruptedLine note={m.note} answered={m.who === "goose"} />
               {m.who === "goose" && !m.streaming && m.localId !== undefined && (
                 <SuggestionOffer localId={m.localId} messageId={m.backendId} sessionId={run.sessionId} note={m.note} />
               )}

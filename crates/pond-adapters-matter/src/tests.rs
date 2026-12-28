@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use futures::{SinkExt, StreamExt};
+use pond_core::mcp::mocks::mock_notification_sender::MockNotificationSender;
 use pond_core::shared::ports::event_bus::BusStream;
 use pond_core::shared::ports::event_bus::{BusEvent, EventBus};
 use pond_core::shared::services::in_process_event_bus::InProcessEventBus;
@@ -323,6 +324,30 @@ async fn start_adapter_with(
     (control, registry, bus, received)
 }
 
+/// Run the bridge for one connection, or 250 ms of it, and return the titles the household was sent.
+async fn titles_after_one_connection(url: &str, notifier: MatterNotifier) -> Vec<String> {
+    let sender = Arc::new(MockNotificationSender::new());
+    notifier.attach(sender.clone()).await;
+    let (client, events) = MatterClient::connect(url).await.unwrap();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(250),
+        run_matter_bridge(
+            client,
+            events,
+            Arc::new(MockRegistry::default()),
+            Arc::new(InProcessEventBus::new()),
+            notifier,
+            Duration::from_millis(50),
+        ),
+    )
+    .await;
+    sender
+        .sent()
+        .into_iter()
+        .map(|(_, notification)| notification.title)
+        .collect()
+}
+
 /// The next bus event, or `None` if nothing arrives promptly.
 async fn next_event(stream: &mut BusStream) -> Option<BusEvent> {
     tokio::time::timeout(Duration::from_millis(200), stream.next())
@@ -514,6 +539,33 @@ async fn a_device_added_event_registers_the_device() {
     let (_control, registry, _bus, _rx) = start_adapter(&url).await;
 
     assert!(registry.get_device("matter-2").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_device_removed_right_after_the_first_sync_is_reported() {
+    // No quiet spell after a start: the controller only sends this for a device that really left.
+    let (url, _) = mock_controller(
+        snapshot(vec![light()], vec![]),
+        vec![json!({ "event": "device_removed", "payload": { "device_id": "matter-2" } })],
+        None,
+    )
+    .await;
+
+    assert_eq!(
+        titles_after_one_connection(&url, MatterNotifier::new()).await,
+        vec!["Matter device added", "A Matter device left the network"]
+    );
+}
+
+#[tokio::test]
+async fn a_controller_that_stops_is_not_a_device_that_left() {
+    // A stopping controller sends no removals, only a closed socket.
+    let (url, _) = mock_reconnecting_controller(snapshot(vec![light()], vec![])).await;
+
+    assert_eq!(
+        titles_after_one_connection(&url, MatterNotifier::new()).await,
+        vec!["Matter device added"]
+    );
 }
 
 #[tokio::test]
@@ -976,6 +1028,30 @@ async fn decommission_names_the_device_by_its_giap_id() {
         .cloned()
         .unwrap();
     assert_eq!(frame["params"]["device_id"], "matter-18");
+}
+
+#[tokio::test]
+async fn a_device_the_household_removed_is_not_reported_as_having_left() {
+    // The controller reports every removal, this one too; only the Pond knows it was asked for.
+    let (removing, _) = mock_commissioning_controller(1, light()).await;
+    let (client, _events) = MatterClient::connect(&removing).await.unwrap();
+    let notifier = MatterNotifier::new();
+    MatterCommissioner::new(client, notifier.clone())
+        .decommission(2)
+        .await
+        .unwrap();
+
+    let (url, _) = mock_controller(
+        snapshot(vec![light()], vec![]),
+        vec![json!({ "event": "device_removed", "payload": { "device_id": "matter-2" } })],
+        None,
+    )
+    .await;
+
+    assert_eq!(
+        titles_after_one_connection(&url, notifier).await,
+        vec!["Matter device added"]
+    );
 }
 
 // ── Runtime ──────────────────────────────────────────────────────────────────

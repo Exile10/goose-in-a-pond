@@ -14,6 +14,7 @@ import { isAgentYaml } from "../agents/agentModel";
 import { clearOpenAgent, peekOpenAgent } from "../agents/openAgent";
 import { useAgentEnvironment } from "../agents/useAgentEnvironment";
 import { useRecipeList } from "../agents/useRecipeList";
+import { keptLine } from "../hooks/useViewer";
 import { ScheduleOrRecipe } from "./ScheduleOrRecipe";
 import { TOOL_REACH } from "./toolReach";
 
@@ -100,7 +101,8 @@ function slugify(s: string): string {
 
 export function Recipes() {
   const confirm = useConfirm();
-  const { recipes, loading, error: loadError, reload } = useRecipeList();
+  const { recipes, viewer, loading, error: loadError, reload } = useRecipeList();
+  const recipesKept = keptLine(viewer, "recipesNotShown");
   const env = useAgentEnvironment();
   const [error, setError] = useState<string | null>(null);
   // `undefined` is the list; `null` is a new agent; a recipe is that agent being edited.
@@ -111,6 +113,8 @@ export function Recipes() {
   const [showForm, setShowForm] = useState(false);
   const [editingRecipe, setEditingRecipe] = useState<AgentRecipe | null>(null);
   const [form, setForm] = useState<RecipeFormState>(EMPTY_FORM);
+  /** Numbers each opening of the form, so a slow save closes only the one it was sent from. */
+  const formOpened = useRef(0);
   const [running, setRunning] = useState<string | null>(null);
   const [runTarget, setRunTarget] = useState<AgentRecipe | null>(null);
   const [runValues, setRunValues] = useState<Record<string, string>>({});
@@ -135,6 +139,7 @@ export function Recipes() {
   }
 
   function startCreate() {
+    formOpened.current += 1;
     setEditingRecipe(null);
     setForm(EMPTY_FORM);
     setShowForm(true);
@@ -145,6 +150,7 @@ export function Recipes() {
       setAgentBuilder(r);
       return;
     }
+    formOpened.current += 1;
     setEditingRecipe(r);
     setForm({
       name: r.name,
@@ -203,6 +209,7 @@ export function Recipes() {
   async function save() {
     if (!form.title.trim() || !form.prompt.trim()) return;
     const yaml = buildRecipeYaml(form);
+    const opened = formOpened.current;
     try {
       if (editingRecipe) {
         await api.updateRecipe(editingRecipe.id!, {
@@ -214,7 +221,7 @@ export function Recipes() {
         if (!name) return;
         await api.createRecipe({ name, description: form.description.trim(), yaml });
       }
-      resetForm();
+      if (formOpened.current === opened) resetForm();
       reload();
     } catch (e) {
       setError(String(e));
@@ -472,6 +479,7 @@ export function Recipes() {
 
       <AgentList
         agents={agents}
+        viewer={viewer}
         loading={loading}
         error={loadError}
         onRetry={reload}
@@ -492,7 +500,8 @@ export function Recipes() {
           </h2>
           <p className="ag-hint">Tasks you run yourself. They have no schedule of their own.</p>
         </div>
-        {loading ? null : others.length === 0 ? (
+        {recipesKept && !loading && !loadError ? <p className="ag-hint">{recipesKept}</p> : null}
+        {loading || (recipesKept && others.length === 0) ? null : others.length === 0 ? (
           <Card className="card">
             <CardContent className="card-body--list">
               <div className="empty-state">

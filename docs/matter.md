@@ -393,6 +393,7 @@ websocat ws://127.0.0.1:5580/giap   # then paste:
 | "no Node 20.19+ found on PATH", or "matter.js does not support 22.0 to 22.12" | The [prerequisite](#prerequisite-node). Run `bash scripts/giap.sh node`. |
 | "its fabric store is in use by another running process (pid N)" | A live Node process holds the matter.js lock on `storage-js/`, most likely a second controller. GIAP will not take the lock from it. `ps -p N -o command=` names it; stop it and press Retry. See [The fabric store lock](#the-fabric-store-lock). |
 | "This build of GIAP has no Matter support compiled in" | Built without the `goose-agent` feature. |
+| "A Matter device left the network" | The device is no longer on the fabric and nobody removed it through GIAP: it was factory reset, or removed by another controller. Stopping or restarting the Pond does not cause it; the controller logs `closing_peers_not_reported` then and reports nothing. A device that leaves while the Pond is off is not announced. |
 | Repeated `matter_reconnect_attempt` | The controller is unreachable. Every third failed attempt GIAP re-runs controller setup (`RESPAWN_AFTER`), which restarts a local controller, and notifies you. |
 
 ### Reading the log
@@ -418,7 +419,8 @@ Connection: `matter_connected` / `matter_disconnected`, `matter_reconnect_attemp
 `matter_reconnected`, `matter_controller_revived` / `matter_controller_revive_failed`,
 `matter_subscribed`. Devices: `matter_commission_started` / `_succeeded` / `_failed`,
 `matter_pairing_probe_skipped`, `matter_device_command`, `matter_node_added` /
-`_removed`, `matter_device_retyped`, `matter_availability_changed`.
+`_removed`, `matter_device_retyped`, `matter_availability_changed`,
+`closing_peers_not_reported` (from the controller, once per stop).
 
 Everything at `info` on the `giap::trace` target also lands in the operational log,
 so `GET /api/v1/logs` answers the same questions without shell access.

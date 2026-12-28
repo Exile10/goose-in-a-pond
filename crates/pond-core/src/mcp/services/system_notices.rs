@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::mcp::domain::system_notice::SystemEvent;
 use crate::mcp::ports::notification::NotificationSender;
+use crate::shared::domain::reliability::{PastOutage, OUTAGE_RECORD};
 use crate::user_data::ports::settings::SettingsRepository;
 
 /// What became of one announcement.
@@ -21,6 +22,21 @@ pub enum Announced {
     Muted,
     /// The sender refused it; the reason is for logs.
     Failed(String),
+}
+
+/// Keeps `cut` for the reliability report, in the event log. A cut announced with its times is
+/// recorded by [`SystemNotices`]; one announced without them is the caller's to record, once its
+/// end is known.
+pub fn record_outage(cut: &PastOutage) {
+    tracing::info!(
+        target: "giap::trace",
+        kind = OUTAGE_RECORD,
+        notice = cut.kind.notice_kind(),
+        // `OUTAGE_END`, as a number: the log's scrubber may take a written date for personal data.
+        ended_at_unix = cut.ended_at.timestamp(),
+        lasted_secs = cut.lasted_secs,
+        "the Pond was cut off and is back"
+    );
 }
 
 /// The one way a system notice reaches the household.
@@ -49,6 +65,22 @@ impl SystemNotices {
 
     async fn raise(&self, event: SystemEvent, except: Option<&str>) -> Announced {
         let notice = event.kind();
+        // Before the household's switch is read: muting the notice must not make the reliability
+        // report say there was no cut.
+        match event.outage() {
+            Some((kind, Some(timed))) => record_outage(&PastOutage {
+                kind,
+                ended_at: timed.ended_at,
+                lasted_secs: Some(timed.lasted.as_secs()),
+            }),
+            Some((_, None)) => tracing::info!(
+                target: "giap::trace",
+                kind = "pond_outage_untimed",
+                notice,
+                "the Pond was cut off and is back; the cut is recorded once its end is known"
+            ),
+            None => {}
+        }
         if !event.is_security() {
             match self.settings.get().await {
                 Ok(settings) if !settings.system_notices_enabled => {

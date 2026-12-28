@@ -5,6 +5,7 @@ import { useEffect, useRef, useCallback, useState } from "react";
 import { invoke, listen } from "../../shell";
 import { useAppDispatch, useAppState } from "../../state/useAppContext";
 import { nextTranscriptId, nextCardId } from "../../state/reducer";
+import { viewerRestarts } from "../../hooks/useViewer";
 
 // ── Contract state-string mapping ───────────────────────────────────────────
 
@@ -60,6 +61,27 @@ export function endedErrorMessage(
     ? `Voice mode could not start: ${line}`
     : `Voice mode could not start — the voice process exited during startup (code ${code ?? "none"}) without reporting a reason.`;
 }
+
+// ── Leaving the last viewer's session ────────────────────────────────────────
+
+/** The stop of the last viewer's session, until the shell has answered it. */
+let leaving: Promise<void> | null = null;
+
+/** Stops it at once: the shell runs a stop and a start in the order they were asked. */
+export function leaveVoiceSession(): void {
+  const stop: Promise<void> = invoke("stop_voice_session")
+    .catch((e) => console.warn("[voice] could not stop the last viewer's session", e))
+    .then(() => {
+      if (leaving === stop) leaving = null;
+    });
+  leaving = stop;
+}
+
+/** `listen`, but deaf to a session being left: until its stop is answered, every event is its own. */
+const hear: typeof listen = (event, handler) =>
+  listen(event, (payload) => {
+    if (!leaving) handler(payload);
+  });
 
 // ── Public API ───────────────────────────────────────────────────────────────
 
@@ -136,14 +158,14 @@ export function useVoiceSession(): VoiceSessionAPI {
 
     // voice-warmup: warming | ready | skipped | failed. Precedes voice-ready.
     unlistenersRef.current.push(
-      listen("voice-warmup", (payload) => {
+      hear("voice-warmup", (payload) => {
         setWarmingUp(payload === "warming");
       }),
     );
 
     // voice-ready: once per session, after models load; the child enters the wait loop.
     unlistenersRef.current.push(
-      listen("voice-ready", (payload) => {
+      hear("voice-ready", (payload) => {
         setConnecting(false);
         setWarmingUp(false);
         setSessionActive(true);
@@ -157,7 +179,7 @@ export function useVoiceSession(): VoiceSessionAPI {
 
     // voice-state: wait | listen | thinking | speak
     unlistenersRef.current.push(
-      listen("voice-state", (payload) => {
+      hear("voice-state", (payload) => {
         setWaitingMessage(null);
         const mapped = CHILD_STATE_MAP[payload] ?? "idle";
         dispatch({ type: "SET_VOICE_STATE", payload: mapped });
@@ -166,7 +188,7 @@ export function useVoiceSession(): VoiceSessionAPI {
 
     // voice-transcript: confirmed user utterance post-ASR
     unlistenersRef.current.push(
-      listen("voice-transcript", (payload) => {
+      hear("voice-transcript", (payload) => {
         const userMsg = {
           id: nextTranscriptId(),
           role: "user" as const,
@@ -189,7 +211,7 @@ export function useVoiceSession(): VoiceSessionAPI {
 
     // voice-token: assistant token delta, batched via rAF
     unlistenersRef.current.push(
-      listen("voice-token", (payload) => {
+      hear("voice-token", (payload) => {
         setWaitingMessage(null);
         pendingTokensRef.current += payload.content;
         if (rafHandleRef.current === null) {
@@ -200,7 +222,7 @@ export function useVoiceSession(): VoiceSessionAPI {
 
     // voice-tool-call: push a context card for the in-flight tool
     unlistenersRef.current.push(
-      listen("voice-tool-call", (payload) => {
+      hear("voice-tool-call", (payload) => {
         setWaitingMessage(null);
         dispatch({
           type: "PUSH_CONTEXT_CARD",
@@ -217,7 +239,7 @@ export function useVoiceSession(): VoiceSessionAPI {
 
     // voice-tool-result: merged into its call's card by id; `tool` keeps an orphan result visible.
     unlistenersRef.current.push(
-      listen("voice-tool-result", (payload) => {
+      hear("voice-tool-result", (payload) => {
         dispatch({
           type: "UPDATE_CONTEXT_CARD",
           payload: {
@@ -231,7 +253,7 @@ export function useVoiceSession(): VoiceSessionAPI {
 
     // voice-done: turn complete; flush any buffered tokens first, then mark done.
     unlistenersRef.current.push(
-      listen("voice-done", (payload) => {
+      hear("voice-done", (payload) => {
         setWaitingMessage(null);
         if (rafHandleRef.current !== null) {
           cancelAnimationFrame(rafHandleRef.current);
@@ -248,7 +270,7 @@ export function useVoiceSession(): VoiceSessionAPI {
 
     // voice-error: non-fatal child error.
     unlistenersRef.current.push(
-      listen("voice-error", (payload) => {
+      hear("voice-error", (payload) => {
         setWaitingMessage(null);
         const msg =
           typeof payload === "string"
@@ -260,21 +282,28 @@ export function useVoiceSession(): VoiceSessionAPI {
 
     // voice-waiting: shown as the state label until the next state, token, tool call, error or done.
     unlistenersRef.current.push(
-      listen("voice-waiting", (payload) => {
+      hear("voice-waiting", (payload) => {
         if (payload?.message) setWaitingMessage(payload.message);
+      }),
+    );
+
+    // voice-heard: the words made out in a request whose transcript had none.
+    unlistenersRef.current.push(
+      hear("voice-heard", (payload) => {
+        if (payload?.text) dispatch({ type: "SET_HEARD_WORDS", payload: payload.text });
       }),
     );
 
     // voice-audio-level: live mic RMS during wait/recording, throttled Rust-side.
     unlistenersRef.current.push(
-      listen("voice-audio-level", (payload) => {
+      hear("voice-audio-level", (payload) => {
         setAudioLevel(payload.rms);
       }),
     );
 
     // voice-session-ended: child exited, cleanly or not.
     unlistenersRef.current.push(
-      listen("voice-session-ended", (payload) => {
+      hear("voice-session-ended", (payload) => {
         const incomingId = payload?.session_id ?? null;
         // A mismatched session_id belongs to a previous child; drop it.
         if (incomingId !== null && activeSessionIdRef.current !== null && incomingId !== activeSessionIdRef.current) {
@@ -317,14 +346,17 @@ export function useVoiceSession(): VoiceSessionAPI {
   // ── startSession ─────────────────────────────────────────────────────────
 
   const startSession = useCallback(async (): Promise<string | null> => {
+    const begunFor = viewerRestarts();
     try {
       setConnecting(true);
       dispatch({ type: "SET_VOICE_STATE", payload: "idle" });
       // Resumes the chat view's session (history, Goose session, agent mid-thought); `null` starts fresh
       // and the child returns the id it used.
       const sessionId = await invoke("start_voice_session", {
-        sessionId: appSessionIdRef.current,
+        // Just after a change of viewer, the app still names the last one's.
+        sessionId: leaving ? null : appSessionIdRef.current,
       });
+      if (viewerRestarts() !== begunFor) return null;
       activeSessionIdRef.current = sessionId ?? null;
       // Optimistic; voice-ready confirms it once models load.
       if (sessionId) {
@@ -332,6 +364,7 @@ export function useVoiceSession(): VoiceSessionAPI {
       }
       return sessionId ?? null;
     } catch (err) {
+      if (viewerRestarts() !== begunFor) return null;
       setConnecting(false);
       const msg = err instanceof Error ? err.message : String(err);
       flashError(msg);

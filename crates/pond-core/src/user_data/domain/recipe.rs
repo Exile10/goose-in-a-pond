@@ -42,3 +42,10 @@ pub struct AgentRecipe {
     #[serde(default)]
     pub template: Option<String>,
 }
+
+impl AgentRecipe {
+    /// Whether `member` saved it. One nobody owns is the household's, so it is no member's own.
+    pub fn belongs_to(&self, member: Option<&str>) -> bool {
+        member.is_some() && self.owner_profile_id.as_deref() == member
+    }
+}

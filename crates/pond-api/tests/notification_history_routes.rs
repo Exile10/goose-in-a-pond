@@ -236,7 +236,7 @@ async fn a_household_notice_is_listed_once_under_its_own_id_with_its_payload() {
             "title": "The Pond is running out of space",
             "body": "Only 1 GB is free.",
             "timestamp": "2026-10-28T07:00:00Z",
-            "data": {"open": "models", "kind": "disk_low"},
+            "data": {"open": "models", "kind": "disk_low", "audience": "household"},
             "read": false,
         }),
         "under the household id, never a phone's own copy's id"

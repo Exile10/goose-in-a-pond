@@ -1,6 +1,6 @@
 // What picture a notification carries: what it is about, else where it opens, else its category's.
-import { describe, expect, it } from "vitest";
-import { noticeIcon } from "./notifications";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { groupNotifications, noticeIcon, type Notification } from "./notifications";
 
 describe("noticeIcon", () => {
   it("shows what a notice is about when the Pond names its kind", () => {
@@ -18,5 +18,30 @@ describe("noticeIcon", () => {
     expect(noticeIcon({ category: "alert" })).toBe("alert");
     expect(noticeIcon({ open: "nowhere", category: "action_required" })).toBe("request");
     expect(noticeIcon({ category: "schedule" })).toBe("schedule");
+  });
+});
+
+describe("groupNotifications", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("groups by the reader's own day, not UTC's", () => {
+    vi.stubEnv("TZ", "Africa/Nairobi");
+    const at = (id: string, timestamp: string): Notification => ({
+      id,
+      source: "notice",
+      category: "info",
+      title: id,
+      body: "",
+      timestamp,
+      read: false,
+    });
+    const groups = groupNotifications(
+      [at("two in the morning", "2026-12-23T23:08:00Z"), at("last evening", "2026-12-23T18:00:00Z")],
+      new Date("2026-12-24T05:00:00Z"),
+    );
+    expect(groups.map((g) => [g.label, g.items.map((n) => n.id)])).toEqual([
+      ["Today", ["two in the morning"]],
+      ["Yesterday", ["last evening"]],
+    ]);
   });
 });

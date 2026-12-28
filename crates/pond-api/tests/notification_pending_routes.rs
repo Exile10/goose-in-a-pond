@@ -199,7 +199,7 @@ async fn each_phone_fetches_and_acknowledges_only_its_own_copy() {
             "title": "Schedule: water the plants",
             "body": "Done",
             "timestamp": "2026-10-20T07:00:00Z",
-            "data": null,
+            "data": {"audience": "household"},
         }]}),
         "a phone's pending list is its own copy, in the stream's shape"
     );

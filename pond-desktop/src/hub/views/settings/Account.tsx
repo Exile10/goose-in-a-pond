@@ -4,7 +4,11 @@ import { Card, Row } from "./controls";
 import { HubIco } from "../../primitives/HubIco";
 import { api } from "../../../api/PondApiClient";
 import { openExternal } from "../../../api/followSignIn";
+import { MemberPicture, MemberPictureButtons } from "../../../household/MemberPicture";
+import { useMainMember } from "../../../household/memberPictures";
 import { useAppDispatch } from "../../../state/useAppContext";
+import { forThisViewer, keptLine, useViewer, viewerTurn } from "../../../hooks/useViewer";
+import i18n from "../../../i18n";
 import type { Settings } from "../../../api/types";
 import type { Device } from "../../../api/types";
 
@@ -177,8 +181,14 @@ interface AccountDetailProps {
 const ISSUES_URL = "https://github.com/jarida-io/goose-in-a-pond/issues";
 
 export function AccountDetail({ go }: AccountDetailProps) {
+  const { viewer, turn } = useViewer();
   const dispatch = useAppDispatch();
+  const { member: mainMember, reload: reloadMember } = useMainMember();
+  // A visitor is not the main member: neither their face nor the means to change it.
+  const member = viewer && !viewer.visitor ? mainMember : null;
   const [settings, setSettings] = useState<Partial<Settings>>({});
+  /** The viewer's `turn` they were read in. Until it is this one, a blank name may be one held back. */
+  const [readIn, setReadIn] = useState<number | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
   const [loading, setLoading] = useState(true);
   const [signingOut, setSigningOut] = useState(false);
@@ -195,12 +205,14 @@ export function AccountDetail({ go }: AccountDetailProps) {
 
   const loadData = useCallback(async () => {
     setLoading(true);
+    const asked = viewerTurn();
     try {
-      const [s, devs] = await Promise.all([
+      const [s, devs] = await forThisViewer(Promise.all([
         api.getSettings(),
         api.listDevices(),
-      ]);
+      ]));
       setSettings(s);
+      setReadIn(asked);
       setDevices(devs);
     } catch (e) {
       console.warn("[AccountDetail] API offline — using defaults:", e);
@@ -215,10 +227,11 @@ export function AccountDetail({ go }: AccountDetailProps) {
 
   useEffect(() => {
     loadData();
-    return () => {
-      if (flashTimer.current) clearTimeout(flashTimer.current);
-    };
-  }, [loadData]);
+  }, [loadData, turn]);
+
+  useEffect(() => () => {
+    if (flashTimer.current) clearTimeout(flashTimer.current);
+  }, []);
 
   async function saveSetting(field: keyof Settings, value: string) {
     try {
@@ -257,8 +270,13 @@ export function AccountDetail({ go }: AccountDetailProps) {
   }
 
   const userName = settings.user_name ?? "";
+  const unread = readIn === turn ? null : i18n.t(loading ? "viewer.checking" : "viewer.notSure");
+  const nameKept = userName ? null : (unread ?? keptLine(viewer));
   const homeName = settings.home_name ?? settings.weather_location_name ?? "Goose Pond";
   const timezone = settings.timezone ?? "UTC";
+  // Neither is kept from anyone, so once read it stays open to change while all is read again.
+  const homeUnread = settings.home_name === undefined ? unread : null;
+  const zoneUnread = settings.timezone === undefined ? unread : null;
 
   const roomSet = new Set(
     devices
@@ -281,67 +299,80 @@ export function AccountDetail({ go }: AccountDetailProps) {
       {/* Profile hero */}
       <div className="acct-hero">
         <span className="acct-hero__avatar" aria-label={`Avatar for ${userName || "user"}`}>
-          {loading ? "…" : initials}
+          <MemberPicture member={member}>{loading ? "…" : initials}</MemberPicture>
         </span>
         <div>
           <div className="acct-hero__name" data-testid="acct-hero-name">
-            {loading ? "Loading..." : userName || "Unnamed"}
+            {loading || viewer === null ? "Loading..." : userName || nameKept || "Unnamed"}
           </div>
           <div className="acct-hero__home">
             {loading ? "" : `${homeName} · ${roomCount} ${roomCount === 1 ? "room" : "rooms"}`}
           </div>
         </div>
+        {member && <MemberPictureButtons member={member} onChanged={() => void reloadMember()} />}
         <span className="acct-hero__badge">On-device</span>
       </div>
 
       <Card title="Profile">
-        <EditableRow
-          label="Name"
-          value={userName}
-          onSave={(v) => saveSetting("user_name", v)}
-          placeholder="Your name"
-          testId="acct-name-input"
-        />
-        <EditableRow
-          label="Home name"
-          value={homeName}
-          onSave={(v) => saveSetting("home_name", v)}
-          placeholder="Goose Pond"
-          testId="acct-home-input"
-        />
+        {nameKept ? (
+          <Row label="Name" sub={nameKept} />
+        ) : (
+          <EditableRow
+            label="Name"
+            value={userName}
+            onSave={(v) => saveSetting("user_name", v)}
+            placeholder="Your name"
+            testId="acct-name-input"
+          />
+        )}
+        {homeUnread ? (
+          <Row label="Home name" sub={homeUnread} />
+        ) : (
+          <EditableRow
+            label="Home name"
+            value={homeName}
+            onSave={(v) => saveSetting("home_name", v)}
+            placeholder="Goose Pond"
+            testId="acct-home-input"
+          />
+        )}
         {/* Time zone — static select (no inline edit UX needed) */}
-        <div className="srow" style={{ alignItems: "center" }}>
-          <span className="srow__text">
-            <span className="srow__label">Time zone</span>
-            <span className="srow__sub">{timezone}</span>
-          </span>
-          <span className="srow__control">
-            <select
-              value={timezone}
-              onChange={(e) => void saveSetting("timezone", e.target.value)}
-              aria-label="Select time zone"
-              data-testid="acct-timezone-select"
-              style={{
-                height: 30,
-                border: "1px solid #e2e8f0",
-                borderRadius: 6,
-                padding: "0 28px 0 8px",
-                fontSize: 13,
-                background: "#fff",
-                color: "#1e293b",
-                appearance: "none",
-                backgroundImage: "url(\"data:image/svg+xml,%3Csvg width='10' height='6' viewBox='0 0 10 6' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%238A8A8A' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\")",
-                backgroundRepeat: "no-repeat",
-                backgroundPosition: "right 8px center",
-                cursor: "pointer",
-              }}
-            >
-              {TIMEZONES.map((tz) => (
-                <option key={tz} value={tz}>{tz}</option>
-              ))}
-            </select>
-          </span>
-        </div>
+        {zoneUnread ? (
+          <Row label="Time zone" sub={zoneUnread} />
+        ) : (
+          <div className="srow" style={{ alignItems: "center" }}>
+            <span className="srow__text">
+              <span className="srow__label">Time zone</span>
+              <span className="srow__sub">{timezone}</span>
+            </span>
+            <span className="srow__control">
+              <select
+                value={timezone}
+                onChange={(e) => void saveSetting("timezone", e.target.value)}
+                aria-label="Select time zone"
+                data-testid="acct-timezone-select"
+                style={{
+                  height: 30,
+                  border: "1px solid #e2e8f0",
+                  borderRadius: 6,
+                  padding: "0 28px 0 8px",
+                  fontSize: 13,
+                  background: "#fff",
+                  color: "#1e293b",
+                  appearance: "none",
+                  backgroundImage: "url(\"data:image/svg+xml,%3Csvg width='10' height='6' viewBox='0 0 10 6' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%238A8A8A' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\")",
+                  backgroundRepeat: "no-repeat",
+                  backgroundPosition: "right 8px center",
+                  cursor: "pointer",
+                }}
+              >
+                {TIMEZONES.map((tz) => (
+                  <option key={tz} value={tz}>{tz}</option>
+                ))}
+              </select>
+            </span>
+          </div>
+        )}
       </Card>
 
       <Card title="About">

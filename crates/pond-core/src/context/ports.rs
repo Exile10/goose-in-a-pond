@@ -20,6 +20,11 @@ pub trait ContextRepository: Send + Sync {
     /// Every source this scope may see.
     async fn list_sources(&self, scope: &ProfileScope) -> Result<Vec<ContextSource>>;
 
+    /// The sources a sensor or camera event is offered to: everybody's, whoever is speaking, except
+    /// that a guest's camera and sensor sources are fed nothing. What those see is the home's
+    /// ([`SourceKind::shows_the_home`]), and no read shows it to a guest either.
+    async fn sources_to_feed(&self) -> Result<Vec<ContextSource>>;
+
     /// Disconnect a source and delete its items, returning the count so callers can report it.
     async fn disconnect_source(&self, id: &str, scope: &ProfileScope) -> Result<u64>;
 

@@ -1,13 +1,15 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
 import { Schedules } from "./Schedules";
 import { api } from "../api/PondApiClient";
-import type { Schedule } from "../api/types";
+import { __resetViewerForTests } from "../hooks/useViewer";
+import type { DeviceSelf, HouseholdProfile, Schedule } from "../api/types";
 
 // ── Mock PondApiClient ────────────────────────────────────────────────────────
 
 vi.mock("../api/PondApiClient", () => ({
   api: {
+    deviceSelf: vi.fn(),
     listSchedules: vi.fn(),
     createSchedule: vi.fn(),
     updateSchedule: vi.fn(),
@@ -16,6 +18,7 @@ vi.mock("../api/PondApiClient", () => ({
     resumeSchedule: vi.fn(),
     runScheduleNow: vi.fn(),
     getScheduleRuns: vi.fn(),
+    listProfiles: vi.fn(),
   },
 }));
 
@@ -62,7 +65,10 @@ function renderSchedules() {
 }
 
 beforeEach(() => {
+  __resetViewerForTests();
   vi.resetAllMocks();
+  vi.mocked(api.listProfiles).mockResolvedValue({ profiles: [] });
+  vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: "owner" });
   app.state = { serverOnline: true, sessionToken: "test-token" };
   app.dispatch = vi.fn();
 });
@@ -74,6 +80,64 @@ afterEach(() => {
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 describe("Schedules section", () => {
+  it("says who made a schedule, and nothing for the household's own", async () => {
+    vi.mocked(api.listProfiles).mockResolvedValue({
+      profiles: [
+        { id: "jerry", display_name: "Jerry" },
+        { id: "liz", display_name: "Liz" },
+      ] as HouseholdProfile[],
+    });
+    vi.mocked(api.listSchedules).mockResolvedValue([
+      { ...activeSchedule, made_by: "liz" },
+      { ...pausedSchedule, made_by: null },
+    ]);
+
+    renderSchedules();
+
+    expect(await screen.findByText("Made by Liz")).toBeTruthy();
+    expect(screen.getAllByText(/^Made by/)).toHaveLength(1);
+  });
+
+  describe("on a visitor's browser", () => {
+    const NOT_SHOWN = "Not shown on this device";
+    const kept: Schedule = { ...activeSchedule, prompt: "", kind: { type: "agent_prompt", prompt: "" }, made_by: null };
+
+    it("says what a schedule asks is not shown, on its card and in its form", async () => {
+      vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: null, role: null });
+      vi.mocked(api.listSchedules).mockResolvedValue([kept]);
+      renderSchedules();
+
+      expect(await screen.findByText("Morning Briefing")).toBeTruthy();
+      expect(screen.getAllByText(NOT_SHOWN)).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", { name: "Edit schedule" }));
+      expect(screen.getAllByText(NOT_SHOWN)).toHaveLength(2);
+      expect(screen.queryByLabelText("Schedule prompt")).toBeNull();
+    });
+
+    it("keeps nothing back of what the guest made themselves", async () => {
+      vi.mocked(api.deviceSelf).mockResolvedValue({ device_id: "d1", profile: { id: "sam", display_name: "Sam" }, role: "guest" });
+      vi.mocked(api.listSchedules).mockResolvedValue([
+        { ...pausedSchedule, made_by: "sam" },
+        { ...activeSchedule, prompt: "", kind: { type: "routine", actions: [{ type: "device_power" }] }, made_by: "sam" },
+        { ...kept, id: "hers", name: "Bins" },
+      ]);
+      renderSchedules();
+
+      expect(await screen.findByText("Summarize the day")).toBeTruthy();
+      expect(screen.getAllByText(NOT_SHOWN)).toHaveLength(1);
+    });
+
+    it("is not what a member with a schedule that asks nothing is on", async () => {
+      vi.mocked(api.listSchedules).mockResolvedValue([
+        { ...activeSchedule, prompt: "", kind: { type: "webhook", webhook_url: "http://nas.local/run" }, made_by: null },
+      ]);
+      renderSchedules();
+
+      expect(await screen.findByText("Morning Briefing")).toBeTruthy();
+      expect(screen.queryByText(NOT_SHOWN)).toBeNull();
+    });
+  });
+
   it("renders list of schedules from API", async () => {
     vi.mocked(api.listSchedules).mockResolvedValue([activeSchedule, pausedSchedule]);
 
@@ -103,7 +167,7 @@ describe("Schedules section", () => {
     renderSchedules();
 
     await waitFor(() => {
-      expect(screen.getByText(/network error/i)).toBeTruthy();
+      expect(screen.getByText(/^Could not reach the server/)).toBeTruthy();
     });
   });
 
@@ -353,6 +417,53 @@ describe("Schedules edit", () => {
   });
 });
 
+describe("a slow save of a schedule", () => {
+  const field = (label: string) => screen.queryByLabelText<HTMLInputElement>(label);
+  const press = (name: string | RegExp) => fireEvent.click(screen.getAllByRole("button", { name })[0]);
+  let end: (saved: Schedule) => void = () => {};
+  const slow = () => new Promise<Schedule>((resolve) => { end = resolve; });
+
+  it("leaves a newer form open once an update ends", async () => {
+    vi.mocked(api.listSchedules).mockResolvedValue([activeSchedule]);
+    vi.mocked(api.updateSchedule).mockReturnValue(slow());
+    renderSchedules();
+    fireEvent.click(await screen.findByRole("button", { name: "Edit schedule" }));
+    fireEvent.change(field("Schedule name")!, { target: { value: "Dawn" } });
+    press("Update Schedule");
+    press("Cancel");
+    press(/New Schedule/);
+    fireEvent.change(field("Schedule name")!, { target: { value: "Rubbish" } });
+    await act(async () => end(activeSchedule));
+    expect(field("Schedule name")?.value).toBe("Rubbish");
+  });
+
+  it("leaves a newer form as it is once a create ends, and clears one that was only closed", async () => {
+    vi.mocked(api.listSchedules).mockResolvedValue([]);
+    vi.mocked(api.createSchedule).mockImplementation(slow);
+    renderSchedules();
+    await act(async () => {});
+    const fill = (name: string) => {
+      fireEvent.change(field("Schedule name")!, { target: { value: name } });
+      fireEvent.change(field("Schedule prompt")!, { target: { value: "Bins" } });
+    };
+    press(/New Schedule/);
+    fill("Dawn");
+    press("Create Schedule");
+    press("Cancel");
+    press(/New Schedule/);
+    fill("Rubbish");
+    await act(async () => end(activeSchedule));
+    expect(field("Schedule name")?.value).toBe("Rubbish");
+    expect(field("Schedule prompt")?.value).toBe("Bins");
+
+    press("Create Schedule");
+    press("Cancel");
+    await act(async () => end(activeSchedule));
+    press(/New Schedule/);
+    expect(field("Schedule name")?.value).toBe("");
+  });
+});
+
 describe("Schedules create", () => {
   it("a dated one-off is created pinned to its date and year", async () => {
     vi.mocked(api.listSchedules).mockResolvedValue([]);
@@ -448,5 +559,81 @@ describe("Schedules run history", () => {
     fireEvent.click(screen.getByText("Try again"));
     expect(await screen.findByText("No runs yet.")).toBeTruthy();
     expect(api.getScheduleRuns).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("a schedule a notice asked for", () => {
+  const many: Schedule[] = Array.from({ length: 12 }, (_, i) => ({ ...activeSchedule, id: `s${i}`, name: `Schedule ${i}` }));
+  const runs = Array.from({ length: 8 }, (_, i) => ({
+    id: `r${i}`,
+    schedule_id: "s11",
+    status: "completed" as const,
+    started_at: "2026-12-20T07:00:00Z",
+    finished_at: "2026-12-20T07:00:05Z",
+    duration_ms: 5000,
+    result: `Result ${i}`,
+    error: null,
+  }));
+
+  it("opens its history at the run, past the first page and in the list view", async () => {
+    localStorage.setItem("schedules-view", "calendar");
+    vi.mocked(api.listSchedules).mockResolvedValue(many);
+    vi.mocked(api.getScheduleRuns).mockResolvedValue(runs as never);
+    app.state = { ...app.state, requestedPlace: { kind: "schedule", scheduleId: "s11", runId: "r7" } };
+    renderSchedules();
+
+    const card = await screen.findByRole("group", { name: "Schedule 11" });
+    await waitFor(() => expect(document.activeElement).toBe(card));
+    await waitFor(() => expect(card.querySelector(".is-expanded")?.textContent).toContain("Result 7"));
+    // The latest five and the named one, not everything read to find it.
+    expect(card.querySelectorAll(".sched-run-row")).toHaveLength(6);
+    expect(app.dispatch).toHaveBeenCalledWith({ type: "TAKE_PLACE_REQUEST" });
+    // Asked for by a notice, so not the person's own choice of view.
+    expect(localStorage.getItem("schedules-view")).toBe("calendar");
+    localStorage.removeItem("schedules-view");
+  });
+
+  it("goes to its card when the pond says who is looking only after the list", async () => {
+    let answer: (self: DeviceSelf) => void = () => {};
+    vi.mocked(api.deviceSelf).mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    vi.mocked(api.listSchedules).mockResolvedValue(many);
+    vi.mocked(api.getScheduleRuns).mockResolvedValue(runs as never);
+    app.state = { ...app.state, requestedPlace: { kind: "schedule", scheduleId: "s11", runId: "r7" } };
+    renderSchedules();
+    await act(async () => {});
+    expect(screen.queryByRole("group", { name: "Schedule 11" })).toBeNull();
+
+    await act(async () => answer({ device_id: "d1", profile: null, role: "owner" }));
+    expect(document.activeElement).toBe(screen.getByRole("group", { name: "Schedule 11" }));
+  });
+
+  it("says so when it is no longer there", async () => {
+    vi.mocked(api.listSchedules).mockResolvedValue([activeSchedule]);
+    vi.mocked(api.getScheduleRuns).mockResolvedValue([]);
+    app.state = { ...app.state, requestedPlace: { kind: "schedule", scheduleId: "gone", runId: null } };
+    renderSchedules();
+    expect(await screen.findByText("That schedule is no longer on the Pond.")).toBeTruthy();
+  });
+
+  it("shows the run itself when only its one-off schedule is gone", async () => {
+    vi.mocked(api.listSchedules).mockResolvedValue([]);
+    vi.mocked(api.getScheduleRuns).mockResolvedValue(runs as never);
+    app.state = { ...app.state, requestedPlace: { kind: "schedule", scheduleId: "once", runId: "r7" } };
+    renderSchedules();
+    const kept = await screen.findByRole("group", { name: "The run the notice was about" });
+    expect(kept.querySelector(".is-expanded")?.textContent).toContain("Result 7");
+    expect(kept.querySelectorAll(".sched-run-row")).toHaveLength(1);
+    expect(screen.getByRole("status").textContent).toContain("This is the run the notice was about");
+  });
+
+  it("says why when the run of a gone schedule could not be read, and tries again", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(api.listSchedules).mockResolvedValue([]);
+    vi.mocked(api.getScheduleRuns).mockRejectedValueOnce(new Error("timed out")).mockResolvedValueOnce(runs as never);
+    app.state = { ...app.state, requestedPlace: { kind: "schedule", scheduleId: "once", runId: "r7" } };
+    renderSchedules();
+    expect((await screen.findByRole("alert")).textContent).toContain("timed out");
+    fireEvent.click(screen.getByText("Try again"));
+    expect(await screen.findByRole("group", { name: "The run the notice was about" })).toBeTruthy();
   });
 });

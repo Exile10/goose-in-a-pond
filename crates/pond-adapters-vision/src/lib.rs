@@ -3,15 +3,20 @@
 
 pub mod annotate;
 mod capture;
+mod close_up;
 mod discovery;
+mod doorstep_ear;
 mod ffmpeg_source;
 mod gst;
 mod jpeg_decode;
 mod jpeg_stream;
 mod live_feed;
 mod motion;
+mod outage;
+mod parcel;
 mod pipeline;
 mod process;
+mod scene;
 mod snapshot;
 mod supervisor;
 mod tracker;
@@ -22,6 +27,7 @@ pub use annotate::{
 };
 pub use capture::{open_capture, OpenFuture, OpenedSource, FIRST_FRAME_TIMEOUT};
 pub use discovery::{default_camera_source, detect_v4l2_cameras, DiscoveredCamera};
+pub use doorstep_ear::{ear_status, DetectorFactory, DoorstepEar, EarParts, EarStatus};
 pub use ffmpeg_source::{CaptureConfig, FfmpegFrameSource};
 pub use live_feed::{
     CapturePath, LiveCameraRegistry, SourceKind, SupervisorStatus, VisionBusConfig, VisionState,
@@ -31,7 +37,7 @@ pub use motion::{min_reference_age, MotionConfig, MotionDetector, MOTION_SPAN};
 pub use pipeline::{run_vision_pipeline, VisionPipelineConfig};
 pub use snapshot::{frame_to_jpeg_bytes, write_snapshot, write_snapshot_jpeg, SnapshotConfig};
 pub use supervisor::{
-    capture_change, desired_capture, redact_source, CameraDiscovery, CaptureChange, CaptureSpec,
-    DesiredCapture, SourceOpener, SupervisorTiming, VisionSupervisor, RECONNECT_BACKOFF_MAX,
-    RECONNECT_BACKOFF_MIN, SETTINGS_POLL_INTERVAL,
+    capture_change, desired_capture, hides_a_login, redact_source, CameraDiscovery, CaptureChange,
+    CaptureSpec, DesiredCapture, SourceOpener, SupervisorTiming, VisionSupervisor,
+    RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN, SETTINGS_POLL_INTERVAL,
 };

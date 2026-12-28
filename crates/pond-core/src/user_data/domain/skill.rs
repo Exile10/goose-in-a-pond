@@ -48,7 +48,18 @@ impl UserSkill {
     /// Max description bytes; small because every active skill's description is in every prompt.
     pub const MAX_DESCRIPTION_LEN: usize = 280;
 
+    /// Why this skill can't be stored. One without content is refused: the model would load nothing,
+    /// and a skill read by a visitor has its content blanked, which saved back would lose it.
     pub fn validate(&self) -> Result<(), String> {
+        if self.content.trim().is_empty() {
+            return Err("Skill content must not be empty".to_string());
+        }
+        self.validate_change()
+    }
+
+    /// As [`Self::validate`], for a change that leaves the content alone: a skill stored without any
+    /// can still be renamed or switched off.
+    pub fn validate_change(&self) -> Result<(), String> {
         validate_skill_name(&self.name)?;
         if self.description.len() > Self::MAX_DESCRIPTION_LEN {
             return Err(format!(
@@ -89,6 +100,25 @@ mod tests {
     #[test]
     fn a_multiline_name_is_rejected() {
         assert!(validate_skill_name("Task\nReminder").is_err());
+    }
+
+    #[test]
+    fn a_skill_without_content_is_rejected() {
+        let mut skill = UserSkill {
+            id: "s".into(),
+            name: "Bedtime".into(),
+            description: "Winding down".into(),
+            icon: "moon".into(),
+            content: "Dim the lights".into(),
+            active: true,
+            created_at: String::new(),
+        };
+        assert!(skill.validate().is_ok());
+        for blank in ["", " \n\t"] {
+            skill.content = blank.into();
+            assert!(skill.validate().is_err(), "{blank:?}");
+            assert!(skill.validate_change().is_ok(), "{blank:?}");
+        }
     }
 
     #[test]

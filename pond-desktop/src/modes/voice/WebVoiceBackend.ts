@@ -2,6 +2,7 @@
 
 import { waitingLabel } from "./waitingFrame";
 import { api } from "../../api/PondApiClient";
+import { NOT_HERE } from "../../state/chatRunStore";
 import { containsTrigger, normalizeTranscript } from "./wakePhrase";
 import type {
   VoiceBackend, VoiceState, PipelineOpts, ResponseMeta, ToolCallData,
@@ -63,7 +64,7 @@ export class WebVoiceBackend implements VoiceBackend {
   onToolCall: ((data: ToolCallData) => void) | null = null;
   onError: ((msg: string) => void) | null = null;
   onWaiting: ((message: string | null) => void) | null = null;
-  onSessionId: ((id: string) => void) | null = null;
+  onSessionId: ((id: string | null) => void) | null = null;
   onResponseMeta: ((meta: ResponseMeta) => void) | null = null;
   onWakeDetected: ((wav: Blob) => void) | null = null;
   onWakeInterrupt: (() => void) | null = null;
@@ -71,6 +72,7 @@ export class WebVoiceBackend implements VoiceBackend {
 
   private serverUrl: string;
   private cancelled = false;
+  private destroyed = false;
   private pipelineActive = false;
   private abortController: AbortController | null = null;
   private ttsSource: AudioBufferSourceNode | null = null;
@@ -287,6 +289,7 @@ export class WebVoiceBackend implements VoiceBackend {
   }
 
   startWakeListener(word: string, variants: string[]): void {
+    if (this.destroyed) return;
     this._wakeWord = word;
     this._wakeNorm = [word.toLowerCase().trim(), ...variants.map((v) => v.toLowerCase().trim()).filter(Boolean)];
     this.stopWakeInternal();
@@ -309,6 +312,20 @@ export class WebVoiceBackend implements VoiceBackend {
   playPing(): void { playPingTone(); }
 
   destroy(): void {
+    this.destroyed = true;
+    // What is still being read belongs to a screen that is gone.
+    this.onAudioLevel = null;
+    this.onStateChange = null;
+    this.onTranscript = null;
+    this.onAgentToken = null;
+    this.onToolCall = null;
+    this.onError = null;
+    this.onWaiting = null;
+    this.onSessionId = null;
+    this.onResponseMeta = null;
+    this.onWakeDetected = null;
+    this.onWakeInterrupt = null;
+    this.onDismissed = null;
     this.cancelPipeline();
     this.stopWakeInternal();
     this.closeMic();
@@ -471,6 +488,12 @@ export class WebVoiceBackend implements VoiceBackend {
       return [freshRes, firedAt, firedAt, false];
     })();
 
+    if (res.status === 404 && opts.sessionId) {
+      // Kept, every turn after this one would be refused the same way.
+      console.warn("The pond has no such conversation for this screen; the next turn starts afresh");
+      this.onSessionId?.(null);
+      throw new Error(NOT_HERE);
+    }
     if (!res.ok || !res.body) throw new Error(`Chat failed: ${res.status} ${res.statusText}`);
 
     const reader = res.body.getReader();

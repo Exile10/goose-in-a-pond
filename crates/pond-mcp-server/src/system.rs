@@ -1,12 +1,16 @@
 //! System MCP server: the household's profile and home, time, system info, notifications, shell
-//! and file I/O. Its one dependency is the settings, for the profile; see [`init_system_deps`].
+//! and file I/O. It depends on the settings and the members, for the profile; see
+//! [`init_system_deps`].
 
+use pond_core::prompts::ProfileContext;
+use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
+use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::ports::settings::SettingsRepository;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
         CallToolResult, ContentBlock, ErrorCode, ErrorData, Implementation, InitializeResult,
-        ProtocolVersion, ServerCapabilities, ServerConfig,
+        ProtocolVersion, RequestMetaObject, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     tool, tool_handler, tool_router, RoleServer, ServerHandler,
@@ -64,6 +68,8 @@ pub struct SystemMcpServer {
     tool_router: ToolRouter<Self>,
     /// The household's settings, for `get_user_profile`. `None` where no binary installed them.
     settings_repo: Option<Arc<dyn SettingsRepository + Send + Sync>>,
+    /// The members, to name whichever of them is asking.
+    members: Option<Arc<dyn ProfileRepository + Send + Sync>>,
 }
 
 #[tool_router]
@@ -77,13 +83,18 @@ impl SystemMcpServer {
         Self {
             tool_router: Self::tool_router(),
             settings_repo: None,
+            members: None,
         }
     }
 
-    /// A server that can answer `get_user_profile` from these settings.
-    pub fn with_settings(settings_repo: Arc<dyn SettingsRepository + Send + Sync>) -> Self {
+    /// A server that can answer `get_user_profile` from these settings and members.
+    pub fn with_household(
+        settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
+        members: Arc<dyn ProfileRepository + Send + Sync>,
+    ) -> Self {
         Self {
             settings_repo: Some(settings_repo),
+            members: Some(members),
             ..Self::new()
         }
     }
@@ -94,7 +105,7 @@ impl SystemMcpServer {
     )]
     async fn get_user_profile(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         // Here, not in giap-device: system is a core group, loaded in every conversation, and
         // "where is home?" or "what is my name?" is no question about smart-home devices.
@@ -112,27 +123,14 @@ impl SystemMcpServer {
                 None,
             )
         })?;
-        // The location service falls back to the time zone, so this is usually a place.
-        let resolved = pond_core::user_data::services::location::resolve(&settings);
-        let location = resolved.describe().unwrap_or("unknown").to_string();
-        let source_note = match settings.weather_location_source.as_str() {
-            "device" => "phone's location (verified, not guessed)",
-            "manual" => "pinned coordinates (verified, not guessed)",
-            "lookup" => "configured place name",
-            _ => match resolved.origin {
-                pond_core::user_data::services::location::Origin::Configured => {
-                    "configured place name"
-                }
-                pond_core::user_data::services::location::Origin::Timezone => {
-                    "inferred from timezone"
-                }
-                pond_core::user_data::services::location::Origin::Unknown => "unknown",
-            },
-        };
-        let text = format!(
-            "User: {}\nAssistant name: {}\nTimezone: {}\nHome (where the Pond is): {}\nHome location source: {}",
-            settings.user_name, settings.assistant_name, settings.timezone, location, source_note,
-        );
+        let user = who_is_asking(
+            &settings.user_name,
+            &ctx.meta,
+            None,
+            self.members.as_deref(),
+        )
+        .await;
+        let text = profile_text(&settings, &user);
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
@@ -362,18 +360,92 @@ fn time_now(now: chrono::DateTime<chrono::Utc>, zone: Option<&str>) -> (String, 
 
 use tokio::io::DuplexStream;
 
-static SYSTEM_DEPS: OnceLock<Arc<dyn SettingsRepository + Send + Sync>> = OnceLock::new();
+static SYSTEM_DEPS: OnceLock<SystemDeps> = OnceLock::new();
 
-/// Give the system server the household's settings, for `get_user_profile`. Call once at startup.
-pub fn init_system_deps(settings_repo: Arc<dyn SettingsRepository + Send + Sync>) {
-    let _ = SYSTEM_DEPS.set(settings_repo);
+struct SystemDeps {
+    settings: Arc<dyn SettingsRepository + Send + Sync>,
+    members: Arc<dyn ProfileRepository + Send + Sync>,
+}
+
+/// Who a visitor's turn is told is asking, when nobody here is linked to their phone.
+const A_VISITOR: &str = "not known (a guest, or a phone linked to nobody here)";
+/// Who a locked phone's turn is told is asking, the main member's own phone too: nothing says who
+/// holds it.
+const A_LOCKED_PHONE: &str = "not known (the phone that asked is locked)";
+/// A turn of one member's whose name cannot be read.
+const A_MEMBER_UNREAD: &str = "not known (their profile could not be read)";
+
+/// The name of whoever is asking. The settings hold the main member's name and nobody else's, so
+/// it is the answer only for a turn no phone sent: a voice in the room, or a run with nobody
+/// present. `turns` as in [`turn_scope`](crate::session_meta::turn_scope).
+async fn who_is_asking(
+    main_member: &str,
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+    members: Option<&(dyn ProfileRepository + Send + Sync)>,
+) -> String {
+    if crate::session_meta::turn_is_from_a_locked_phone(meta, turns.clone()) {
+        return A_LOCKED_PHONE.to_string();
+    }
+    let Some(asking) = crate::session_meta::turn_member(meta, turns.clone()) else {
+        return match crate::session_meta::turn_is_a_visitors(meta, turns) {
+            true => A_VISITOR.to_string(),
+            false => main_member.to_string(),
+        };
+    };
+    let found = match members {
+        Some(members) => members.get(&asking).await,
+        None => Err(anyhow::anyhow!("no member store is installed")),
+    };
+    // Named as the turn's own context names them, so the two never disagree.
+    let name = match found {
+        Ok(found) => found.and_then(|member| {
+            ProfileContext::of_member(&member.display_name, &member.preferences, Vec::new())
+                .speaker_name
+        }),
+        Err(e) => {
+            tracing::warn!(error = %e, member = %asking, "could not read who is asking");
+            None
+        }
+    };
+    name.unwrap_or_else(|| A_MEMBER_UNREAD.to_string())
+}
+
+/// The profile as the model reads it; `user` is who is asking.
+fn profile_text(settings: &pond_core::user_data::domain::settings::Settings, user: &str) -> String {
+    // The location service falls back to the time zone, so this is usually a place.
+    let resolved = pond_core::user_data::services::location::resolve(settings);
+    let location = resolved.describe().unwrap_or("unknown").to_string();
+    let source_note = match settings.weather_location_source.as_str() {
+        "device" => "phone's location (verified, not guessed)",
+        "manual" => "pinned coordinates (verified, not guessed)",
+        "lookup" => "configured place name",
+        _ => match resolved.origin {
+            pond_core::user_data::services::location::Origin::Configured => "configured place name",
+            pond_core::user_data::services::location::Origin::Timezone => "inferred from timezone",
+            pond_core::user_data::services::location::Origin::Unknown => "unknown",
+        },
+    };
+    format!(
+        "User: {}\nAssistant name: {}\nTimezone: {}\nHome (where the Pond is): {}\nHome location source: {}",
+        user, settings.assistant_name, settings.timezone, location, source_note,
+    )
+}
+
+/// Give the system server the household's settings and members, for `get_user_profile`. Call once
+/// at startup.
+pub fn init_system_deps(
+    settings: Arc<dyn SettingsRepository + Send + Sync>,
+    members: Arc<dyn ProfileRepository + Send + Sync>,
+) {
+    let _ = SYSTEM_DEPS.set(SystemDeps { settings, members });
 }
 
 /// Spawn function compatible with Goose's `SpawnServerFn` type. Without [`init_system_deps`] the
 /// server still starts, and only `get_user_profile` says the profile is not available.
 pub fn spawn_system_server(reader: DuplexStream, writer: DuplexStream) {
     let server = match SYSTEM_DEPS.get() {
-        Some(settings) => SystemMcpServer::with_settings(settings.clone()),
+        Some(deps) => SystemMcpServer::with_household(deps.settings.clone(), deps.members.clone()),
         None => {
             tracing::warn!(
                 "spawn_system_server called before init_system_deps; get_user_profile will not answer"
@@ -398,6 +470,67 @@ mod tests {
     #[test]
     fn server_default() {
         let _server = SystemMcpServer::default();
+    }
+
+    /// The pond told Otieno he was Jerry: the settings name the main member only.
+    #[tokio::test]
+    async fn whoever_is_asking_is_named_and_never_as_the_main_member() {
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        use pond_core::user_data::domain::profile::{CreateProfileRequest, ProfileScope};
+        use pond_core::user_data::mocks::mock_profile::MockProfileRepository;
+
+        let members = MockProfileRepository::new();
+        let otieno = members
+            .create(CreateProfileRequest {
+                display_name: "Otieno".into(),
+                avatar_emoji: String::new(),
+            })
+            .await
+            .unwrap()
+            .id;
+        let owner = |id: &str| ProfileScope::Owner(id.to_string());
+        for (scope, from_visitor, locked, named) in [
+            (owner(&otieno), false, false, "Otieno"),
+            // A guest with a profile, on their own phone.
+            (owner(&otieno), true, false, "Otieno"),
+            (owner("removed"), false, false, A_MEMBER_UNREAD),
+            (ProfileScope::Guest, true, false, A_VISITOR),
+            // A member's locked phone, whose turn is held as nobody's, and a guest's.
+            (ProfileScope::Guest, false, true, A_LOCKED_PHONE),
+            (ProfileScope::Guest, true, true, A_LOCKED_PHONE),
+            // A voice nobody recognises, and a run with nobody present.
+            (ProfileScope::Guest, false, false, "Jerry"),
+            (ProfileScope::Household, false, false, "Jerry"),
+        ] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn(
+                "s",
+                scope.clone(),
+                ["giap-system__get_user_profile"],
+            )
+            .with_visitor(from_visitor)
+            .with_device_locked(locked);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let meta = crate::session_meta::fakes::meta();
+            let user = who_is_asking("Jerry", &meta, Some(turns), Some(&members)).await;
+            assert_eq!(
+                user, named,
+                "{scope:?} visitor={from_visitor} locked={locked}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_profile_names_who_is_asking_and_where_home_is() {
+        let settings = pond_core::user_data::domain::settings::Settings {
+            user_name: "Jerry".into(),
+            timezone: "Africa/Nairobi".into(),
+            ..Default::default()
+        };
+        let text = profile_text(&settings, "Otieno");
+        assert!(text.starts_with("User: Otieno\n"), "{text}");
+        assert!(text.contains("Timezone: Africa/Nairobi"), "{text}");
+        assert!(!text.contains("Jerry"), "{text}");
     }
 
     #[test]

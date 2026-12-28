@@ -3,24 +3,117 @@
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use pond_audio_out::Announcer;
-use pond_core::mcp::ports::notification::{MemberDelivery, MemberNotifier, Notification};
+use pond_core::mcp::ports::notification::{
+    MemberDelivery, MemberNotifier, Notification, OpenScreen,
+};
 use pond_core::models::ports::agent::Agent;
 use pond_core::models::ports::voice_output::VoiceOutput;
 use pond_core::shared::domain::agent::AgentRequest;
 use pond_core::shared::domain::turn_failure::TurnFailure;
 use pond_core::user_data::domain::profile::ProfileScope;
 use pond_core::user_data::domain::schedule::{
-    routine_rejection, ActionsFailed, TaskKind, TriggerAction,
+    routine_cannot_run, ActionsFailed, TaskKind, TriggerAction, TriggerSource, TriggerSourceKind,
 };
+use pond_core::user_data::domain::session::{IdentificationSource, SessionIdentity};
 use pond_core::user_data::ports::device_control::DeviceControlPort;
 use pond_core::user_data::ports::device_registry::DeviceRegistry;
 use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::ports::schedule_execution::ScheduleExecutor;
+use pond_core::user_data::ports::scheduler::SchedulerPort;
 use pond_core::user_data::ports::session_storage::SessionStorage;
 use pond_core::user_data::ports::settings::SettingsRepository;
 use pond_core::user_data::services::identity_resolution;
+use pond_core::user_data::services::run_say::{held_to_a_guest, say_of, RunSay};
 use std::sync::Arc;
 use tokio::sync::{OnceCell, Semaphore};
+
+/// Makes a private reminder's conversation its member's, so nobody else reads it and its tools act
+/// for them. A failure is logged and the reminder still runs: it may be for someone's medicine.
+async fn keep_to_member(sessions: &dyn SessionStorage, session_id: &str, profile_id: &str) {
+    let theirs = SessionIdentity {
+        profile_id: Some(profile_id.to_string()),
+        source: IdentificationSource::Explicit,
+        confidence: None,
+    };
+    if let Err(error) = sessions.set_session_identity(session_id, &theirs).await {
+        tracing::warn!(%error, session_id, "could not record whose private reminder ran");
+    }
+}
+
+/// Puts older private reminders right as the pond starts. One whose member was deleted runs for
+/// nobody and nobody may remove it, so it goes; the runs of the others become their member's. If
+/// the members or schedules can't be read, nothing is touched.
+pub async fn settle_private_reminders(
+    scheduler: &dyn SchedulerPort,
+    profiles: &dyn ProfileRepository,
+    sessions: &dyn SessionStorage,
+) {
+    let (members, tasks) = match (profiles.list().await, scheduler.list_tasks().await) {
+        (Ok(members), Ok(tasks)) => (members, tasks),
+        (members, tasks) => {
+            tracing::warn!(
+                members = ?members.err(),
+                schedules = ?tasks.err(),
+                "could not check the private reminders"
+            );
+            return;
+        }
+    };
+    let mut kept: Vec<(String, &str)> = Vec::new();
+    for task in &tasks {
+        let Some(member) = task.kind.member() else {
+            continue;
+        };
+        if members.iter().any(|m| m.id == member) {
+            kept.push((format!("sched-{}-", task.id), member));
+            continue;
+        }
+        match scheduler.delete_task(&task.id).await {
+            Ok(()) => tracing::info!(
+                kind = "orphaned_reminder_removed",
+                schedule_id = %task.id,
+                "removed a private reminder whose member was deleted"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                schedule_id = %task.id,
+                "could not remove a private reminder whose member was deleted"
+            ),
+        }
+    }
+    if kept.is_empty() {
+        return;
+    }
+    let runs = match sessions.list_sessions().await {
+        Ok(runs) => runs,
+        Err(error) => {
+            tracing::warn!(%error, "could not read the conversations of private reminders");
+            return;
+        }
+    };
+    for run in runs.iter().filter(|run| run.profile_id.is_none()) {
+        if let Some((_, member)) = kept.iter().find(|(prefix, _)| run.id.starts_with(prefix)) {
+            keep_to_member(sessions, &run.id, member).await;
+        }
+    }
+}
+
+/// What a household schedule's run may read and do.
+#[derive(Clone)]
+struct RunReach {
+    scope: ProfileScope,
+    /// Held to a guest's: a guest made it, or nobody can say who did.
+    for_a_guest: bool,
+}
+
+impl RunReach {
+    fn a_guests() -> Self {
+        Self {
+            scope: ProfileScope::Guest,
+            for_a_guest: true,
+        }
+    }
+}
 
 // ── AgentScheduleExecutor ────────────────────────────────────────────────────
 
@@ -41,6 +134,8 @@ pub struct AgentScheduleExecutor {
     /// Counted each run: a household schedule has no owner, so its scope is a turn nobody
     /// identifies. Also names the member a reminder is for, when it is said aloud.
     profiles: Option<Arc<dyn ProfileRepository + Send + Sync>>,
+    /// Read each run for who made it, whose run may do no more than they may.
+    schedules: Option<Arc<dyn SchedulerPort>>,
     /// Read when a reminder fires: delivery is installed after the scheduler starts.
     member_notifier: fn() -> Option<Arc<dyn MemberNotifier>>,
 }
@@ -64,6 +159,7 @@ impl AgentScheduleExecutor {
             announcer: voice_output.map(Announcer::new),
             settings_repo,
             profiles: None,
+            schedules: None,
             member_notifier: || None,
         }
     }
@@ -71,6 +167,41 @@ impl AgentScheduleExecutor {
     pub fn with_profiles(mut self, profiles: Arc<dyn ProfileRepository + Send + Sync>) -> Self {
         self.profiles = Some(profiles);
         self
+    }
+
+    pub fn with_schedules(mut self, schedules: Arc<dyn SchedulerPort>) -> Self {
+        self.schedules = Some(schedules);
+        self
+    }
+
+    /// A household schedule has no owner: on a pond of two members a run must not read either's
+    /// memories. In a home of one nobody else is there to be told apart from, which would hand its
+    /// member's own things to a run a guest left behind.
+    async fn run_reach(&self, task_id: &str) -> RunReach {
+        let members = self.profiles.as_deref();
+        if let Some(schedules) = &self.schedules {
+            match schedules.list_tasks().await {
+                Ok(tasks) => match tasks.iter().find(|task| task.id == task_id) {
+                    Some(task) => {
+                        if let RunSay::Guests { .. } = say_of(task, members).await {
+                            return RunReach::a_guests();
+                        }
+                    }
+                    None => {
+                        tracing::warn!(task_id = %task_id, "[scheduler] this task was deleted before it ran; running it as nobody's");
+                        return RunReach::a_guests();
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, task_id = %task_id, "[scheduler] could not read who made this task; running it as nobody's");
+                    return RunReach::a_guests();
+                }
+            }
+        }
+        RunReach {
+            scope: identity_resolution::scope_without_evidence(members).await,
+            for_a_guest: false,
+        }
     }
 
     pub fn with_device_registry(mut self, registry: Arc<dyn DeviceRegistry + Send + Sync>) -> Self {
@@ -150,7 +281,9 @@ impl AgentScheduleExecutor {
     /// the Daily Brief's first call now and then spent itself planning, and the same prompt
     /// answered in full a few minutes later; failing the run left the household with no brief.
     async fn run_agent_prompt(&self, task_id: &str, prompt: &str) -> Result<String> {
-        match self.prompt_once(task_id, prompt, 1).await {
+        // Read once, so that both tries have one reach if the task is deleted between them.
+        let reach = self.run_reach(task_id).await;
+        match self.prompt_once(task_id, prompt, reach.clone(), 1).await {
             Err(e) if Self::worth_retrying(&e) => {
                 tracing::warn!(
                     kind = "schedule_retry",
@@ -158,7 +291,7 @@ impl AgentScheduleExecutor {
                     error = %e,
                     "[scheduler] task {task_id} ended without an answer; running it once more"
                 );
-                self.prompt_once(task_id, prompt, 2).await
+                self.prompt_once(task_id, prompt, reach, 2).await
             }
             outcome => outcome,
         }
@@ -202,7 +335,13 @@ impl AgentScheduleExecutor {
     }
 
     /// One attempt at a run, in its own session; `attempt` counts from 1.
-    async fn prompt_once(&self, task_id: &str, prompt: &str, attempt: u32) -> Result<String> {
+    async fn prompt_once(
+        &self,
+        task_id: &str,
+        prompt: &str,
+        reach: RunReach,
+        attempt: u32,
+    ) -> Result<String> {
         let session_id = self.run_session(task_id, attempt).await;
         let should_speak = self.may_speak(task_id).await;
 
@@ -214,10 +353,7 @@ impl AgentScheduleExecutor {
             audio: Vec::new(),
             voice_mode: should_speak,
             canvas_mode: false,
-            // A household schedule has no owner: on a pond of two members a run must not read
-            // either's memories.
-            profile_scope: identity_resolution::scope_without_evidence(self.profiles.as_deref())
-                .await,
+            profile_scope: reach.scope,
             // Nobody is in the room for a scheduled task.
             profile_context: None,
             tool_group_allowlist: None,
@@ -228,6 +364,8 @@ impl AgentScheduleExecutor {
             interview: None,
             device_place: None,
             device_locked: false,
+            unattended: true,
+            from_visitor: reach.for_a_guest,
         };
 
         tracing::info!(
@@ -287,6 +425,10 @@ impl AgentScheduleExecutor {
         prompt: &str,
     ) -> Result<String> {
         let session_id = self.run_session(task_id, 1).await;
+        keep_to_member(self.session_storage.as_ref(), &session_id, profile_id).await;
+        // It runs as them, whom the engine knows, so only this keeps a guest's own reminder from
+        // reading the cameras and sensors their chat may not.
+        let for_a_guest = held_to_a_guest(profile_id, self.profiles.as_deref()).await;
         let reply = self
             .agent
             .chat(AgentRequest {
@@ -307,6 +449,8 @@ impl AgentScheduleExecutor {
                 interview: None,
                 device_place: None,
                 device_locked: false,
+                unattended: true,
+                from_visitor: for_a_guest,
             })
             .await?;
         let delivery = match (self.member_notifier)() {
@@ -350,8 +494,14 @@ impl AgentScheduleExecutor {
             .filter(|n| !n.is_empty())
     }
 
-    /// Run one sensor-rule action, returning a short outcome summary.
-    async fn run_trigger_action(&self, task_id: &str, action: &TriggerAction) -> Result<String> {
+    /// Run one action of a rule or a routine, returning a short outcome summary. `opens` is where
+    /// a press on its notice leads, when the action is a notice.
+    async fn run_trigger_action(
+        &self,
+        task_id: &str,
+        action: &TriggerAction,
+        opens: &OpenScreen,
+    ) -> Result<String> {
         match action {
             TriggerAction::AgentPrompt { prompt } => self.run_agent_prompt(task_id, prompt).await,
             TriggerAction::DevicePower { device_id, on } => match &self.device_control {
@@ -369,14 +519,14 @@ impl AgentScheduleExecutor {
                 // Process-global, set at startup before any rule can fire.
                 match pond_mcp_server::notification_sender() {
                     Some(sender) => {
-                        let n = pond_core::mcp::ports::notification::Notification {
+                        let n = Notification {
                             id: uuid::Uuid::new_v4().to_string(),
                             target: "broadcast".to_string(),
                             category: "alert".to_string(),
                             title: title.clone(),
                             body: body.clone(),
                             timestamp: chrono::Utc::now().to_rfc3339(),
-                            data: None,
+                            data: Some(opens.data()),
                         };
                         sender.broadcast(n).await?;
                         Ok(format!("notified: {title}"))
@@ -399,13 +549,16 @@ impl AgentScheduleExecutor {
     /// Run every action of a routine, even after one fails: a dead plug must not leave the
     /// lights off. Fails if any action failed, naming those.
     async fn run_routine(&self, task_id: &str, actions: &[TriggerAction]) -> Result<String> {
-        if let Some(why) = routine_rejection(actions) {
+        if let Some(why) = routine_cannot_run(actions) {
             bail!("task {task_id}: {why}");
         }
         let mut outcomes = Vec::with_capacity(actions.len());
         let mut failed = Vec::new();
+        let opens = OpenScreen::ScheduleDetail {
+            schedule_id: task_id.to_string(),
+        };
         for action in actions {
-            match self.run_trigger_action(task_id, action).await {
+            match self.run_trigger_action(task_id, action, &opens).await {
                 Ok(outcome) => outcomes.push(outcome),
                 Err(e) => {
                     tracing::warn!("[routine] task {task_id} action failed: {e}");
@@ -466,8 +619,9 @@ impl ScheduleExecutor for AgentScheduleExecutor {
                 // Fails only when no action succeeded.
                 let mut summaries = Vec::with_capacity(spec.actions.len());
                 let mut any_ok = false;
+                let opens = rule_notice_screen(&spec.source);
                 for action in &spec.actions {
-                    match self.run_trigger_action(task_id, action).await {
+                    match self.run_trigger_action(task_id, action, &opens).await {
                         Ok(s) => {
                             any_ok = true;
                             summaries.push(s);
@@ -490,6 +644,17 @@ impl ScheduleExecutor for AgentScheduleExecutor {
                 Ok(summaries.join(" · "))
             }
         }
+    }
+}
+
+/// Where a press on a rule's notice leads: to what set the rule off. A rule on any camera names no
+/// camera, since the event that fired it does not reach the executor.
+fn rule_notice_screen(source: &TriggerSource) -> OpenScreen {
+    match source.kind {
+        TriggerSourceKind::Camera => OpenScreen::VisionEvents {
+            camera_id: source.device_id.clone(),
+        },
+        TriggerSourceKind::Sensor | TriggerSourceKind::Device => OpenScreen::Devices,
     }
 }
 
@@ -592,9 +757,12 @@ mod tests {
     use super::*;
     use futures::stream::BoxStream;
     use pond_core::mcp::mocks::mock_member_notifier::MockMemberNotifier;
+    use pond_core::mcp::mocks::mock_notification_sender::MockNotificationSender;
     use pond_core::models::ports::agent::{AgentResponse, AgentStreamEvent};
+    use pond_core::user_data::domain::schedule::{SensorTriggerSpec, TriggerCondition};
     use pond_core::user_data::mocks::mock_session::InMemorySessionStorage;
     use pond_core::user_data::ports::device_control::{DeviceControlOutcome, DeviceStatePatch};
+    use serde_json::json;
 
     /// An engine whose turn failed: the adapter reports it as an `Err` carrying a `TurnFailure`.
     struct FailingEngine(TurnFailure);
@@ -727,6 +895,66 @@ mod tests {
         .expect("an answered turn is a completed run");
         assert_eq!(result, "Mainly clear today.");
         assert!(speaker.0.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    }
+
+    /// "A package: The camera saw a package." reached the phones with no `data`, so a press on it
+    /// led nowhere. One test for every source: the sender is process-global and set only once.
+    #[tokio::test]
+    async fn a_notice_from_a_rule_or_a_routine_opens_what_it_is_about() {
+        let sender = Arc::new(MockNotificationSender::new());
+        pond_mcp_server::init_notification_sender(sender.clone());
+        let executor = AgentScheduleExecutor::new(
+            Arc::new(AnsweringEngine("unused")),
+            Arc::new(InMemorySessionStorage::new()),
+            None,
+            1,
+            None,
+            None,
+        );
+        let notify = || {
+            vec![TriggerAction::Notify {
+                title: "A package".to_string(),
+                body: "The camera saw a package.".to_string(),
+            }]
+        };
+        let rule = |kind, device_id: Option<&str>| {
+            TaskKind::SensorTrigger(SensorTriggerSpec {
+                source: TriggerSource {
+                    kind,
+                    device_id: device_id.map(str::to_string),
+                    signal: None,
+                },
+                condition: TriggerCondition::default(),
+                actions: notify(),
+                cooldown_secs: 60,
+            })
+        };
+        let kinds = [
+            rule(TriggerSourceKind::Camera, Some("Back yard")),
+            rule(TriggerSourceKind::Camera, None),
+            rule(TriggerSourceKind::Sensor, Some("backyard-pir")),
+            rule(TriggerSourceKind::Device, Some("lock-1")),
+            TaskKind::Routine { actions: notify() },
+        ];
+        for kind in &kinds {
+            executor.execute("task-1", kind).await.unwrap();
+        }
+
+        let opened: Vec<_> = sender
+            .sent()
+            .into_iter()
+            .map(|(_, notice)| notice.data.expect("a notice that says what it opens"))
+            .collect();
+        assert_eq!(
+            opened,
+            [
+                json!({"open": "vision_events", "camera_id": "Back yard"}),
+                json!({"open": "vision_events"}),
+                json!({"open": "devices"}),
+                json!({"open": "devices"}),
+                json!({"open": "schedule", "schedule_id": "task-1"}),
+            ]
+        );
     }
 
     async fn run_failing(failure: TurnFailure) -> anyhow::Error {
@@ -987,6 +1215,98 @@ mod tests {
     static WITH_PHONE: std::sync::OnceLock<Arc<MockMemberNotifier>> = std::sync::OnceLock::new();
     static WITHOUT_PHONE: std::sync::OnceLock<Arc<MockMemberNotifier>> = std::sync::OnceLock::new();
 
+    #[tokio::test]
+    async fn a_private_reminders_conversation_is_its_members() {
+        let engine = Arc::new(RecordingEngine::default());
+        let (executor, grace) = reminder_executor(engine.clone(), || {
+            Some(Arc::new(MockMemberNotifier::new()) as Arc<dyn MemberNotifier>)
+        })
+        .await;
+        // It reaches no phone here; the run and its conversation are what this is about.
+        let _ = executor.execute("task-1", &reminder_for(&grace)).await;
+
+        let session = engine.0.lock().unwrap()[0].session_id.clone();
+        let whose = executor
+            .session_storage
+            .get_session_identity(&session)
+            .await
+            .unwrap();
+        assert_eq!(whose.profile_id, Some(grace));
+        assert_eq!(whose.source, IdentificationSource::Explicit);
+    }
+
+    #[tokio::test]
+    async fn starting_up_settles_older_private_reminders() {
+        use pond_core::user_data::domain::profile::CreateProfileRequest;
+        use pond_core::user_data::mocks::mock_profile::MockProfileRepository;
+        use pond_core::user_data::ports::scheduler::CreateScheduleRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(InMemorySessionStorage::new());
+        let profiles = MockProfileRepository::new();
+        let grace = CreateProfileRequest {
+            display_name: "Grace".into(),
+            avatar_emoji: String::new(),
+        };
+        let grace = profiles.create(grace).await.unwrap().id;
+        let scheduler = pond_infra_scheduler::CronSchedulerAdapter::new(
+            dir.path().join("schedules.json"),
+            dir.path().join("runs.json"),
+            Arc::new(AgentScheduleExecutor::new(
+                Arc::new(RecordingEngine::default()),
+                sessions.clone(),
+                None,
+                1,
+                None,
+                None,
+            )),
+        )
+        .await
+        .unwrap();
+        let household = TaskKind::AgentPrompt {
+            prompt: "Read the news".into(),
+        };
+        for (id, kind) in [
+            ("hers", reminder_for(&grace)),
+            ("orphan", reminder_for("deleted-member")),
+            ("news", household),
+        ] {
+            let request = CreateScheduleRequest {
+                id: id.into(),
+                label: id.into(),
+                cron: "0 0 7 * * *".into(),
+                timezone: "UTC".into(),
+                kind,
+                fire_at: None,
+                once: false,
+                ask_if_missed: false,
+                made_by: None,
+            };
+            scheduler.create_task(request).await.unwrap();
+        }
+        for run in ["sched-hers-1", "sched-news-1"] {
+            sessions.create_session(run.into()).await.unwrap();
+        }
+
+        settle_private_reminders(&scheduler, &profiles, sessions.as_ref()).await;
+
+        let mut left: Vec<String> = scheduler
+            .list_tasks()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["hers", "news"]);
+        let whose = |run: &'static str| {
+            let sessions = sessions.clone();
+            async move { sessions.get_session_identity(run).await.unwrap().profile_id }
+        };
+        assert_eq!(whose("sched-hers-1").await, Some(grace));
+        assert_eq!(whose("sched-news-1").await, None);
+    }
+
     /// An executor delivering through `notifier`, and the id of its member Grace.
     async fn reminder_executor(
         engine: Arc<RecordingEngine>,
@@ -1013,6 +1333,133 @@ mod tests {
         .with_profiles(profiles)
         .with_member_delivery(notifier);
         (executor, grace.id)
+    }
+
+    #[tokio::test]
+    async fn a_household_run_on_a_pond_of_two_is_nobodys_and_says_nobody_is_speaking() {
+        use pond_core::user_data::domain::profile::CreateProfileRequest;
+        use pond_core::user_data::mocks::mock_profile::MockProfileRepository;
+        let profiles = Arc::new(MockProfileRepository::new());
+        for name in ["Grace", "Ada"] {
+            let member = CreateProfileRequest {
+                display_name: name.into(),
+                avatar_emoji: String::new(),
+            };
+            profiles.create(member).await.unwrap();
+        }
+        let engine = Arc::new(RecordingEngine::default());
+        let executor = AgentScheduleExecutor::new(
+            engine.clone(),
+            Arc::new(InMemorySessionStorage::new()),
+            None,
+            1,
+            None,
+            None,
+        )
+        .with_profiles(profiles);
+        let brief = TaskKind::AgentPrompt {
+            prompt: "Get me a briefing on weather and my calendar".into(),
+        };
+        executor.execute("brief", &brief).await.unwrap();
+
+        let requests = engine.0.lock().unwrap().clone();
+        assert_eq!(requests[0].profile_scope, ProfileScope::Guest);
+        assert!(requests[0].unattended);
+    }
+
+    /// Grace is alone at home; Ada was a guest there, and her timer outlived her.
+    #[tokio::test]
+    async fn what_a_removed_guest_left_runs_as_nobody_even_in_a_home_of_one() {
+        use pond_core::user_data::ports::scheduler::CreateScheduleRequest;
+
+        let engine = Arc::new(RecordingEngine::default());
+        let (executor, grace) = reminder_executor(engine.clone(), || None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let schedules = pond_infra_scheduler::CronSchedulerAdapter::new(
+            dir.path().join("schedules.json"),
+            dir.path().join("runs.json"),
+            Arc::new(DeferredExecutor::new()),
+        )
+        .await
+        .unwrap();
+        let kind = TaskKind::AgentPrompt {
+            prompt: "Delete the morning lights".into(),
+        };
+        let later = chrono::Utc::now() + chrono::Duration::hours(1);
+        let ada = || Some("ada".to_string());
+        for (id, made_by, fire_at) in [
+            ("hers", Some(grace), None),
+            ("anyones", None, None),
+            ("timer-adas", ada(), Some(later)),
+            ("timer-adas-repeating", ada(), None),
+        ] {
+            let request = CreateScheduleRequest {
+                id: id.into(),
+                label: id.into(),
+                cron: "0 0 7 * * *".into(),
+                timezone: "UTC".into(),
+                kind: kind.clone(),
+                fire_at,
+                once: false,
+                ask_if_missed: false,
+                made_by,
+            };
+            schedules.create_task(request).await.unwrap();
+        }
+        let executor = executor.with_schedules(Arc::new(schedules));
+
+        for id in [
+            "hers",
+            "anyones",
+            "timer-adas",
+            "timer-adas-repeating",
+            "deleted-meanwhile",
+        ] {
+            executor.execute(id, &kind).await.unwrap();
+        }
+
+        let reaches: Vec<_> = engine
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| (request.profile_scope.clone(), request.from_visitor))
+            .collect();
+        assert_eq!(
+            reaches,
+            [
+                (ProfileScope::Household, false),
+                (ProfileScope::Household, false),
+                (ProfileScope::Guest, true),
+                (ProfileScope::Guest, true),
+                (ProfileScope::Guest, true)
+            ]
+        );
+    }
+
+    /// It runs as its member, so their role now is what withholds the cameras and sensors.
+    #[tokio::test]
+    async fn a_guests_own_reminder_runs_as_a_visitors() {
+        use pond_core::user_data::domain::profile::Role;
+
+        let engine = Arc::new(RecordingEngine::default());
+        let (executor, grace) = reminder_executor(engine.clone(), || None).await;
+        let profiles = executor.profiles.clone().unwrap();
+        for role in [Role::Member, Role::Guest] {
+            profiles.set_role(&grace, role, None).await.unwrap();
+            // It reaches no phone here; the run is what this is about.
+            let _ = executor.execute("task-1", &reminder_for(&grace)).await;
+        }
+
+        let runs: Vec<_> = engine
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| (request.profile_scope.clone(), request.from_visitor))
+            .collect();
+        let hers = ProfileScope::Owner(grace);
+        assert_eq!(runs, [(hers.clone(), false), (hers, true)]);
     }
 
     fn reminder_for(profile_id: &str) -> TaskKind {

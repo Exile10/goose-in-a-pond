@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { api } from "../../../api/PondApiClient";
+import { untilRead, useViewerTurn } from "../../../hooks/useViewer";
 import { openStateLabel } from "../../../sections/clientPresence";
 import { powerStateOf } from "../../../sections/devicePower";
 import { timeSince } from "../../../sections/timeSince";
@@ -73,6 +74,7 @@ export interface HomeControlsCardProps {
 /** Device tiles showing only what `get_device_state` reports; not hubStore's mock-seeded `useDeviceState`. */
 export function HomeControlsCard({ limit, onManageDevices }: HomeControlsCardProps): ReactElement {
   const home = useHomeData();
+  const turn = useViewerTurn();
 
   // Capabilities by device id, off the wire: the only source for whether a device has `power`,
   // and whether it exists at all (hubDataStore fills an empty pond with the mock house).
@@ -90,13 +92,20 @@ export function HomeControlsCard({ limit, onManageDevices }: HomeControlsCardPro
     };
   }, []);
 
-  // Keyed on `attempt` so "Try again" re-runs it; a launch read often fails before the sidecar serves.
+  // Keyed on `attempt` so "Try again" asks at once; a launch read often fails before the sidecar serves.
   useEffect(() => {
     let cancelled = false;
-    api
-      .listDevices()
+    void untilRead(async () => {
+      try {
+        return await api.listDevices();
+      } catch (e) {
+        // `failed`, never an empty map: not knowing the house is not an empty house.
+        if (!cancelled) setWire({ status: "failed" });
+        throw e;
+      }
+    }, () => cancelled)
       .then((list) => {
-        if (cancelled) return;
+        if (!list) return;
         const byId: Record<string, WireDevice> = {};
         for (const d of list) {
           byId[d.id] = {
@@ -107,15 +116,11 @@ export function HomeControlsCard({ limit, onManageDevices }: HomeControlsCardPro
           };
         }
         setWire({ status: "ready", byId });
-      })
-      .catch(() => {
-        // `failed`, never an empty map: not knowing the house is not an empty house.
-        if (!cancelled) setWire({ status: "failed" });
       });
     return () => {
       cancelled = true;
     };
-  }, [attempt]);
+  }, [attempt, turn]);
 
   const room = Math.max(0, Math.floor(limit));
 
@@ -149,9 +154,10 @@ export function HomeControlsCard({ limit, onManageDevices }: HomeControlsCardPro
   useEffect(() => {
     const ids = JSON.parse(powerKey) as string[];
     if (ids.length === 0) return;
+    let cancelled = false;
     void (async () => {
       const settled = await Promise.allSettled(ids.map((id) => readPower(id)));
-      if (!alive.current) return;
+      if (cancelled) return;
       setReads((prev) => {
         const next = { ...prev };
         settled.forEach((r, i) => {
@@ -160,7 +166,10 @@ export function HomeControlsCard({ limit, onManageDevices }: HomeControlsCardPro
         return next;
       });
     })();
-  }, [powerKey]);
+    return () => {
+      cancelled = true;
+    };
+  }, [powerKey, turn]);
 
   function markPending(id: string, busy: boolean) {
     setPending((prev) => {

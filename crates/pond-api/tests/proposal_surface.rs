@@ -14,7 +14,9 @@ use pond_core::user_data::domain::proposal::{
     BusEventRef, Proposal, ProposalAudience, PROPOSAL_SESSION_ID,
 };
 use pond_core::user_data::domain::schedule::TaskKind;
-use pond_core::user_data::domain::session::{IdentificationSource, SessionIdentity};
+use pond_core::user_data::domain::session::{
+    IdentificationSource, SessionIdentity, SessionSurface,
+};
 use pond_core::user_data::mocks::mock_memory::MockMemoryRepository;
 use pond_core::user_data::mocks::mock_sensor::{MockCameraStorage, MockSensorStorage};
 use pond_core::user_data::mocks::mock_settings::MockSettingsRepository;
@@ -237,6 +239,10 @@ async fn unidentified_session(h: &Harness, id: &str) -> String {
 async fn session_of(h: &Harness, id: &str, profile_id: &str) -> String {
     h.storage.create_session(id.to_string()).await.unwrap();
     h.storage
+        .mark_surface(id, SessionSurface::Pond, None)
+        .await
+        .unwrap();
+    h.storage
         .set_session_identity(
             id,
             &SessionIdentity {
@@ -296,6 +302,11 @@ async fn save_plain_draft(h: &Harness, id: &str, owner: &str) {
 
 // ── HTTP helpers ─────────────────────────────────────────────────────────────
 
+/// The pond's own screen: only there does a session bound as `Explicit` say who is asking.
+fn own_screen() -> axum::extract::ConnectInfo<std::net::SocketAddr> {
+    axum::extract::ConnectInfo(([127, 0, 0, 1], 40_000).into())
+}
+
 async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
     let resp = app
         .clone()
@@ -304,6 +315,7 @@ async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
                 .method("GET")
                 .uri(uri)
                 .header("Authorization", "Bearer test-token")
+                .extension(own_screen())
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -328,6 +340,7 @@ async fn decide(app: &axum::Router, id: &str, body: Value) -> (StatusCode, Value
                 .uri(format!("/api/v1/proposals/{id}/decide"))
                 .header("content-type", "application/json")
                 .header("Authorization", "Bearer test-token")
+                .extension(own_screen())
                 .body(Body::from(serde_json::to_vec(&body).unwrap()))
                 .unwrap(),
         )
@@ -534,15 +547,20 @@ async fn a_member_disposes_of_their_own_proposal_and_nothing_is_executed() {
     }
 }
 
-/// Voice Match names the speaker for context only: their own proposal stays theirs to decide
-/// from their phone or by saying who they are, never on a voice match.
+/// Voice Match names the speaker for context only, and only the room writes one, in a conversation
+/// of its own: naming it on the pond's screen makes nobody there the member it heard.
 #[tokio::test]
 async fn a_session_known_only_by_voice_never_decides_a_proposal() {
     let h = make_app().await;
     let liz = member(&h, "Liz").await;
+    member(&h, "Jerry").await;
     let id = save_proposal(&h, "p-1", &liz, Duration::hours(2)).await;
     h.storage
         .create_session("s-voice".to_string())
+        .await
+        .unwrap();
+    h.storage
+        .mark_surface("s-voice", SessionSurface::Room, None)
         .await
         .unwrap();
     h.storage
@@ -563,11 +581,52 @@ async fn a_session_known_only_by_voice_never_decides_a_proposal() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
-    assert_eq!(
-        body["error"],
-        pond_core::security::ports::policy::REASON_VOICE_DRAFT_DECISION
+    assert!(
+        body["error"].to_string().contains("unidentified speaker"),
+        "refused as nobody: {body}"
     );
     assert_eq!(status_of(&h, &id).await, DraftStatus::Pending);
+}
+
+/// The pond's own screen has no device to compare, so it takes a session's word only for one it
+/// began itself: never a member's Goose thread, or a session from before surfaces were kept.
+#[tokio::test]
+async fn a_session_says_who_is_asking_only_on_the_screen_it_began_on() {
+    let h = make_app().await;
+    let liz = member(&h, "Liz").await;
+    member(&h, "Jerry").await;
+    let explicit = SessionIdentity {
+        profile_id: Some(liz.clone()),
+        source: IdentificationSource::Explicit,
+        confidence: None,
+    };
+    for (id, surface) in [("s-goose", Some(SessionSurface::Goose)), ("s-old", None)] {
+        h.storage.create_session(id.to_string()).await.unwrap();
+        if let Some(surface) = surface {
+            h.storage.mark_surface(id, surface, None).await.unwrap();
+        }
+        h.storage.set_session_identity(id, &explicit).await.unwrap();
+        let (status, body) = get_json(&h.app, &format!("/api/v1/proposals?session_id={id}")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{id}: {body}");
+    }
+
+    let own = session_of(&h, "s-own", &liz).await;
+    let uri = format!("/api/v1/proposals?session_id={own}");
+    let (status, body) = get_json(&h.app, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["profile_id"].as_str(), Some(liz.as_str()));
+
+    let elsewhere = Request::builder()
+        .uri(&uri)
+        .header("Authorization", "Bearer test-token")
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [192, 168, 1, 20],
+            40_000,
+        ))))
+        .body(Body::empty())
+        .unwrap();
+    let response = h.app.clone().oneshot(elsewhere).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "from the network");
 }
 
 /// Ownership comes from `is_draft_decision_permitted`, not a local copy.

@@ -1,6 +1,7 @@
 //! Goose's own notes as the calling member may see them: the lessons it learnt working for
 //! them and the follow-ups it means to come back to. A member reads and removes their own and
-//! the household's; they do not write them, Goose does (`note_to_self`, the heartbeat).
+//! the household's, a guest only their own; they do not write them, Goose does (`note_to_self`,
+//! the heartbeat).
 
 use std::sync::Arc;
 
@@ -37,7 +38,7 @@ fn shown(note: &AgentNote, member: &str) -> Value {
         "id": note.id,
         "text": note.text,
         "created_at": note.created_at.to_rfc3339(),
-        // The household's own, shown to every member.
+        // The household's own, shown to every member but a guest.
         "shared": note.profile_id.as_deref() != Some(member),
     })
 }

@@ -168,7 +168,10 @@ pub async fn paired(pond: &Pond, client_id: &str, profile_id: Option<&str>) -> S
 pub struct Household {
     pub claimant: String,
     pub member: String,
+    /// Linked to nobody, as a visitor's is before anyone places it.
     pub guest: String,
+    /// Linked to a member who is a guest.
+    pub invited: String,
 }
 
 /// The phone that claimed the pond, a member's phone and a guest's, in that pairing order.
@@ -185,10 +188,22 @@ pub async fn household(pond: &Pond) -> Household {
         .unwrap();
     let member = paired(pond, "install-amina", Some(&amina.id)).await;
     let guest = paired(pond, "install-guest", None).await;
+    let profiles = &pond.state.profile_repo;
+    let ada = profiles
+        .create(CreateProfileRequest {
+            display_name: "Ada".into(),
+            avatar_emoji: "A".into(),
+        })
+        .await
+        .unwrap();
+    let as_guest = pond_core::user_data::domain::profile::Role::Guest;
+    profiles.set_role(&ada.id, as_guest, None).await.unwrap();
+    let invited = paired(pond, "install-ada", Some(&ada.id)).await;
     Household {
         claimant,
         member,
         guest,
+        invited,
     }
 }
 

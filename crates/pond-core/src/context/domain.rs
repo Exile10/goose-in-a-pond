@@ -91,6 +91,17 @@ impl SourceKind {
         }
     }
 
+    /// Whether its items say what happened in the home rather than in its owner's own accounts, so
+    /// that only those who live here may have them. A guest's mail is theirs; the hall is not.
+    pub fn shows_the_home(&self) -> bool {
+        match self {
+            Self::Sensor | Self::Camera => true,
+            Self::Voice | Self::Mobile | Self::Mail | Self::Calendar | Self::Files | Self::Chat => {
+                false
+            }
+        }
+    }
+
     /// Parse a stored kind; the storage adapter reads `None` as "no item", which narrows.
     pub fn parse(raw: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.as_str() == raw)

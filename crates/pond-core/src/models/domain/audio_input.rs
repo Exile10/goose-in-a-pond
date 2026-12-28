@@ -53,6 +53,42 @@ pub const VOICE_NOTE_PLACEHOLDER: &str = "[Voice note]";
 pub const HISTORY_VOICE_NOTE_PLACEHOLDER: &str =
     "[Voice note from an earlier turn, heard and answered then]";
 
+/// What the room stored for speech nobody put into words before it used [`VOICE_NOTE_PLACEHOLDER`].
+const FORMER_VOICE_MARK: &str = "[spoken]";
+
+/// Whether a stored user row says only that somebody spoke, never what: nothing in it may be read
+/// as their words.
+pub fn is_wordless(row: &str) -> bool {
+    matches!(row.trim(), VOICE_NOTE_PLACEHOLDER | FORMER_VOICE_MARK)
+}
+
+/// What a stored user row says in its author's own words: the row without the mark of a spoken note
+/// sent along, so nothing for a note sent alone.
+pub fn typed_text(row: &str) -> &str {
+    let row = row.trim();
+    let (typed, last_line) = row.rsplit_once('\n').unwrap_or(("", row));
+    match is_wordless(last_line) {
+        true => typed.trim_end(),
+        false => row,
+    }
+}
+
+/// A stored user row as a later prompt shows it to the model.
+pub fn as_history(row: &str) -> &str {
+    match is_wordless(row) {
+        true => HISTORY_VOICE_NOTE_PLACEHOLDER,
+        false => row,
+    }
+}
+
+/// A stored user row as a person reads it back: every wordless one the way the apps draw it.
+pub fn as_shown(row: &str) -> &str {
+    match is_wordless(row) {
+        true => VOICE_NOTE_PLACEHOLDER,
+        false => row,
+    }
+}
+
 /// The row's mark for one recording: the words a voice turn's client heard in it, else its file
 /// name when the phone sent one.
 pub fn persisted_mark(clip: &AudioAttachment) -> String {
@@ -62,6 +98,20 @@ pub fn persisted_mark(clip: &AudioAttachment) -> String {
     match filled(clip.name.as_deref()) {
         Some(name) => format!("[Audio: {}]", super::document_input::display_name(name)),
         None => VOICE_NOTE_PLACEHOLDER.to_string(),
+    }
+}
+
+/// A turn's one spoken note, when the message says nothing of its words: not a file somebody
+/// attached, and not a note a transcriber read first, whose words are the message already.
+pub fn unworded_note(audio: &[AudioAttachment]) -> Option<&AudioAttachment> {
+    match audio {
+        [clip]
+            if filled(clip.name.as_deref()).is_none()
+                && filled(clip.heard_as.as_deref()).is_none() =>
+        {
+            Some(clip)
+        }
+        _ => None,
     }
 }
 
@@ -383,12 +433,6 @@ pub enum HearingRoom {
     Unknown,
 }
 
-impl HearingRoom {
-    pub fn admits(self) -> bool {
-        !matches!(self, HearingRoom::Short { .. })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +464,61 @@ mod tests {
         out.extend_from_slice(&(data_len as u32).to_le_bytes());
         out.resize(out.len() + data_len, 0);
         out
+    }
+
+    #[test]
+    fn a_wordless_row_is_never_somebodys_words() {
+        for row in ["[Voice note]", "[spoken]", " [spoken]\n"] {
+            assert!(is_wordless(row), "{row:?}");
+            assert_eq!(as_history(row), HISTORY_VOICE_NOTE_PLACEHOLDER);
+            assert_eq!(as_shown(row), VOICE_NOTE_PLACEHOLDER);
+        }
+        for row in ["", "what is a [Voice note]?", "[Audio: song.mp3]"] {
+            assert!(!is_wordless(row), "{row:?}");
+            assert_eq!((as_history(row), as_shown(row)), (row, row));
+        }
+    }
+
+    #[test]
+    fn a_notes_mark_is_left_out_of_what_was_typed_with_it() {
+        for (row, typed) in [
+            ("[Voice note]", ""),
+            (" [spoken]\n", ""),
+            ("About the roof\n[Voice note]", "About the roof"),
+            ("About the roof\n[spoken]\n", "About the roof"),
+            ("two\nlines\n[Voice note]", "two\nlines"),
+            ("what is a [Voice note]?", "what is a [Voice note]?"),
+            (
+                "[Voice note]\nis what it says",
+                "[Voice note]\nis what it says",
+            ),
+            (" water the plants ", "water the plants"),
+            ("", ""),
+        ] {
+            assert_eq!(typed_text(row), typed, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_lone_note_whose_message_lacks_its_words_is_unworded() {
+        let note = clip("AAAA", "audio/wav");
+        assert!(unworded_note(std::slice::from_ref(&note)).is_some());
+        assert!(unworded_note(&[]).is_none());
+        assert!(unworded_note(&[note.clone(), note.clone()]).is_none());
+        let named = AudioAttachment {
+            name: Some("song.mp3".into()),
+            ..note.clone()
+        };
+        let read = AudioAttachment {
+            heard_as: Some("hello".into()),
+            ..note.clone()
+        };
+        let unread = AudioAttachment {
+            heard_as: Some(" ".into()),
+            ..note
+        };
+        assert!(unworded_note(&[named]).is_none() && unworded_note(&[read]).is_none());
+        assert!(unworded_note(&[unread]).is_some());
     }
 
     #[test]

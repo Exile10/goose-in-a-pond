@@ -29,6 +29,14 @@ pub const REASON_OWNER_ONLY_REMOTE_ACCESS: &str =
 pub const REASON_OWNER_ONLY_RESET: &str = "only the owner may reset this Pond";
 pub const REASON_OWNER_ONLY_ROLES: &str =
     "only the owner may change a household member's role or device access";
+pub const REASON_OWNER_ONLY_LOGS: &str = "only the owner may read this Pond's logs";
+pub const REASON_OWNER_ONLY_SHARED_MEMORY: &str =
+    "only the owner may delete a memory the whole household shares";
+pub const REASON_NOT_FOR_GUESTS: &str = "a guest may not change how this household is set up";
+pub const REASON_MEMBERS_ONLY: &str = "only a member of this household may see this";
+pub const REASON_NOT_THEIR_OWN: &str = "only this member or the owner may see or change their data";
+pub const REASON_NOT_THEIR_SCHEDULE: &str =
+    "only the member who made this schedule or the owner may change it";
 pub const REASON_GUEST_DEVICE_NOT_ALLOWED: &str =
     "this guest has not been given access to this device";
 pub const REASON_GUEST_ACCESS_EXPIRED: &str = "this guest's access to this device has expired";
@@ -64,6 +72,66 @@ pub fn may_reset_pond(role: Option<Role>) -> PermissionDecision {
 /// make it, same as the other owner-only actions above.
 pub fn may_manage_household_roles(role: Option<Role>) -> PermissionDecision {
     owner_only(role, REASON_OWNER_ONLY_ROLES)
+}
+
+/// A member's preferences, face and voice are their own to manage, and the owner's.
+pub fn may_manage_member(is_self: bool, role: Option<Role>) -> PermissionDecision {
+    if is_self {
+        PermissionDecision::Allowed
+    } else {
+        owner_only(role, REASON_NOT_THEIR_OWN)
+    }
+}
+
+/// The logs hold every member's day, whoever they are about.
+pub fn may_read_logs(role: Option<Role>) -> PermissionDecision {
+    owner_only(role, REASON_OWNER_ONLY_LOGS)
+}
+
+/// A memory with no member is everyone's, so losing it is the owner's call. Members still delete
+/// their own.
+pub fn may_delete_shared_memory(role: Option<Role>) -> PermissionDecision {
+    owner_only(role, REASON_OWNER_ONLY_SHARED_MEMORY)
+}
+
+/// Extensions, keys, models, rooms, skills and prompts: any member's to change, never a guest's or
+/// a caller's linked to nobody in a home of several.
+pub fn may_change_household(role: Option<Role>) -> PermissionDecision {
+    match role {
+        Some(Role::Owner | Role::Member | Role::Developer) => PermissionDecision::Allowed,
+        Some(Role::Guest) | None => PermissionDecision::Denied {
+            reason: REASON_NOT_FOR_GUESTS,
+            grantable_by: Role::Owner,
+        },
+    }
+}
+
+/// The cameras and the activity list: anybody's who lives here, which `lives_here` answers for the
+/// caller. Never a guest's or a caller's linked to nobody in a home of several.
+pub fn may_see_household(lives_here: bool) -> PermissionDecision {
+    if lives_here {
+        PermissionDecision::Allowed
+    } else {
+        PermissionDecision::Denied {
+            reason: REASON_MEMBERS_ONLY,
+            grantable_by: Role::Owner,
+        }
+    }
+}
+
+/// Changing, pausing or deleting a schedule or rule: its maker's or the owner's. One nobody made is
+/// the household's, so any member's. Never a guest's, who may have made it before becoming one.
+pub fn may_change_schedule(
+    made_by: Option<&str>,
+    caller: Option<&str>,
+    role: Option<Role>,
+) -> PermissionDecision {
+    match made_by {
+        _ if role == Some(Role::Guest) => may_change_household(role),
+        Some(_) if made_by == caller => PermissionDecision::Allowed,
+        Some(_) => owner_only(role, REASON_NOT_THEIR_SCHEDULE),
+        None => may_change_household(role),
+    }
 }
 
 /// Owner, Member and Developer are fully trusted for device control. A Guest is restricted to
@@ -118,6 +186,32 @@ mod tests {
     }
 
     #[test]
+    fn only_those_who_live_here_see_the_household() {
+        allowed(may_see_household(true));
+        denied_with(may_see_household(false), REASON_MEMBERS_ONLY);
+    }
+
+    #[test]
+    fn a_guest_changes_no_schedule_not_even_their_own() {
+        for made_by in [Some("ada"), Some("jerry"), None] {
+            assert!(!may_change_schedule(made_by, Some("ada"), Some(Role::Guest)).is_allowed());
+        }
+    }
+
+    #[test]
+    fn a_schedule_is_its_makers_and_the_owners_to_change() {
+        let may = |made_by, caller, role| may_change_schedule(made_by, caller, role).is_allowed();
+        assert!(may(Some("liz"), Some("liz"), Some(Role::Member)));
+        assert!(may(Some("liz"), Some("jerry"), Some(Role::Owner)));
+        assert!(!may(Some("jerry"), Some("liz"), Some(Role::Member)));
+        assert!(!may(Some("jerry"), None, None));
+        // Nobody's is the household's.
+        assert!(may(None, Some("liz"), Some(Role::Member)));
+        assert!(!may(None, Some("ada"), Some(Role::Guest)));
+        assert!(!may(None, None, None));
+    }
+
+    #[test]
     fn only_the_owner_may_remove_a_device() {
         allowed(may_remove_device(Some(Role::Owner)));
         for role in [
@@ -128,6 +222,39 @@ mod tests {
         ] {
             denied_with(may_remove_device(role), REASON_OWNER_ONLY_REMOVE);
         }
+    }
+
+    #[test]
+    fn the_logs_and_shared_memories_are_the_owners_and_the_setup_is_not_a_guests() {
+        allowed(may_read_logs(Some(Role::Owner)));
+        allowed(may_delete_shared_memory(Some(Role::Owner)));
+        for role in [
+            Some(Role::Member),
+            Some(Role::Guest),
+            Some(Role::Developer),
+            None,
+        ] {
+            denied_with(may_read_logs(role), REASON_OWNER_ONLY_LOGS);
+            denied_with(
+                may_delete_shared_memory(role),
+                REASON_OWNER_ONLY_SHARED_MEMORY,
+            );
+        }
+        for role in [Role::Owner, Role::Member, Role::Developer] {
+            allowed(may_change_household(Some(role)));
+        }
+        for role in [Some(Role::Guest), None] {
+            denied_with(may_change_household(role), REASON_NOT_FOR_GUESTS);
+        }
+    }
+
+    #[test]
+    fn a_member_manages_themselves_and_the_owner_manages_anyone() {
+        for role in [Some(Role::Member), Some(Role::Guest), None] {
+            allowed(may_manage_member(true, role));
+            denied_with(may_manage_member(false, role), REASON_NOT_THEIR_OWN);
+        }
+        allowed(may_manage_member(false, Some(Role::Owner)));
     }
 
     #[test]

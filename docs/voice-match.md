@@ -56,6 +56,17 @@ segments. `reason` is one of `chosen`, `calibrated`, `not_calibrated`, `custom_p
 Changing `voice_wake_word` through `PUT /settings` clears the learned pronunciations and the CNN's
 results, because both belong to the phrase; a second member's run adds to them.
 
+A verdict or a setting that asks for another detector reaches a running room on its own
+(`room_voice.rs :: wake_moved`). The loop is built for one detector, so the room starts a new one,
+and only while it waits for a wake: never in the middle of a turn, nor while a member's lesson
+holds it paused. Until then `GET /voice/room` keeps showing the detector really in use. The log
+line is `room_voice_wake_moved`, with both detectors and the reason. The ear decides what waiting
+is (`EarRig::quiet_for`, two seconds): the loop learns of a request only once all of it is said. Any
+speech counts, a television's too, so a change can wait for a gap in a programme; it logs
+`room_voice_wake_held` once while it does, and switching room voice off and on applies it now. A
+room without the ear cannot tell, so there a change waits until room voice is switched off and on
+(`room_voice_wake_needs_a_restart`), as it does for one made by `pond-server calibrate`, which is another process.
+
 ## In the room
 
 The room's ear loads the speaker model once someone is enrolled, and gets the household's prints

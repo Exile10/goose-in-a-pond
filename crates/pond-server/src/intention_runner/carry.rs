@@ -15,6 +15,7 @@ use pond_core::user_data::domain::question::QuestionState;
 use pond_core::user_data::domain::reminder::{CapturedReminder, ReminderDisposition};
 use pond_core::user_data::services::engine::refresh::request_refresh;
 use pond_core::user_data::services::proactive_review::MAX_ERRANDS_PER_DAY;
+use pond_core::user_data::services::run_say::held_to_a_guest;
 
 use super::{IntentionDeps, Looked};
 use crate::engine_runner::{questions_notice, tell_member};
@@ -173,6 +174,13 @@ async fn look_into(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Carried> {
     let member = job.profile_id.as_str();
+    // The look-up may read the sensors. A review leaves such a job only for a member, who may
+    // have been made a guest while it waited.
+    if held_to_a_guest(member, Some(deps.engine.profiles.as_ref())).await {
+        return Ok(Carried::said(
+            "Not looked up: this home looks things up only for the people who live here.",
+        ));
+    }
     // Unreadable counts as spent, so a store that cannot be read looks nothing up.
     let looked_today = deps
         .activity

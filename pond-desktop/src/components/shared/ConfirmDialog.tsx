@@ -1,5 +1,6 @@
-import { useState, useCallback, useRef, useId, type ReactNode } from "react";
+import { useState, useCallback, useEffect, useRef, useId, type ReactNode } from "react";
 import { AlertTriangle } from "lucide-react";
+import { useViewerRestarts, viewerRestarts } from "../../hooks/useViewer";
 import { useDialogFocusTrap } from "./useDialogFocusTrap";
 import { ConfirmContext, type ConfirmFn, type ConfirmOptions } from "./useConfirm";
 
@@ -9,6 +10,8 @@ interface PendingConfirm {
   message: string;
   options: ConfirmOptions;
   resolve: (value: boolean) => void;
+  /** `viewerRestarts` when it was asked. */
+  restarts: number;
 }
 
 export function ConfirmProvider({ children }: { children: ReactNode }) {
@@ -18,7 +21,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 
   const confirm = useCallback<ConfirmFn>((message, options = {}) => {
     return new Promise<boolean>((resolve) => {
-      setPending({ message, options, resolve });
+      setPending({ message, options, resolve, restarts: viewerRestarts() });
     });
   }, []);
 
@@ -31,6 +34,12 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
     pending?.resolve(false);
     setPending(null);
   }, [pending]);
+
+  // A question names what one person had open, and nobody else may answer it.
+  const restarts = useViewerRestarts();
+  useEffect(() => {
+    if (pending && pending.restarts !== restarts) handleCancel();
+  }, [pending, restarts, handleCancel]);
 
   // Focus Confirm, not the first focusable element, so Enter confirms.
   const dialogRef = useDialogFocusTrap<HTMLDivElement>(!!pending, handleCancel, confirmBtnRef);
