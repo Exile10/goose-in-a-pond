@@ -57,6 +57,8 @@ export function Context() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  // Nothing may be called empty before the pond has answered once.
+  const [read, setRead] = useState(false);
 
   const { refresh: refreshHealth } = embedder;
   const load = useCallback(async () => {
@@ -68,6 +70,7 @@ export function Context() {
       const rows = await api.listMemories(500);
       // For an empty body `request` returns undefined typed as T; coerce, or `.filter` white-screens.
       setMemories(Array.isArray(rows) ? rows : []);
+      setRead(true);
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not read what the pond remembers.");
@@ -140,7 +143,9 @@ export function Context() {
         <div>
           <h1 className="ctx__title">Context</h1>
           <p className="ctx__sub">
-            {live.length === 0
+            {!read
+              ? i18n.t(error ? "unread.memories" : "unread.memoriesLine")
+              : live.length === 0
               ? "Nothing kept yet."
               : `${live.length} thing${live.length === 1 ? "" : "s"} the pond is holding onto` +
                 (memories.length > live.length
@@ -208,7 +213,7 @@ export function Context() {
                 <div key={i} className="ctx__card ctx__card--ghost" data-weight={w} />
               ))}
             </div>
-          ) : shown.length === 0 ? (
+          ) : !read ? null : shown.length === 0 ? (
             <p className="ctx__empty">
               {query
                 ? "Nothing here matches that."

@@ -8,6 +8,7 @@ import { Card, Row } from "./controls";
 import { api } from "../../../api/PondApiClient";
 import type { Device, Room } from "../../../api/types";
 import { openStateLabel } from "../../../sections/clientPresence";
+import i18n from "../../../i18n";
 
 // ─── Room → icon key mapping ───────────────────────────────────
 function roomIconKey(name: string): keyof typeof HP_PATHS | null {
@@ -22,22 +23,6 @@ function roomIconKey(name: string): keyof typeof HP_PATHS | null {
   if (n.includes("garage"))  return "plug";
   return "home";
 }
-
-// ─── Offline mock fallback ─────────────────────────────────────
-const MOCK_ROOMS: Room[] = [
-  { id: "mock-office",  name: "Office",      created_at: "", guest_accessible: false },
-  { id: "mock-outdoor", name: "Outdoor",     created_at: "", guest_accessible: false },
-  { id: "mock-living",  name: "Living Room", created_at: "", guest_accessible: false },
-];
-
-const MOCK_DEVICES: Device[] = [
-  { id: "mock-1", name: "Jetson Orin Nano",   device_type: "host",   room_id: "mock-office",  is_online: true,  last_seen: new Date().toISOString() },
-  { id: "mock-2", name: "Motion Sensor A",    device_type: "sensor", room_id: "mock-office",  is_online: true,  last_seen: new Date().toISOString() },
-  { id: "mock-3", name: "Front Door Camera",  device_type: "sensor", room_id: "mock-outdoor", is_online: false, last_seen: new Date(Date.now() - 3_600_000).toISOString() },
-  { id: "mock-4", name: "Backyard Sensor",    device_type: "sensor", room_id: "mock-outdoor", is_online: true,  last_seen: new Date().toISOString() },
-  { id: "mock-5", name: "Hub Controller",     device_type: "host",   room_id: "mock-living",  is_online: true,  last_seen: new Date().toISOString() },
-  { id: "mock-6", name: "Climate Sensor",     device_type: "sensor", room_id: "mock-living",  is_online: false, last_seen: new Date(Date.now() - 7_200_000).toISOString() },
-];
 
 // ─── Group devices by room ─────────────────────────────────────
 interface RoomGroup {
@@ -148,10 +133,11 @@ interface RoomsDetailProps {
 }
 
 export function RoomsDetail({ go }: RoomsDetailProps) {
-  const [devices, setDevices] = useState<Device[]>([]);
+  /** Null until the pond has answered once: a list never read is not an empty one. */
+  const [devices, setDevices] = useState<Device[] | null>(null);
   const [rooms, setRooms] = useState<Room[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
   const [flash, setFlash] = useState<{ text: string; ok: boolean } | null>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -163,7 +149,7 @@ export function RoomsDetail({ go }: RoomsDetailProps) {
 
   const loadData = useCallback(async () => {
     setLoading(true);
-    setError(null);
+    setFailed(false);
     try {
       const [fetched, named] = await Promise.all([
         api.listDevices(),
@@ -172,10 +158,8 @@ export function RoomsDetail({ go }: RoomsDetailProps) {
       setDevices(fetched);
       setRooms(named);
     } catch (e) {
-      console.warn("[RoomsDetail] API offline — using mock fallback:", e);
-      setDevices(MOCK_DEVICES);
-      setRooms(MOCK_ROOMS);
-      setError("Could not reach the server. Showing offline view.");
+      console.warn("[RoomsDetail] could not read the devices:", e);
+      setFailed(true);
     } finally {
       setLoading(false);
     }
@@ -189,8 +173,8 @@ export function RoomsDetail({ go }: RoomsDetailProps) {
   }, [loadData]);
 
   // ── Derived ──────────────────────────────────────────────────
-  const groups = groupByRoom(devices, rooms);
-  const totalCount = devices.length;
+  const groups = groupByRoom(devices ?? [], rooms);
+  const totalCount = devices?.length ?? 0;
   const roomCount = groups.length;
 
   return (
@@ -199,6 +183,8 @@ export function RoomsDetail({ go }: RoomsDetailProps) {
       subtitle={
         loading
           ? "Loading devices..."
+          : devices === null
+          ? i18n.t("unread.devicesLine")
           : `${roomCount} room${roomCount !== 1 ? "s" : ""} · ${totalCount} device${totalCount !== 1 ? "s" : ""} connected.`
       }
       accent="#7C3AED"
@@ -243,9 +229,10 @@ export function RoomsDetail({ go }: RoomsDetailProps) {
         </div>
       )}
 
-      {/* Offline error banner */}
-      {error && (
+      {/* The devices could not be read */}
+      {failed && (
         <div
+          role="alert"
           style={{
             padding: "8px 12px",
             borderRadius: 6,
@@ -255,7 +242,7 @@ export function RoomsDetail({ go }: RoomsDetailProps) {
             border: "1px solid #fde68a",
           }}
         >
-          {error}
+          {i18n.t(devices === null ? "unread.devices" : "unread.devicesAgain")}
         </div>
       )}
 
@@ -269,7 +256,7 @@ export function RoomsDetail({ go }: RoomsDetailProps) {
       )}
 
       {/* Empty state */}
-      {!loading && devices.length === 0 && (
+      {!loading && devices?.length === 0 && (
         <div className="memempty" style={{ textAlign: "center", padding: "32px 16px" }}>
           No devices registered yet. Add one to get started.
         </div>

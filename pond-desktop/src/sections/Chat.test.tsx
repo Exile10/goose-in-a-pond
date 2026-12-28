@@ -118,6 +118,23 @@ describe("Chat section", () => {
     });
   });
 
+  it("says a list that was never read could not be read, not that there are none", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(api.listSessions).mockRejectedValue(new Error("offline"));
+    render(<Chat />);
+    await screen.findByLabelText("Message input");
+    fireEvent.click(screen.getByRole("button", { name: "All conversations" }));
+
+    expect(await screen.findByText("Your conversations could not be read.")).toBeTruthy();
+    expect(screen.queryByText("No conversations yet.")).toBeNull();
+    expect(screen.queryByText("Nothing here yet.")).toBeNull();
+
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("No conversations yet.")).toBeTruthy();
+    vi.mocked(console.warn).mockRestore();
+  });
+
   it("renders New chat button", async () => {
     render(<Chat />);
     await waitFor(() => {

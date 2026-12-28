@@ -89,7 +89,9 @@ export function Chat() {
 
   const [input, setInput]                   = useState("");
   const { enterSends }                      = useEnterSends();
-  const [sessions, setSessions]             = useState<SessionSummary[]>([]);
+  /** Null until the list has been read: a failed first read is not an empty list. */
+  const [sessions, setSessions]             = useState<SessionSummary[] | null>(null);
+  const [sessionsFailed, setSessionsFailed] = useState(false);
   const [retitling, setRetitling]           = useState(false);
   const [editingTitle, setEditingTitle]     = useState(false);
   const [titleDraft, setTitleDraft]         = useState("");
@@ -266,7 +268,13 @@ export function Chat() {
   }, [run.sessionId, leaveResearch]);
 
   const refreshSessions = useCallback(() => {
-    api.listSessions().then(setSessions).catch(() => {});
+    setSessionsFailed(false);
+    api.listSessions()
+      .then(setSessions)
+      .catch((err) => {
+        console.warn("Could not list conversations (non-fatal):", err);
+        setSessionsFailed(true);
+      });
   }, []);
 
   useEffect(() => {
@@ -393,7 +401,7 @@ export function Chat() {
     try {
       const result = await api.retitleSession(id);
       if (result.outcome === "retitled" && result.title) {
-        setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title: result.title! } : s)));
+        setSessions((prev) => prev?.map((s) => (s.id === id ? { ...s, title: result.title! } : s)) ?? null);
       }
     } catch (err) {
       // Non-fatal: the old name stands, and the refresh below reconciles.
@@ -406,7 +414,7 @@ export function Chat() {
 
   const renameSession = useCallback(async (id: string, title: string) => {
     // Optimistic; the refresh reconciles with the server's title either way.
-    setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title } : s)));
+    setSessions((prev) => prev?.map((s) => (s.id === id ? { ...s, title } : s)) ?? null);
     try {
       await api.renameSession(id, title);
     } catch (err) {
@@ -552,7 +560,7 @@ export function Chat() {
 
   // The server titles a session after its first exchange; until then it's "New Chat".
   const chatTitle =
-    sessions.find((sn) => sn.id === state.sessionId)?.title?.trim() || "New Chat";
+    sessions?.find((sn) => sn.id === state.sessionId)?.title?.trim() || "New Chat";
 
   // Refreshed each render: a stale closure would rename a conversation to an earlier name.
   chatTitleRef.current = chatTitle;
@@ -599,10 +607,11 @@ export function Chat() {
     view !== "thread" ? (
       <ChatHistory
         sessions={sessions}
-        loading={view === null}
+        loading={view === null || (sessions === null && !sessionsFailed)}
         onOpen={openConversation}
         onNewChat={newConversation}
         onDelete={deleteSession}
+        onRetry={refreshSessions}
       />
     ) : (
     <div

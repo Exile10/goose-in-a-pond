@@ -56,7 +56,7 @@ async function setupBaseRoutes(page: Page) {
     r.fulfill({ status: 200, headers: { "Content-Type": "text/event-stream" }, body: 'data: {"done":true}\n\n' }),
   );
   await page.route("**/api/v1/tts", (r) => r.fulfill({ status: 503, json: { error: "off" } }));
-  await page.route("**/api/v1/profiles", (r) => r.fulfill({ json: [] }));
+  await page.route("**/api/v1/profiles", (r) => r.fulfill({ json: { profiles: [] } }));
   await page.route("**/api/v1/extensions", (r) => r.fulfill({ json: { extensions: [] } }));
   await page.route("**/api/v1/extensions/**", (r) => r.fulfill({ json: { status: "ok" } }));
   await page.route("**/api/v1/marketplace", (r) => r.fulfill({ json: { extensions: [] } }));
@@ -148,7 +148,7 @@ test.describe("Hub — Rooms sub-screen wiring", () => {
     expect(toolCallPayload?.args).toBeDefined();
   });
 
-  test("shows offline mock fallback when API returns error", async ({ page }) => {
+  test("says the devices could not be read, and invents none, when the API returns an error", async ({ page }) => {
     await setupBaseRoutes(page);
     await page.route("**/api/v1/devices", (r) =>
       r.fulfill({ status: 500, json: { error: "server error" } }),
@@ -156,8 +156,7 @@ test.describe("Hub — Rooms sub-screen wiring", () => {
 
     await goToRoomsScreen(page);
 
-    await expect(page.getByText(/could not reach the server/i)).toBeVisible({ timeout: 5_000 });
-
-    await expect(page.locator(".setcard").first()).toBeVisible({ timeout: 3_000 });
+    await expect(page.getByText("Your devices could not be read.")).toBeVisible({ timeout: 5_000 });
+    await expect(page.locator(".room-count")).toHaveCount(0);
   });
 });

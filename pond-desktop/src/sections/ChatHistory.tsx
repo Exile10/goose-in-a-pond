@@ -1,11 +1,12 @@
 import { useMemo, useState } from "react";
-import { Bird, PenSquare, Search, Trash2 } from "lucide-react";
+import { Bird, PenSquare, RefreshCw, Search, Trash2 } from "lucide-react";
 import type { SessionSummary } from "../api/types";
 import {
   cardWeight, relativeWhen, messageCountLabel, matchesQuery, matchesSurface, surfaceLabel, isGooseThread,
   SURFACE_FILTERS, type SurfaceFilter,
 } from "./chatHistoryView";
 import "../styles/chat-history.css";
+import i18n from "../i18n";
 
 // A wall of conversation cards, as tall as each conversation was long. Newest-first reading order rules
 // out CSS multi-column masonry (it fills columns top to bottom); row spans keep the order.
@@ -17,22 +18,25 @@ export interface OpenOrigin {
 }
 
 interface Props {
-  sessions: SessionSummary[];
+  /** Null while the list has not been read, which is not the same as having none. */
+  sessions: SessionSummary[] | null;
   loading: boolean;
   /** The conversation to open, and the point the chat should grow out of. */
   onOpen: (id: string, origin: OpenOrigin) => void;
   onNewChat: () => void;
   onDelete: (id: string) => void;
+  /** Ask for the list again, after it could not be read. */
+  onRetry?: () => void;
 }
 
-export function ChatHistory({ sessions, loading, onOpen, onNewChat, onDelete }: Props) {
+export function ChatHistory({ sessions, loading, onOpen, onNewChat, onDelete, onRetry }: Props) {
   const [query, setQuery] = useState("");
   const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null);
 
   const [surface, setSurface] = useState<SurfaceFilter>("all");
 
   const visible = useMemo(
-    () => sessions.filter((s) => matchesSurface(s, surface) && matchesQuery(s, query)),
+    () => (sessions ?? []).filter((s) => matchesSurface(s, surface) && matchesQuery(s, query)),
     [sessions, query, surface],
   );
 
@@ -52,9 +56,9 @@ export function ChatHistory({ sessions, loading, onOpen, onNewChat, onDelete }: 
         <div>
           <h1 className="chist__title">Conversations</h1>
           <p className="chist__sub">
-            {sessions.length === 0
+            {sessions && (sessions.length === 0
               ? "Nothing here yet."
-              : `${sessions.length} on this device, and nowhere else.`}
+              : `${sessions.length} on this device, and nowhere else.`)}
           </p>
         </div>
         <div className="chist__actions">
@@ -98,7 +102,19 @@ export function ChatHistory({ sessions, loading, onOpen, onNewChat, onDelete }: 
         </div>
       )}
 
-      {!loading && sessions.length === 0 && (
+      {!loading && sessions === null && (
+        <div className="chist__empty" role="alert">
+          <p className="chist__emptyLine">{i18n.t("unread.chats")}</p>
+          {onRetry && (
+            <button type="button" className="chist__new chist__new--lg" onClick={onRetry}>
+              <RefreshCw size={16} aria-hidden="true" />
+              <span>{i18n.t("unread.retry")}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {!loading && sessions?.length === 0 && (
         <div className="chist__empty">
           <p className="chist__emptyLine">No conversations yet.</p>
           <button type="button" className="chist__new chist__new--lg" onClick={onNewChat}>
@@ -108,7 +124,7 @@ export function ChatHistory({ sessions, loading, onOpen, onNewChat, onDelete }: 
         </div>
       )}
 
-      {!loading && sessions.length > 0 && visible.length === 0 && (
+      {!loading && sessions && sessions.length > 0 && visible.length === 0 && (
         <p className="chist__empty chist__emptyLine">
           {query.trim() ? `Nothing matches “${query.trim()}”.` : "No conversations started there yet."}
         </p>

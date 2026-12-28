@@ -182,6 +182,16 @@ void i18n.use(initReactI18next).init({
     membersFailed: 'The household members could not be read, so this code can only be bound as the Pond decides. Reload this page to try again.',
   }, devices: {
     open: 'Open', notOpen: 'Not open',
+  }, unread: {
+    chats: 'Your conversations could not be read.', retry: 'Try again',
+    devices: 'Your devices could not be read.',
+    devicesAgain: 'Your devices could not be read again, so this list may be out of date.',
+    devicesLine: 'Your devices, by room.',
+    memories: 'What Goose remembers could not be read.',
+    memoriesAgain: 'What Goose remembers could not be read again, so this list may be out of date.',
+    memoriesLine: 'What Goose remembers about you. Stored on-device.',
+    membersLine: "Who's here, and what they can do.",
+    accounts: 'Could not read your accounts.',
   } } } },
 });
 export default i18n;

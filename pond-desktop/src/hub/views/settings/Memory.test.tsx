@@ -107,6 +107,20 @@ describe("Hub Memory: search by meaning", () => {
     expect(semanticCard().textContent).not.toMatch(/^Using /);
   });
 
+  it("shows no memory, count or empty text for a list that could not be read", async () => {
+    vi.mocked(api.listMemories).mockRejectedValue(new Error("offline"));
+    await renderMemory();
+    expect(await screen.findByText("What Goose remembers could not be read.")).toBeTruthy();
+    expect(screen.queryByText(/hasn't remembered anything yet/)).toBeNull();
+    expect(screen.queryByText(/\d+ things Goose remembers/)).toBeNull();
+    expect(screen.queryAllByRole("button", { name: /^Forget:/ })).toHaveLength(0);
+
+    vi.mocked(api.listMemories).mockResolvedValue([]);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh memories" }));
+    expect(await screen.findByText(/hasn't remembered anything yet/)).toBeTruthy();
+    expect(screen.getByText(/^0 things Goose remembers/)).toBeTruthy();
+  });
+
   it("follows the pond's setting even when the memory list does not load", async () => {
     vi.mocked(api.listMemories).mockRejectedValue(new Error("offline"));
     vi.mocked(api.getSettings).mockResolvedValue({ embedding_provider: "none" } as never);

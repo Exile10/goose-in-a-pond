@@ -103,7 +103,7 @@ async function setupExtensionsRoutes(
     r.fulfill({ status: 200, headers: { "Content-Type": "text/event-stream" }, body: 'data: {"done":true}\n\n' }),
   );
   await page.route("**/api/v1/tts", (r) => r.fulfill({ status: 503, json: { error: "off" } }));
-  await page.route("**/api/v1/profiles", (r) => r.fulfill({ json: [] }));
+  await page.route("**/api/v1/profiles", (r) => r.fulfill({ json: { profiles: [] } }));
   await page.route("**/api/v1/models", (r) => r.fulfill({ json: { gguf: [], llamafile: [], whisper: [], tts: [], ollama: [], embedding: [] } }));
   await page.route("**/api/v1/models/active-roles", (r) => r.fulfill({ json: { chat: null, tool: null, asr: null, tts: null, embedding: null } }));
   await page.route("**/api/v1/models/**", (r) => r.fulfill({ json: {} }));
