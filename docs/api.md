@@ -213,7 +213,9 @@ and ends for a caller who stops being a member.
 | POST | /lane/jobs/{job}/run | token +onb | not a guest | Wake one background job |
 
 #**Where the Pond is.** A Pond has no GPS. Typed place names are geocoded to the town's centre and
-`weather_location_source` records `geocoded`; coordinates sent as coordinates record `manual`.
+`weather_location_source` records `geocoded`; a name with its region ("Westlands, Nairobi") must be
+found there, and one that is not leaves the saved coordinates as they were
+(`Geocoder::geocode_exact`); coordinates sent as coordinates record `manual`.
 `PUT /location/device` lets a paired phone send its own fix, refused (`403 not_on_home_network`)
 unless the request came from the household LAN: a request over the tailnet carries
 `TailnetMachine` and a peer outside every LAN interface, and is refused either way, so a phone
@@ -1049,13 +1051,24 @@ Naming `primary_profile_id` names no owner: the owner is the main member (see be
 
 ### `POST /chat`
 
-`ChatRequest {session_id?, message, images?, voice_mode?, canvas_mode?, tool_group_allowlist?, resumable?, device_place?, device_locked?}`.
-`device_place` is where the asking phone is now, as its app named it ("Westlands, Nairobi"),
-sent only while the person has turned on telling Goose where the phone is. It is a name, never
-coordinates, and rides that one turn's `<system-context>` (cleaned, at most 80 characters,
-without `<` or `>`). The conversation is saved from the message alone, and the engine's history
-drops a past turn's `<system-context>` when the next turn starts. Home, where the Pond is, stays the tools' answer
-(`get_user_profile`).
+`ChatRequest {session_id?, message, images?, voice_mode?, canvas_mode?, tool_group_allowlist?, resumable?, device_place?, device_place_at?, device_locked?}`.
+`device_place` is where the asking phone is now, as its app named it ("Westlands, Nairobi"), and
+`device_place_at: {lat, lon}` the same place as a point, rounded to two decimals (about 1 km) by the
+app and again by the Pond. Either may come alone, and both only while the person has turned on telling
+Goose where the phone is. A point that is not one on Earth is dropped and the message still answered
+(`kind=turn_phone_place_point_refused`); `kind=turn_phone_place` logs which of the two came, never the
+place. The name rides that one turn's `<system-context>` (cleaned, at most 80 characters, without `<`
+or `>`); the point is not shown to the model. The weather tools take the place from the turn itself, so
+"what's the weather?" is answered for where the phone is and "at home" for home
+([Which place](developer/example_workflow_weather.md#which-place-the-tool-chooses-the-model-does-not)),
+and the point goes to the weather service, Open-Meteo, with that request. `POST /chat` (not streamed)
+and `POST /agent/chat/stream` ignore both fields; only `/chat/stream` uses them. The place is not saved
+with the message. The engine's own copy of the message holds the line naming it while the turn runs;
+the line is taken out when the turn ends, and again when the conversation's next turn starts, for a
+turn that a crash cut off (`kind=phone_place_cleared`; what that costs is in
+[Which place](developer/example_workflow_weather.md#which-place-the-tool-chooses-the-model-does-not)).
+A tool result or an answer that names the place is part of the conversation, and is saved with it.
+Home, where the Pond is, stays the tools' answer (`get_user_profile`).
 `device_locked: true` says the asking phone is locked: the app's voice orb opened over its lock
 screen. The turn then runs as an unidentified speaker's (`ProfileScope::Guest`, `locked_turn_scope`
 in `routes.rs`), whoever the phone belongs to, since a voice over a lock screen does not prove who

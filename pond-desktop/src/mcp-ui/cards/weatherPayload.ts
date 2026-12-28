@@ -31,10 +31,16 @@ type Data = Record<string, unknown>;
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 
+/** Whose place the weather is for: home, or where the asking phone was. Not sent for a place asked for by name. */
+export type PlaceKind = "home" | "phone";
+
+const placeKindOf = (v: unknown): PlaceKind | undefined => (v === "home" || v === "phone" ? v : undefined);
+
 /** One reading, as `get_current_weather` sends it. */
 export interface CurrentWeather {
   kind: "current";
   location: string;
+  placeKind?: PlaceKind;
   temperature: number | null;
   condition: string;
   /** Relative humidity, 0-100. */
@@ -61,6 +67,7 @@ export interface ForecastDay {
 export interface WeatherForecast {
   kind: "forecast";
   location: string;
+  placeKind?: PlaceKind;
   days: ForecastDay[];
 }
 
@@ -109,6 +116,7 @@ function forecastDay(raw: unknown): ForecastDay | null {
  */
 export function readWeatherPayload(data: Data): WeatherPayload | null {
   const location = str(data.location);
+  const placeKind = placeKindOf(data.place_kind);
   if (Array.isArray(data.forecast)) {
     const seen = new Set<string>();
     const days: ForecastDay[] = [];
@@ -118,7 +126,7 @@ export function readWeatherPayload(data: Data): WeatherPayload | null {
       seen.add(day.iso);
       days.push(day);
     }
-    return days.length > 0 ? { kind: "forecast", location, days } : null;
+    return days.length > 0 ? { kind: "forecast", location, placeKind, days } : null;
   }
   const temperature = num(data.temperature);
   const condition = str(data.condition);
@@ -126,6 +134,7 @@ export function readWeatherPayload(data: Data): WeatherPayload | null {
   return {
     kind: "current",
     location,
+    placeKind,
     temperature,
     condition,
     humidity: num(data.humidity),

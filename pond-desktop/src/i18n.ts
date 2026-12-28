@@ -136,6 +136,7 @@ void i18n.use(initReactI18next).init({
     high: 'High {{value}}°', low: 'Low {{value}}°', rain: '{{value}}% chance of rain',
     rainChance: '{{value}}%',
     moreDays_one: '{{count}} more day', moreDays_other: '{{count}} more days',
+    atHome: 'Home', atPhone: 'Where your phone is',
   }, schedules: {
     date: 'Date', dateLabel: 'Run date',
     onceAt: 'Runs once on {{date}} at {{time}}',

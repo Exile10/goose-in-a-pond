@@ -143,7 +143,8 @@ struct TurnEnvelope<'a> {
     personal_context: &'a str,
     /// The user's words are in the attached audio, which the model hears.
     heard: bool,
-    /// Where the person's phone is now (`device_place_note`), when their app shares it.
+    /// Where the person's phone is now (`device_place_note`), when their app shares it. The one line
+    /// taken out of the stored message once the turn is over (`transient_history`).
     device_place: Option<String>,
     /// The asking phone is locked: [`LOCKED_DEVICE_NOTE`](pond_core::shared::domain::agent::LOCKED_DEVICE_NOTE).
     device_locked: bool,
@@ -2595,10 +2596,10 @@ impl GooseAdapter {
             .collect()
     }
 
-    /// Before the turn's first reply: reduces any transient tool result an earlier turn left
-    /// (a crash, a cancel the sweep missed) to its stub, and caps history images that keep
+    /// Before the turn's first reply: clears any transient tool result or phone's place an earlier
+    /// turn left (a crash, a cancel the sweep missed), and caps history images that keep
     /// pixels once they pass what the window keeps; the pending turn's image isn't in history
-    /// yet. One write for both, and none when
+    /// yet. One write for all, and none when
     /// nothing changes: `replace_conversation` rewrites every row to eMMC.
     async fn rewrite_history_at_turn_start(
         &self,
@@ -2612,10 +2613,9 @@ impl GooseAdapter {
         let Some(conversation) = session.conversation else {
             return;
         };
-        let (source, redacted) = match crate::transient_history::redact(conversation.messages()) {
-            Some((messages, redacted)) => (messages, redacted),
-            None => (conversation.messages().clone(), 0),
-        };
+        use crate::transient_history::{note_cleared, redact, Cleared};
+        let (source, cleared) = redact(conversation.messages())
+            .unwrap_or_else(|| (conversation.messages().clone(), Cleared::default()));
         if source.is_empty() {
             return;
         }
@@ -2625,7 +2625,7 @@ impl GooseAdapter {
         let (_, window) = self.window_and_provider().await;
         // Tool-part messages are never rewritten: providers reject re-keyed tool responses.
         let (had, keep, dropped) = plan_image_cap(&source, window.tokens);
-        if dropped == 0 && redacted == 0 && unheard == 0 && nudges == 0 {
+        if dropped == 0 && cleared == Cleared::default() && unheard == 0 && nudges == 0 {
             return;
         }
 
@@ -2637,14 +2637,12 @@ impl GooseAdapter {
             .replace_conversation(goose_sid, &capped)
             .await
         {
-            // Non-fatal: a failed cap costs encoder time, and a missed stub is retried at the
-            // next turn's start; neither costs this turn.
+            // Non-fatal: a failed cap costs encoder time, and what was not cleared is retried at
+            // the next turn's start; neither costs this turn.
             tracing::warn!("history rewrite: replacing the conversation failed: {e}");
             return;
         }
-        if redacted > 0 {
-            crate::transient_history::note_redacted(goose_sid, "turn_start", redacted);
-        }
+        note_cleared(goose_sid, "turn_start", cleared);
         if dropped > 0 {
             tracing::info!(
                 target: "giap::trace",
@@ -3343,8 +3341,8 @@ impl GooseAdapter {
                 use pond_core::user_data::domain::member_profile::{
                     profile_order, render_profile_led_by,
                 };
-                // An earlier turn's envelope stays in the history, so what it showed is still in
-                // front of the model; only the rest is news.
+                // An earlier turn's envelope stays in the history, all but its phone's place, so
+                // the memories it showed are still in front of the model; only the rest is news.
                 let earlier = self.earlier_user_texts(&goose_sid).await;
                 let mut fresh: Vec<MemoryFragment> = offered
                     .iter()
@@ -3971,8 +3969,8 @@ impl GooseAdapter {
             heard: request.audio.iter().any(|clip| clip.heard_as.is_some()),
             device_place: request
                 .device_place
-                .as_deref()
-                .and_then(pond_core::user_data::services::location::device_place_note),
+                .as_ref()
+                .map(pond_core::user_data::services::location::device_place_note),
             device_locked: request.device_locked,
         }
         .render();
@@ -4000,10 +3998,13 @@ impl GooseAdapter {
         // ── History rewrite ──────────────────────────────────────────────
         // Goose owns compaction; the image cap stays because a cold rebuild runs the mmproj
         // encoder on every image kept (0.7-2.7 s each), a cost goose can't see. The sweep travels with the stream
-        // and clears this turn's transient results however the turn ends.
-        let turn_sweep = self
+        // and clears this turn's transient results and phone's place however the turn ends.
+        let mut turn_sweep = self
             .transient_sweeps
             .begin(&goose_sid, self.session_manager.clone());
+        if request.device_place.is_some() {
+            turn_sweep.note_place();
+        }
         self.rewrite_history_at_turn_start(&goose_sid, &turn_sweep)
             .await;
 
@@ -4054,7 +4055,8 @@ impl GooseAdapter {
                     .map(String::as_str),
             )
             .with_visitor(request.from_visitor)
-            .with_device_locked(request.device_locked),
+            .with_device_locked(request.device_locked)
+            .with_device_place(request.device_place.clone()),
             cancel_token.clone(),
         );
 
@@ -7226,6 +7228,7 @@ mod tests {
         assert!(at("self.permitted_groups(&turn_scope, request.from_visitor)") < visitor);
         assert!(at(".with_visitor(request.from_visitor)") > authority);
         assert!(at(".with_device_locked(request.device_locked)") > authority);
+        assert!(at(".with_device_place(request.device_place.clone())") > authority);
         assert!(at("prompt_builder::VISITOR_RULE") < allow_set);
         // Nor is what the camera sees written into the turn's own words.
         let gate = at("if !is_voice && !request.from_visitor {");
@@ -8773,8 +8776,10 @@ mod tests {
     /// Where the phone is rides inside the turn's context, after the words, and only when shared.
     #[test]
     fn a_shared_phone_place_rides_in_the_system_context_only() {
-        let note =
-            pond_core::user_data::services::location::device_place_note("Westlands, Nairobi");
+        use pond_core::user_data::domain::device_place::DevicePlace;
+        let note = DevicePlace::new(Some("Westlands, Nairobi"), None)
+            .as_ref()
+            .map(pond_core::user_data::services::location::device_place_note);
         let shared = TurnEnvelope {
             message: "where am I",
             device_place: note.clone(),
@@ -8791,6 +8796,50 @@ mod tests {
         }
         .render();
         assert!(!unshared.contains("phone is in"));
+    }
+
+    /// A past turn's stored message is the one it would have been with no place shared.
+    #[test]
+    fn a_past_turns_envelope_loses_its_place_and_nothing_else() {
+        use pond_core::user_data::domain::device_place::DevicePlace;
+        let envelope = |place: Option<&str>| {
+            TurnEnvelope {
+                message: "where am I",
+                memories: "- Likes ginger tea",
+                device_place: DevicePlace::new(place, None)
+                    .as_ref()
+                    .map(pond_core::user_data::services::location::device_place_note),
+                device_locked: true,
+                ..Default::default()
+            }
+            .render()
+        };
+        let steered = |text: String| format!("{text}\n\n{EMPTY_TURN_STEER}");
+        let stored = [
+            Message::user().with_text(envelope(Some("Westlands, Nairobi"))),
+            Message::user().with_text(steered(envelope(Some("Westlands, Nairobi")))),
+        ];
+        let (after, cleared) =
+            crate::transient_history::redact(&stored).expect("two messages carry the place");
+        assert_eq!(cleared.places, 2);
+        assert_eq!(after[0].as_concat_text(), envelope(None));
+        assert_eq!(after[1].as_concat_text(), steered(envelope(None)));
+        assert!(crate::transient_history::redact(&after).is_none());
+    }
+
+    /// A turn that carried a place owes the store a sweep, noted before anything can end it.
+    #[test]
+    fn a_turn_with_a_place_owes_a_sweep() {
+        let lines = stream_body_code();
+        let at = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("`{needle}` is gone from the turn; re-anchor this test"))
+        };
+        let noted = at("turn_sweep.note_place();");
+        assert!(lines[noted - 1].contains("request.device_place.is_some()"));
+        assert!(noted < at("self.rewrite_history_at_turn_start("));
     }
 
     /// A locked phone's turn says why it has no personal tools, in its context and only then.

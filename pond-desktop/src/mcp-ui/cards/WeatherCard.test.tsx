@@ -127,3 +127,31 @@ describe("WeatherCard with nothing to draw", () => {
     expect(screen.getByText("The weather service did not answer.")).toBeTruthy();
   });
 });
+
+describe("whose place the weather is for", () => {
+  const current = { location: "Westlands, Nairobi", temperature: 21, condition: "Fog" };
+  const forecast = { location: "Westlands, Nairobi", forecast: days(2) };
+  const LABELS = /^(Home|Where your phone is)$/;
+
+  it.each([
+    ["home", "Home"],
+    ["phone", "Where your phone is"],
+  ])("is said for %s, on a reading and on a forecast", (place_kind, words) => {
+    for (const data of [current, forecast]) {
+      render(<WeatherCard data={{ ...data, place_kind }} toolName={TOOL} />);
+      expect(screen.getByText("Westlands, Nairobi")).toBeTruthy();
+      expect(screen.getByText(LABELS).textContent).toBe(words);
+      cleanup();
+    }
+  });
+
+  it("is not said for a place asked for by name, nor twice when it is the place's name", () => {
+    for (const data of [current, forecast, { ...current, place_kind: "elsewhere" }]) {
+      render(<WeatherCard data={data} toolName={TOOL} />);
+      expect(screen.queryByText(LABELS)).toBeNull();
+      cleanup();
+    }
+    render(<WeatherCard data={{ ...current, location: "Home", place_kind: "home" }} toolName={TOOL} />);
+    expect(screen.getAllByText(LABELS)).toHaveLength(1);
+  });
+});

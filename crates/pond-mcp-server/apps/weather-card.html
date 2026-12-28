@@ -52,6 +52,11 @@
     gap: 6px;
   }
   .location svg { flex-shrink: 0; }
+  .place-kind {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--fg-muted);
+  }
   .refresh-btn {
     display: inline-flex;
     align-items: center;
@@ -278,6 +283,9 @@ window.addEventListener("message", (event) => {
 });
 
 // ── Refresh ─────────────────────────────────────────────────────────
+// The place the card shows, asked for again by name: with none, the tool would answer for home.
+let refreshLocation = "home";
+
 async function refresh() {
   const btn = document.querySelector(".refresh-btn");
   if (btn) {
@@ -287,7 +295,7 @@ async function refresh() {
   try {
     const result = await sendRequest("tools/call", {
       name: "get_current_weather",
-      arguments: {}
+      arguments: { location: refreshLocation }
     });
     const text = result?.content?.[0]?.text;
     if (text) {
@@ -365,6 +373,9 @@ function escapeHtml(str) {
   return div.innerHTML;
 }
 
+// Whose place it is; a place asked for by name, or a result from before the field, has neither.
+const PLACE_KINDS = { home: "Home", phone: "Where your phone is" };
+
 // ── Render ──────────────────────────────────────────────────────────
 function renderWeather(data) {
   if (!data || (!data.temperature && !data.location)) {
@@ -383,13 +394,23 @@ function renderWeather(data) {
   const precip = data.precipitation != null ? data.precipitation : "--";
   const sunrise = data.sunrise || null;
   const sunset = data.sunset || null;
+  const isPhone = data.place_kind === "phone";
+  const placeKind = isPhone || data.place_kind === "home" ? PLACE_KINDS[data.place_kind] : null;
+  refreshLocation = placeKind ? "home" : location;
 
   let html = '<div class="card">';
 
   // Header
   html += '<div class="header">';
-  html += '<div class="location">' + ICONS.pin + ' ' + escapeHtml(location) + '</div>';
-  html += '<button class="refresh-btn" onclick="refresh()">' + ICONS.refresh + ' Refresh</button>';
+  html += '<div class="location">' + ICONS.pin + ' ' + escapeHtml(location);
+  if (placeKind && placeKind !== location) {
+    html += ' <span class="place-kind">' + placeKind + '</span>';
+  }
+  html += '</div>';
+  // The Pond keeps a phone's place for one message only, so that card cannot be asked for again.
+  if (!isPhone) {
+    html += '<button class="refresh-btn" onclick="refresh()">' + ICONS.refresh + ' Refresh</button>';
+  }
   html += '</div>';
 
   // Main display

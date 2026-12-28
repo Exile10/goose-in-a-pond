@@ -2305,9 +2305,13 @@ struct ChatRequest {
     #[serde(skip)]
     deep_research_for: Option<String>,
     /// Where the asking phone is now, as its app named it, only while the person has turned on
-    /// telling Goose where the phone is. A place name, never coordinates; rides this turn only.
+    /// telling Goose where the phone is. Serves this turn only ([`phone_place`]).
     #[serde(default)]
     device_place: Option<String>,
+    /// The same place as `{lat, lon}`, rounded to about 1 km by the app and again here. Kept as
+    /// raw JSON so a wrong value is dropped and the message still answered.
+    #[serde(default)]
+    device_place_at: Option<Value>,
     /// The asking phone is locked (the app's voice orb opened over the lock screen): this turn
     /// runs as an unidentified speaker's, with no personal data or tools, until it is unlocked.
     #[serde(default)]
@@ -4320,7 +4324,7 @@ async fn drive_turn(
         deep_research_task: deep_research_task.clone(),
         deep_research_clarify,
         interview: interview.map(|turn| turn.context),
-        device_place: req.device_place.clone(),
+        device_place: phone_place(&req),
         device_locked: req.device_locked,
         from_visitor,
     };
@@ -7550,8 +7554,8 @@ fn keep_camera_login(sent: &mut String, stored: &str) {
     }
 }
 
-/// The trimmed name to geocode on save, if any. A coordinate edit is a value change, not key
-/// presence: the Settings page echoes every key on each save.
+/// The trimmed name to geocode on save (`Geocoder::geocode_exact`), if any. A coordinate edit is a
+/// value change, not key presence: the Settings page echoes every key on each save.
 #[allow(clippy::too_many_arguments)]
 fn geocode_target(
     merged_name: &str,
@@ -7928,7 +7932,8 @@ pub(crate) async fn update_settings(
         current.weather_longitude,
     ) {
         let geocoder = pond_adapters_weather::Geocoder::new(state.http_client.clone());
-        match geocoder.geocode(&name).await {
+        // Exact: the name is kept as typed, so a wider place's centre would pass for this one.
+        match geocoder.geocode_exact(&name).await {
             // A new spelling of the place a phone or a person pinned keeps the pin: replacing it
             // with the town's centre is how a Find my location away from home undid a phone's fix.
             Ok(geo) if current.precise_location_is_near(geo.latitude, geo.longitude) => {
@@ -21095,6 +21100,7 @@ async fn run_recipe(
         deep_research_clarified: false,
         deep_research_for: None,
         device_place: None,
+        device_place_at: None,
         device_locked: false,
         sent_by_member: crate::member_access::sent_by_member(&state, &caller).await,
     };
@@ -22817,6 +22823,35 @@ async fn decide_proposal(
         // Said out loud because the word "approved" invites the other reading.
         "executed": false,
     })))
+}
+
+/// Where the asking phone is, from the name and the point its app sent. A point that is not one on
+/// Earth is dropped. The log says only what came, never the place.
+fn phone_place(
+    req: &ChatRequest,
+) -> Option<pond_core::user_data::domain::device_place::DevicePlace> {
+    use pond_core::user_data::domain::device_place::{DevicePlace, PlacePoint};
+    let point = req
+        .device_place_at
+        .as_ref()
+        .and_then(|at| PlacePoint::rounded(at.get("lat")?.as_f64()?, at.get("lon")?.as_f64()?));
+    let place = DevicePlace::new(req.device_place.as_deref(), point);
+    if req.device_place_at.is_some() && point.is_none() {
+        tracing::warn!(
+            kind = "turn_phone_place_point_refused",
+            named = place.is_some(),
+            "a phone sent a position that is no point on Earth; it is not used"
+        );
+    }
+    if let Some(place) = &place {
+        tracing::info!(
+            kind = "turn_phone_place",
+            named = place.name().is_some(),
+            point = place.point().is_some(),
+            "a turn came with where the phone is"
+        );
+    }
+    place
 }
 
 /// A turn from a locked phone is an unidentified speaker's, whoever the phone belongs to: the
@@ -26258,5 +26293,56 @@ mod locked_turn_tests {
     #[test]
     fn a_locked_phone_asks_as_an_unidentified_speaker() {
         assert_eq!(locked_turn_scope("s"), ProfileScope::Guest);
+    }
+}
+
+#[cfg(test)]
+mod phone_place_tests {
+    use super::{phone_place, ChatRequest};
+    use serde_json::json;
+
+    fn asked(extra: serde_json::Value) -> ChatRequest {
+        let mut body = json!({"message": "what's the weather?"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(body).expect("the message must still be accepted")
+    }
+
+    #[test]
+    fn the_name_and_the_point_reach_the_turn_and_the_point_is_rounded_again() {
+        let place = phone_place(&asked(json!({
+            "device_place": "Westlands, Nairobi",
+            "device_place_at": {"lat": -1.267612, "lon": 36.810843},
+        })))
+        .unwrap();
+        assert_eq!(place.name(), Some("Westlands, Nairobi"));
+        let at = place.point().unwrap();
+        assert_eq!((at.lat(), at.lon()), (-1.27, 36.81));
+    }
+
+    #[test]
+    fn a_wrong_point_is_dropped_and_the_name_kept() {
+        for wrong in [
+            json!({"lat": 200, "lon": 36.8}),
+            json!({"lat": "north", "lon": 36.8}),
+            json!({"lat": -1.27}),
+            json!("Westlands"),
+            json!([]),
+        ] {
+            let place = phone_place(&asked(json!({
+                "device_place": "Westlands",
+                "device_place_at": wrong,
+            })))
+            .unwrap();
+            assert_eq!(place.point(), None);
+            assert_eq!(place.name(), Some("Westlands"));
+        }
+    }
+
+    #[test]
+    fn a_turn_without_a_place_has_none_and_an_unknown_field_is_accepted() {
+        assert!(phone_place(&asked(json!({"a_later_field": true}))).is_none());
+        assert!(phone_place(&asked(json!({"device_place_at": null}))).is_none());
     }
 }

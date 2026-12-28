@@ -480,8 +480,8 @@ fn no_request_dto_on_a_turn_route_has_a_device_field() {
         let end = rest
             .find("\n}")
             .unwrap_or_else(|| panic!("{dto} has no closing brace at column 0"));
-        // `device_place` is where the phone says it is, a place name for the turn's context
-        // (capped and cleaned by `device_place_note`), never which device is asking.
+        // `device_place` and `device_place_at` are where the phone says it is, a name and a rounded
+        // point for the turn (cleaned by `DevicePlace::new`), never which device is asking.
         // `device_locked` is the phone's own lock state, which only ever narrows the turn to
         // `Guest`; it names no device either.
         let body = &rest[..end]

@@ -1062,7 +1062,8 @@ crates:
 - the key, the stub and the reader;
 - `stub_owed`, which says whether a stored result must be reduced and to what: one text block
   holding the stub, no structured content, its marker kept;
-- `sweep_due`, which says when a turn sweeps.
+- `sweep_due`, which says when a turn sweeps: also after a turn whose phone sent its place, whose
+  line in the message the same rewrite takes out (2026-12-28).
 
 `pond-adapters-goose/src/transient_history.rs` is the glue: it maps goose's messages onto that
 rule, rewrites the conversation, and holds the lock.

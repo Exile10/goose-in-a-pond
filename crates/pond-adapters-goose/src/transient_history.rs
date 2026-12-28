@@ -1,6 +1,7 @@
-//! Transient tool results in goose's own session store. The model reads such a result whole for
-//! the rest of its turn; once the turn is over, however it ended, the stored conversation keeps
-//! only the stub the result's `_meta` names (`pond_core::mcp::domain::transient_result`).
+//! What goose's own session store must not keep past the turn that used it, however it ended:
+//! a transient tool result, of which only the stub its `_meta` names stays
+//! (`pond_core::mcp::domain::transient_result`), and the line saying where the asking phone was
+//! (`pond_core::user_data::services::location::without_device_place`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +13,7 @@ use goose::session::SessionManager;
 use pond_core::mcp::domain::transient_result::{
     keep_from_meta, stub_owed, sweep_due, StoredResult, SweepPoint,
 };
+use pond_core::user_data::services::location::without_device_place;
 use rmcp::model::{CallToolResult, ContentBlock};
 
 /// The stub a result asks history to keep in its place; `None` for a result kept whole.
@@ -47,22 +49,46 @@ fn owed_stub(content: &MessageContent) -> Option<String> {
     })
 }
 
-/// `messages` with every transient tool response reduced to its stub, and how many were; `None`
-/// when none was owed, so an unchanged conversation is never rewritten. Ids, roles and every
-/// other part stay as they were: a provider rejects a tool response re-keyed from its call.
-pub(crate) fn redact(messages: &[Message]) -> Option<(Vec<Message>, usize)> {
-    if !messages
-        .iter()
-        .any(|m| m.content.iter().any(|c| owed_stub(c).is_some()))
-    {
+/// `content`'s text without the phone's place; `None` when it carries none.
+fn placeless(content: &MessageContent) -> Option<String> {
+    match content {
+        MessageContent::Text(said) => without_device_place(&said.text),
+        _ => None,
+    }
+}
+
+/// What a rewrite took out of a stored conversation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Cleared {
+    /// Tool results reduced to their stubs.
+    pub(crate) results: usize,
+    /// Messages that lost the line saying where the phone was.
+    pub(crate) places: usize,
+}
+
+/// `messages` with every transient tool response reduced to its stub and every phone's place
+/// gone, and how many of each; `None` when nothing was owed, so an unchanged conversation is never
+/// rewritten. Ids, roles and every other part stay as they were: a provider rejects a tool response
+/// re-keyed from its call.
+pub(crate) fn redact(messages: &[Message]) -> Option<(Vec<Message>, Cleared)> {
+    if !messages.iter().any(|m| {
+        m.content
+            .iter()
+            .any(|c| owed_stub(c).is_some() || placeless(c).is_some())
+    }) {
         return None;
     }
-    let mut redacted = 0usize;
+    let mut cleared = Cleared::default();
     let rebuilt = messages
         .iter()
         .map(|message| {
             let mut kept = message.clone();
             for part in kept.content.iter_mut() {
+                if let Some(text) = placeless(part) {
+                    *part = MessageContent::text(text);
+                    cleared.places += 1;
+                    continue;
+                }
                 let Some(keep) = owed_stub(part) else {
                     continue;
                 };
@@ -72,54 +98,72 @@ pub(crate) fn redact(messages: &[Message]) -> Option<(Vec<Message>, usize)> {
                     };
                     let kept_result = as_kept(result, &keep);
                     response.tool_result = Ok(kept_result);
-                    redacted += 1;
+                    cleared.results += 1;
                 }
             }
             kept
         })
         .collect();
-    Some((rebuilt, redacted))
+    Some((rebuilt, cleared))
 }
 
-/// Rewrite `goose_sid`'s stored conversation so no transient result outlives its turn. The caller
-/// holds that conversation's rewrite lock. Returns how many results were reduced.
-pub(crate) async fn sweep(manager: &SessionManager, goose_sid: &str, when: &'static str) -> usize {
-    let Ok(session) = manager.get_session(goose_sid, true).await else {
-        return 0;
+/// Rewrite `goose_sid`'s stored conversation so nothing [`redact`] clears outlives its turn. The
+/// caller holds that conversation's rewrite lock.
+pub(crate) async fn sweep(manager: &SessionManager, goose_sid: &str, when: &'static str) {
+    let session = match manager.get_session(goose_sid, true).await {
+        Ok(session) => session,
+        Err(e) => {
+            tracing::warn!(
+                goose_sid = %goose_sid,
+                when,
+                error = %e,
+                "a conversation could not be read to clear what its turn left; the next turn retries"
+            );
+            return;
+        }
     };
     let Some(conversation) = session.conversation else {
-        return 0;
+        return;
     };
-    let Some((messages, redacted)) = redact(conversation.messages()) else {
-        return 0;
+    let Some((messages, cleared)) = redact(conversation.messages()) else {
+        return;
     };
     match manager
         .replace_conversation(goose_sid, &Conversation::new_unvalidated(messages))
         .await
     {
-        Ok(()) => {
-            note_redacted(goose_sid, when, redacted);
-            redacted
-        }
-        Err(e) => {
-            tracing::warn!(
-                goose_sid = %goose_sid,
-                error = %e,
-                "a transient tool result could not be reduced to its stub; the next turn retries"
-            );
-            0
-        }
+        Ok(()) => note_cleared(goose_sid, when, cleared),
+        Err(e) => tracing::warn!(
+            goose_sid = %goose_sid,
+            when,
+            results = cleared.results,
+            places = cleared.places,
+            error = %e,
+            "what a turn left in the conversation could not be cleared; the next turn retries"
+        ),
     }
 }
 
-pub(crate) fn note_redacted(goose_sid: &str, when: &'static str, redacted: usize) {
-    tracing::info!(
-        target: "giap::trace",
-        kind = "transient_redacted",
-        goose_sid = %goose_sid,
-        when,
-        redacted,
-    );
+/// Logs what a rewrite cleared, by count: never a result's text or a place.
+pub(crate) fn note_cleared(goose_sid: &str, when: &'static str, cleared: Cleared) {
+    if cleared.results > 0 {
+        tracing::info!(
+            target: "giap::trace",
+            kind = "transient_redacted",
+            goose_sid = %goose_sid,
+            when,
+            redacted = cleared.results,
+        );
+    }
+    if cleared.places > 0 {
+        tracing::info!(
+            target: "giap::trace",
+            kind = "phone_place_cleared",
+            goose_sid = %goose_sid,
+            when,
+            messages = cleared.places,
+        );
+    }
 }
 
 /// One conversation's turns, as the rewrites between them see them.
@@ -155,20 +199,22 @@ impl TransientSweeps {
             goose_sid: goose_sid.to_string(),
             manager,
             saw_transient: false,
+            carried_place: false,
             finished: false,
         }
     }
 }
 
-/// One turn's duty to leave no transient result in the store. [`TurnSweep::finish`] discharges it
-/// when the turn ends on its own; dropping it unfinished (a cancel, an early return) hands the
-/// sweep to a task.
+/// One turn's duty to leave nothing [`redact`] clears in the store. [`TurnSweep::finish`]
+/// discharges it when the turn ends on its own; dropping it unfinished (a cancel, an early
+/// return) hands the sweep to a task.
 pub(crate) struct TurnSweep {
     turns: Arc<ConversationTurns>,
     generation: u64,
     goose_sid: String,
     manager: Arc<SessionManager>,
     saw_transient: bool,
+    carried_place: bool,
     finished: bool,
 }
 
@@ -182,11 +228,17 @@ impl TurnSweep {
         self.saw_transient = true;
     }
 
+    /// The turn's message says where the phone is.
+    pub(crate) fn note_place(&mut self) {
+        self.carried_place = true;
+    }
+
     /// The turn ended on its own: sweep, when due, before the caller hears it is done.
     pub(crate) async fn finish(&mut self) {
         self.finished = true;
         if !sweep_due(SweepPoint::TurnEnd {
             saw_transient: self.saw_transient,
+            carried_place: self.carried_place,
         }) {
             return;
         }
@@ -268,8 +320,14 @@ mod tests {
     #[test]
     fn a_transient_result_is_reduced_to_its_stub_and_nothing_else_moves() {
         let messages = turn(search_result());
-        let (redacted, count) = redact(&messages).expect("one result was owed its stub");
-        assert_eq!(count, 1);
+        let (redacted, cleared) = redact(&messages).expect("one result was owed its stub");
+        assert_eq!(
+            cleared,
+            Cleared {
+                results: 1,
+                places: 0
+            }
+        );
         assert_eq!(redacted.len(), messages.len());
         for (before, after) in messages.iter().zip(&redacted) {
             assert_eq!(before.id, after.id);
@@ -312,7 +370,7 @@ mod tests {
         assert!(redact(&turn(plain)).is_none());
     }
 
-    async fn stored_session(dir: &std::path::Path) -> (Arc<SessionManager>, String) {
+    async fn empty_session(dir: &std::path::Path) -> (Arc<SessionManager>, String) {
         let manager = Arc::new(SessionManager::new(dir.to_path_buf()));
         let session = manager
             .create_session(
@@ -323,10 +381,72 @@ mod tests {
             )
             .await
             .unwrap();
-        for message in turn(search_result()) {
-            manager.add_message(&session.id, &message).await.unwrap();
-        }
         (manager, session.id)
+    }
+
+    async fn stored_session(dir: &std::path::Path) -> (Arc<SessionManager>, String) {
+        let (manager, id) = empty_session(dir).await;
+        for message in turn(search_result()) {
+            manager.add_message(&id, &message).await.unwrap();
+        }
+        (manager, id)
+    }
+
+    /// A message as a turn renders it, its phone in `place`, with a memory shown beside it.
+    fn asked_from(place: &str) -> Message {
+        use pond_core::user_data::domain::device_place::DevicePlace;
+        use pond_core::user_data::services::location::device_place_note;
+        let note = device_place_note(&DevicePlace::new(Some(place), None).unwrap());
+        Message::user().with_text(format!(
+            "<user-message>\nWhere am I?\n</user-message>\n<system-context>\n{note}\n\
+             <memories>\n- Likes ginger tea\n</memories>\n</system-context>"
+        ))
+    }
+
+    /// The person moves between two turns of one conversation: neither place outlives its turn.
+    #[tokio::test]
+    async fn a_phones_place_leaves_the_store_with_its_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, id) = empty_session(dir.path()).await;
+        let sweeps = TransientSweeps::default();
+        for place in ["Westlands", "Mombasa"] {
+            let mut turn = sweeps.begin(&id, manager.clone());
+            turn.note_place();
+            manager.add_message(&id, &asked_from(place)).await.unwrap();
+            let during = stored_text(&manager, &id).await;
+            assert!(during.contains(place), "{during}");
+            assert_eq!(during.matches("phone is in").count(), 1, "{during}");
+            turn.finish().await;
+
+            let after = stored_text(&manager, &id).await;
+            assert!(!after.contains(place), "{after}");
+            assert!(!after.contains("phone is in"), "{after}");
+        }
+        let stored = stored_text(&manager, &id).await;
+        assert_eq!(stored.matches("Where am I?").count(), 2, "{stored}");
+        assert_eq!(stored.matches("Likes ginger tea").count(), 2, "{stored}");
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_turns_place_is_cleared_by_a_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, id) = empty_session(dir.path()).await;
+        let sweeps = TransientSweeps::default();
+        let turn = sweeps.begin(&id, manager.clone());
+        manager
+            .add_message(&id, &asked_from("Westlands"))
+            .await
+            .unwrap();
+        drop(turn);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while stored_text(&manager, &id).await.contains("Westlands") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dropped turn's place was never cleared"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     async fn stored_text(manager: &SessionManager, id: &str) -> String {
