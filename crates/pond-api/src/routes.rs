@@ -52,7 +52,7 @@ use pond_core::user_data::ports::device_attribution::DeviceAttribution;
 use pond_core::user_data::ports::device_registry::RegisterDeviceRequest;
 use pond_core::user_data::ports::face_recognition::FaceRecognition;
 use pond_core::user_data::ports::scheduler::{
-    CreateScheduleRequest, SchedulerPort, UpdateScheduleRequest,
+    CreateScheduleRequest, EditRefused, SchedulerPort, UpdateScheduleRequest,
 };
 use pond_core::user_data::ports::session_storage::SessionStorageError;
 use pond_core::user_data::services::audited_settings_repository::record_config_change;
@@ -13855,6 +13855,7 @@ async fn create_schedule(
         timezone: api_req.timezone.unwrap_or_else(|| "UTC".to_string()),
         kind,
         made_by: maker,
+        by_unknown: false,
     };
 
     match scheduler.create_task(req).await {
@@ -14093,7 +14094,9 @@ async fn refuse_anothers_schedule(
     Err(permission_denied(state, reason, grantable_by).await)
 }
 
-/// `PUT /api/v1/schedules/:id` — update an existing scheduled task.
+/// `PUT /api/v1/schedules/:id` — update an existing scheduled task. One an unknown voice set or
+/// reworded is the home's own again once a member saves the words they saw; without them it stays
+/// held, since it may have been reworded after their app read it.
 async fn update_schedule(
     State(state): State<Arc<AppState>>,
     caller: crate::member_access::Caller,
@@ -14121,7 +14124,7 @@ async fn update_schedule(
         }
     };
 
-    // Refused here, not by the store, so a 404 still means only that there is no such task.
+    // Refused here with the reason, before anything is looked up.
     match &api_req.kind {
         Some(TaskKind::SensorTrigger(spec)) => {
             if let Some((status, body)) = rule_spec_rejection(spec) {
@@ -14167,22 +14170,32 @@ async fn update_schedule(
             return permission_denied(&state, reason, grantable_by).await;
         }
     }
-    // A new prompt keeps a member's reminder theirs.
-    let kind = match (asked_kind, api_req.prompt) {
-        (Some(kind), _) => Some(kind),
-        (None, Some(prompt)) => {
-            let current = scheduler
-                .list_tasks()
-                .await
-                .ok()
-                .and_then(|tasks| tasks.into_iter().find(|t| t.id == id));
-            Some(match current {
-                Some(task) => task.kind.with_prompt(prompt),
-                None => TaskKind::AgentPrompt { prompt },
-            })
+    let current = match scheduler.list_tasks().await {
+        Ok(tasks) => tasks.into_iter().find(|t| t.id == id),
+        Err(e) => {
+            tracing::error!(error = %e, schedule_id = %id, "could not read a schedule to edit it");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("could not read the schedules: {e}")})),
+            );
         }
-        (None, None) => None,
     };
+    let Some(current) = current else {
+        tracing::info!(schedule_id = %id, "an edit named a schedule that is not there");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("task '{id}' not found")})),
+        );
+    };
+    // A new prompt keeps a member's reminder theirs.
+    let kind = asked_kind.or_else(|| {
+        api_req
+            .prompt
+            .map(|prompt| current.kind.with_prompt(prompt))
+    });
+    // Guests and unlinked devices were refused above. Only a task's run reads the mark, so only a
+    // task waits for its words.
+    let made_the_homes = kind.is_some() || !matches!(current.kind, TaskKind::AgentPrompt { .. });
 
     let req = UpdateScheduleRequest {
         ask_if_missed: api_req.ask_if_missed,
@@ -14192,15 +14205,38 @@ async fn update_schedule(
         kind,
         fire_at: api_req.fire_at,
         once: api_req.once,
+        by_unknown: made_the_homes.then_some(false),
     };
 
     match scheduler.update_task(&id, req).await {
         Ok(task) => {
+            tracing::info!(
+                kind = "schedule_changed",
+                schedule_id = %task.id,
+                private = task.kind.member().is_some(),
+                was_by_unknown = current.by_unknown,
+                by_unknown = task.by_unknown,
+                "a schedule was edited"
+            );
             let reader = reminder_reader(&state, &caller).await;
             let shown = shown_to(reader.as_deref(), vec![task]).pop();
             (StatusCode::OK, Json(json!(shown)))
         }
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
+        Err(e) => {
+            let status = match e.downcast_ref::<EditRefused>() {
+                Some(EditRefused::Invalid(_)) => StatusCode::BAD_REQUEST,
+                Some(EditRefused::NotFound { .. }) => StatusCode::NOT_FOUND,
+                None => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            tracing::warn!(
+                kind = "schedule_edit_failed",
+                schedule_id = %id,
+                status = status.as_u16(),
+                error = %e,
+                "a schedule was not edited"
+            );
+            (status, Json(json!({"error": e.to_string()})))
+        }
     }
 }
 
@@ -14594,6 +14630,7 @@ async fn create_rule(
         timezone: "UTC".to_string(),
         kind: TaskKind::SensorTrigger(req.spec),
         made_by: crate::member_access::member_of(&state, &caller).await,
+        by_unknown: false,
     };
     match scheduler.create_task(create).await {
         Ok(task) => match rule_view(&task) {
@@ -14679,6 +14716,7 @@ async fn update_rule(
         kind: Some(TaskKind::SensorTrigger(req.spec)),
         fire_at: None,
         once: false,
+        by_unknown: Some(false),
     };
     match scheduler.update_task(&id, update).await {
         Ok(task) => match rule_view(&task) {
@@ -25164,6 +25202,7 @@ mod tests {
                 next_run: None,
                 created_at: chrono::Utc::now(),
                 made_by: None,
+                by_unknown: false,
             }
         }
 

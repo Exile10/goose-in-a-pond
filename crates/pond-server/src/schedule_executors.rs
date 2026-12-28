@@ -1281,6 +1281,7 @@ mod tests {
                 once: false,
                 ask_if_missed: false,
                 made_by: None,
+                by_unknown: false,
             };
             scheduler.create_task(request).await.unwrap();
         }
@@ -1367,7 +1368,8 @@ mod tests {
         assert!(requests[0].unattended);
     }
 
-    /// Grace is alone at home; Ada was a guest there, and her timer outlived her.
+    /// Grace is alone at home; Ada was a guest there, and her timer outlived her. A stranger set one
+    /// while others lived there. Each run sent as a visitor's reads no camera and no sensor history.
     #[tokio::test]
     async fn what_a_removed_guest_left_runs_as_nobody_even_in_a_home_of_one() {
         use pond_core::user_data::ports::scheduler::CreateScheduleRequest;
@@ -1387,11 +1389,12 @@ mod tests {
         };
         let later = chrono::Utc::now() + chrono::Duration::hours(1);
         let ada = || Some("ada".to_string());
-        for (id, made_by, fire_at) in [
-            ("hers", Some(grace), None),
-            ("anyones", None, None),
-            ("timer-adas", ada(), Some(later)),
-            ("timer-adas-repeating", ada(), None),
+        for (id, made_by, fire_at, by_unknown) in [
+            ("hers", Some(grace), None, false),
+            ("anyones", None, None, false),
+            ("timer-adas", ada(), Some(later), false),
+            ("timer-adas-repeating", ada(), None, false),
+            ("strangers", None, None, true),
         ] {
             let request = CreateScheduleRequest {
                 id: id.into(),
@@ -1403,6 +1406,7 @@ mod tests {
                 once: false,
                 ask_if_missed: false,
                 made_by,
+                by_unknown,
             };
             schedules.create_task(request).await.unwrap();
         }
@@ -1413,6 +1417,7 @@ mod tests {
             "anyones",
             "timer-adas",
             "timer-adas-repeating",
+            "strangers",
             "deleted-meanwhile",
         ] {
             executor.execute(id, &kind).await.unwrap();
@@ -1430,6 +1435,7 @@ mod tests {
             [
                 (ProfileScope::Household, false),
                 (ProfileScope::Household, false),
+                (ProfileScope::Guest, true),
                 (ProfileScope::Guest, true),
                 (ProfileScope::Guest, true),
                 (ProfileScope::Guest, true)

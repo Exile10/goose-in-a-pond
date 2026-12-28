@@ -125,6 +125,7 @@ impl SchedulerPort for InMemoryScheduler {
             currently_running: false,
             created_at: chrono::Utc::now(),
             made_by: req.made_by,
+            by_unknown: req.by_unknown,
         };
         guard.insert(req.id, schedule.clone());
         Ok(schedule)
@@ -904,6 +905,7 @@ async fn the_first_answer_to_a_missed_run_settles_it_and_a_second_is_a_conflict(
             },
             ask_if_missed: true,
             made_by: None,
+            by_unknown: false,
         })
         .await
         .unwrap();
@@ -1058,6 +1060,7 @@ async fn household_with_lizs_reminder() -> (household::Household, Arc<InMemorySc
                 prompt: "Take the tablets".into(),
             },
             made_by: None,
+            by_unknown: false,
         })
         .await
         .unwrap();

@@ -1855,7 +1855,7 @@ See [architecture/scheduling.md](architecture/scheduling.md).
 ## Schedules
 
 Every schedule route answers `503 {"error":"scheduler not configured"}` when the scheduler did not
-start. A task is `Schedule {id, label, cron, fire_at, timezone, kind, paused, currently_running, last_run, next_run, created_at, ask_if_missed, missed_run, made_by}`, where `missed_run` is `{due_at}` while a missed run waits for an answer and `null` otherwise;
+start. A task is `Schedule {id, label, cron, fire_at, timezone, kind, paused, currently_running, last_run, next_run, created_at, ask_if_missed, missed_run, made_by, by_unknown}`, where `missed_run` is `{due_at}` while a missed run waits for an answer and `null` otherwise;
 `kind` is tagged by `type`: `agent_prompt {prompt}`, `webhook {webhook_url}`, `sensor_trigger`,
 `routine {actions}`, where each action is a rule action (`device_power`, `notify`), or
 `member_reminder {profile_id, prompt}`. A `routine` with no action, an `agent_prompt` action or a
@@ -1864,7 +1864,13 @@ back without them.
 
 `made_by` is the profile id of the member who made it, taken from the caller and never from the
 body, or `null` when nobody is known to have: older schedules, timers, and what an unidentified
-voice asked for. A timer's maker is kept but not shown, since anyone in the household may stop one.
+voice asked for. `by_unknown` is `true` when someone Goose did not recognise set or reworded it in chat,
+and its runs then have only a guest's reach. No body sets it. `PUT /schedules/{id}` from someone who
+may change it stores `false` for an `agent_prompt` only when the body carries its words (`prompt` or
+`kind`), changed or not. Without them, an empty body included, the mark stays and the answer still says
+`true`: someone may have reworded it since the caller read it, so a client sends the prompt it showed.
+Any other kind's runs do not read the mark, so any `PUT /schedules/{id}` or `PUT /rules/{id}` clears it.
+Pausing and resuming leave it. A timer's maker is kept but not shown, since anyone in the household may stop one.
 Its maker or the owner changes, pauses, resumes or deletes it. One with no maker is
 the household's, so any member's. Any member runs it or answers its missed run. A guest, and a device
 linked to nobody in a home of several, does none of this. The `403` names the owner, as every role
@@ -1873,7 +1879,7 @@ spoken and shown to everyone, so only a `member_reminder` runs as someone.
 
 To a guest, and a device linked to nobody in a home of several, `GET /schedules`, `/schedules/upcoming`,
 `GET /rules` and `GET /rules/{id}` show a schedule or rule they did not make with its `prompt`,
-`webhook_url` and the words of its actions empty and `made_by` and `last_run` null. Its name, its time,
+`webhook_url` and the words of its actions empty, `made_by` and `last_run` null and `by_unknown` false. Its name, its time,
 whether it is paused, which device or signal a rule watches and which devices it switches stay.
 
 A listing shows a `member_reminder` in full to its member. To anyone else `GET /schedules` and
@@ -1891,7 +1897,7 @@ member, a caller attributed to nobody is that member); see
 | `GET /schedules` | | `[Schedule]` |
 | `POST /schedules` | `ApiCreateScheduleRequest {id?, name (alias label), cron, prompt?, timezone?, kind?, payload?, fire_at?, once?, ask_if_missed?}` | `201` with the task |
 | `GET /schedules/upcoming` | `?limit=` | active tasks by next fire |
-| `PUT /schedules/{id}` | `ApiUpdateScheduleRequest {name?, cron?, timezone?, prompt?, kind?, fire_at?, once?, ask_if_missed?}`; `kind` wins over `prompt` | the task |
+| `PUT /schedules/{id}` | `ApiUpdateScheduleRequest {name?, cron?, timezone?, prompt?, kind?, fire_at?, once?, ask_if_missed?}`; `kind` wins over `prompt` | the task; `400` for a `cron` that never fires, `404` for no such task, and a refused edit changes nothing |
 | `DELETE /schedules/{id}` | | `{deleted}` |
 | `POST /schedules/{id}/pause` | | `{paused}` |
 | `POST /schedules/{id}/resume` | | `{resumed}`; `409 code: "one_shot_time_passed"` for a one-off whose time passed while paused |

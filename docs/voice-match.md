@@ -111,6 +111,23 @@ credit, which `GET /voice/prints` returns, and the phone shows it too:
 > Recognition", Interspeech 2018). Licensed under CC BY 4.0,
 > https://creativecommons.org/licenses/by/4.0/.
 
+## A voice it does not recognise
+
+A turn from a voice that is nobody's in a home of several is an unidentified speaker's. It may set,
+change and stop timers and the home's schedules, and the model is told so (`UNKNOWN_VOICE_RULE`). It
+changes no setting: not the cameras, not the microphone or speaker, and not the list Goose checks on its
+own. What it sets is kept with `by_unknown`, and its runs reach only what guests may use, until a member
+saves it. See [who made a schedule](architecture/scheduling.md#who-made-it-and-who-may-change-it).
+Where schedules are off or not running, as in `pond-server chat --voice`, the model is told that they
+are out of reach (`UNKNOWN_SPEAKER_RULE`).
+
+**This is decided at the wake, not at each sentence.** After a member's recognised wake, a follow-up in
+a voice Goose does not recognise continues their conversation (see above), so it has all of that
+member's reach: it can change the microphone and speaker or the list Goose checks on its own, set their
+reminders, and set schedules recorded as theirs. Someone else in the room can use that until the
+conversation ends. Whether to close it is a decision still to be made: 4r of the
+[PAI-1 document](architecture/pai/01-identity-and-profile-boundaries.md).
+
 ## Not verified
 
 Everything here ran in Mac unit and route tests on 2026-11-02. No enrolment, recognised wake or

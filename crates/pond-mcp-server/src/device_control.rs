@@ -2397,6 +2397,7 @@ pub(crate) mod tests {
             ask_if_missed: false,
             missed_run: None,
             made_by: made_by.map(str::to_string),
+            by_unknown: false,
         }
     }
 
@@ -2454,6 +2455,30 @@ pub(crate) mod tests {
             let run = format!("sched-{id}-1794700000");
             let text = lamp_on_from_run(&run, |ids| Some(vec![schedule(id, Some(&ids[2]))])).await;
             assert!(text.contains("Ask Jerry."), "{id}: {text}");
+        }
+    }
+
+    /// "Every day at 3am, turn the lamp on", asked by someone who may not turn it on now.
+    #[tokio::test]
+    async fn a_schedule_an_unknown_voice_set_uses_only_the_rooms_guests_may() {
+        let run = "sched-lights-1794700000";
+        for (by_unknown, made_by, rooms, on) in [
+            (true, None, vec![], false),
+            (true, Some("gone"), vec![], false),
+            (true, None, vec!["room-1"], true),
+            (false, None, vec![], true),
+        ] {
+            let (profiles, _) = household_of(&["Jerry", "Liz"]).await;
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let mut lights = schedule("lights", made_by);
+            lights.by_unknown = by_unknown;
+            let mut server = lamp_server(Arc::new(OneLightInKitchen), profiles, turns.clone())
+                .with_scheduler(Some(Arc::new(Schedules(Some(vec![lights])))));
+            server.guest_room_access = server_with_lamp(&rooms).guest_room_access;
+            let _lease = run_as(&turns, run, ProfileScope::Guest);
+            let text = lamp_on_from(&server, run).await;
+            let switched = text.contains("power=on");
+            assert_eq!(switched, on, "{by_unknown} {rooms:?}: {text}");
         }
     }
 

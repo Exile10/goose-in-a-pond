@@ -226,7 +226,7 @@ export function Schedules() {
   const [loading, setLoading]             = useState(true);
   const [error, setError]                 = useState<string | null>(null);
   const [actionMsg, setActionMsg]         = useState<string | null>(null);
-  const [actionError, setActionError]     = useState<string | null>(null);
+  const [actionErrors, setActionErrors]   = useState<string[]>([]);
   const [editingSchedule, setEditingSchedule] = useState<Schedule | null>(null);
   const [runningIds, setRunningIds]       = useState<Set<string>>(new Set());
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
@@ -252,6 +252,11 @@ export function Schedules() {
   const [showForm, setShowForm]       = useState(false);
   /** Numbers each opening of the form, so a slow save closes only the one it was sent from. */
   const formOpened = useRef(0);
+  // Read when a slow save fails, to say why in the form only while it is still up.
+  const formShown = useRef(showForm);
+  formShown.current = showForm;
+  /** Why the open form could not be saved. It stays until the next try. */
+  const [formError, setFormError]     = useState<string | null>(null);
   const [name, setName]               = useState("");
   const [prompt, setPrompt]           = useState("");
   const [timezone, setTimezone]       = useState("UTC");
@@ -362,12 +367,26 @@ export function Schedules() {
 
   function flashMsg(msg: string, isError = false) {
     if (isError) {
-      setActionError(msg);
-      setTimeout(() => setActionError(null), 4000);
+      setActionErrors((prev) => (prev.includes(msg) ? prev : [...prev, msg]));
     } else {
       setActionMsg(msg);
       setTimeout(() => setActionMsg(null), 3000);
     }
+  }
+
+  // An open form covers the page, so an error there is timed only once it can be read.
+  const pageCovered = showForm || showRoutineForm;
+  useEffect(() => {
+    if (actionErrors.length === 0 || pageCovered) return;
+    const timer = setTimeout(() => setActionErrors([]), 4000);
+    return () => clearTimeout(timer);
+  }, [actionErrors, pageCovered]);
+
+  /** Says why a save failed: in the form it was sent from, or by name on the page once that has closed. */
+  function saveFailed(form: number, scheduleName: string, e: unknown) {
+    console.warn("[schedules] a schedule could not be saved", e);
+    if (formShown.current && formOpened.current === form) setFormError(String(e));
+    else flashMsg(i18n.t("schedules.notSaved", { name: scheduleName, reason: String(e) }), true);
   }
 
   const pickerCron = useMemo(() => buildCron(repeat, schedCfg), [repeat, schedCfg]);
@@ -391,7 +410,7 @@ export function Schedules() {
   function onceInstant(): Date | null {
     const at = zonedInstant(schedCfg.date, schedCfg.hour, schedCfg.minute, timezone);
     if (Number.isNaN(at.getTime()) || at.getTime() <= Date.now()) {
-      flashMsg(i18n.t("schedules.oncePast"), true);
+      setFormError(i18n.t("schedules.oncePast"));
       return null;
     }
     return at;
@@ -400,6 +419,7 @@ export function Schedules() {
   async function handleCreate() {
     const finalCron = pickerCron.trim();
     if (!name.trim() || !finalCron || !prompt.trim()) return;
+    setFormError(null);
     if (repeat === "once" && !onceInstant()) return;
     const form = formOpened.current;
     setSubmitting(true);
@@ -413,18 +433,13 @@ export function Schedules() {
         once: repeat === "once",
       });
       if (formOpened.current === form) {
-        setName("");
-        setPrompt("");
-        setTimezone("UTC");
-        setExampleKey("Custom");
-        setRepeat("daily");
-        setSchedCfg(defaultConfig());
+        clearFields();
         setShowForm(false);
       }
       flashMsg("Schedule created.");
       load();
     } catch (e) {
-      flashMsg(String(e), true);
+      saveFailed(form, name.trim(), e);
     } finally {
       setSubmitting(false);
     }
@@ -432,13 +447,17 @@ export function Schedules() {
 
   async function handleUpdate() {
     if (!editingSchedule) return;
+    setFormError(null);
     const form = formOpened.current;
     setSubmitting(true);
     try {
       const base = editBaseline ?? { name: "", prompt: "", timezone: "", timing: "" };
       const patch: { name?: string; cron?: string; prompt?: string; timezone?: string; fire_at?: string } = {};
       if (name.trim() && name.trim() !== base.name) patch.name = name.trim();
-      if (prompt.trim() && prompt.trim() !== base.prompt) patch.prompt = prompt.trim();
+      // Someone in chat may have reworded it since the list was read, and a save clears the mark
+      // `by_unknown` puts on it, so the words shown here go too. An older Pond keeps no such mark.
+      const sendsWords = editingSchedule.kind?.type === "agent_prompt" && editingSchedule.by_unknown !== undefined;
+      if (prompt.trim() && (sendsWords || prompt.trim() !== base.prompt)) patch.prompt = prompt.trim();
       if (timezone && timezone !== base.timezone) patch.timezone = timezone;
       const timingChanged = pickerCron !== base.timing;
       if (repeat === "once") {
@@ -451,7 +470,8 @@ export function Schedules() {
       } else if (timingChanged && pickerCron.trim()) {
         patch.cron = pickerCron.trim();
       }
-      if (Object.keys(patch).length === 0) {
+      // Saving one a stranger set makes it the home's own, though its words are right as they are.
+      if (Object.keys(patch).length === 0 && !editingSchedule.by_unknown) {
         closeModal();
         flashMsg(i18n.t("schedules.unchanged"));
         return;
@@ -461,7 +481,7 @@ export function Schedules() {
       flashMsg("Schedule updated.");
       load();
     } catch (e) {
-      flashMsg(String(e), true);
+      saveFailed(form, editingSchedule.name, e);
     } finally {
       setSubmitting(false);
     }
@@ -571,10 +591,22 @@ export function Schedules() {
     if (preset) setPrompt(preset);
   }
 
+  function clearFields() {
+    setName("");
+    setPrompt("");
+    setTimezone("UTC");
+    setExampleKey("Custom");
+    setRepeat("daily");
+    setSchedCfg(defaultConfig());
+  }
+
   function closeModal() {
+    // A new one left half written is kept; one being edited is not the start of the next.
+    if (editingSchedule) clearFields();
     setShowForm(false);
     setEditingSchedule(null);
     setEditBaseline(null);
+    setFormError(null);
   }
 
   function startCreate() {
@@ -855,6 +887,9 @@ export function Schedules() {
 
           <Separator />
 
+          {/* Outside the scrolled fields, so it is in view beside the button that was pressed. */}
+          {formError && <p className="sched-msg--err sched-modal__error" role="alert">{formError}</p>}
+
           {/* Footer */}
           <div className="sched-modal__footer">
             <Button size="sm" variant="ghost" onPress={closeModal}>
@@ -1022,7 +1057,7 @@ export function Schedules() {
 
       {/* ── Feedback messages ───────────────────────────────── */}
       {actionMsg   && <p className="sched-msg--ok">{actionMsg}</p>}
-      {actionError && <p className="sched-msg--err">{actionError}</p>}
+      {actionErrors.map((msg) => <p key={msg} className="sched-msg--err">{msg}</p>)}
       {error       && <ErrorBanner error={error} onRetry={() => load()} />}
 
       {asked && !loading && !error && askedAt < 0 && (
@@ -1105,7 +1140,11 @@ export function Schedules() {
                       {timePreview}
                       {s.timezone && s.timezone !== "UTC" && ` · ${s.timezone}`}
                     </div>
-                    {maker && (
+                    {s.by_unknown ? (
+                      <div className="sched-card__time" title={i18n.t("schedules.byUnknownNote")}>
+                        {i18n.t("schedules.byUnknown")}
+                      </div>
+                    ) : maker && (
                       <div className="sched-card__time">{i18n.t("schedules.madeBy", { name: maker })}</div>
                     )}
                   </div>

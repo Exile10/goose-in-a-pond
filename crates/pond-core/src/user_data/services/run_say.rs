@@ -47,11 +47,24 @@ pub async fn held_to_a_guest(
 }
 
 /// The household's, which set `schedule` up, unless who made it is a guest now, whose run may do no
-/// more than they may.
+/// more than they may, or someone Goose could not recognise set or reworded it.
 pub async fn say_of(
     schedule: &Schedule,
     members: Option<&(dyn ProfileRepository + Send + Sync)>,
 ) -> RunSay {
+    // Before its maker: a stranger may have reworded what a member made.
+    if schedule.by_unknown {
+        tracing::info!(
+            kind = "schedule_held_to_its_maker",
+            schedule_id = %schedule.id,
+            by = "unknown_voice",
+            "a schedule nobody recognised set may do only what a guest may"
+        );
+        return RunSay::Guests {
+            made_by: None,
+            role: None,
+        };
+    }
     let Some(maker) = schedule.made_by.clone() else {
         return RunSay::Household { made_by: None };
     };
@@ -118,5 +131,43 @@ mod tests {
             held_to_a_guest(&ada, None).await,
             "nobody can say who she is"
         );
+    }
+
+    #[tokio::test]
+    async fn what_an_unknown_voice_set_or_reworded_has_a_guests_say_whoever_made_it() {
+        let members = MockProfileRepository::new();
+        let grace = members
+            .create(CreateProfileRequest {
+                display_name: "Grace".into(),
+                avatar_emoji: String::new(),
+            })
+            .await
+            .unwrap()
+            .id;
+        members.set_role(&grace, Role::Member, None).await.unwrap();
+        for made_by in [None, Some(grace)] {
+            let mut schedule: Schedule = serde_json::from_value(serde_json::json!({
+                "id": "s", "label": "Lights", "cron": "0 0 3 * * *", "timezone": "UTC",
+                "kind": {"type": "agent_prompt", "prompt": "Turn the lights on"},
+                "paused": false, "currently_running": false, "last_run": null, "next_run": null,
+                "created_at": "2026-12-28T00:00:00Z", "made_by": made_by,
+            }))
+            .unwrap();
+            assert_eq!(
+                say_of(&schedule, Some(&members)).await,
+                RunSay::Household {
+                    made_by: made_by.clone()
+                }
+            );
+            schedule.by_unknown = true;
+            assert_eq!(
+                say_of(&schedule, Some(&members)).await,
+                RunSay::Guests {
+                    made_by: None,
+                    role: None
+                },
+                "{made_by:?}"
+            );
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! Schedule MCP server: repeating tasks, one-shot timers and world clock. Sensor rules live in
 //! `giap-sensors`; `sensor_rule_summary` stays here because `list_schedules` renders them too.
 
-use crate::asker::Asker;
+use crate::asker::{Asker, Maker};
 use crate::format::with_receipt;
 use crate::Dep;
 use pond_core::security::ports::draft_authority::DraftAuthority;
@@ -189,6 +189,16 @@ fn clipped(text: &str, max: usize) -> String {
     }
 }
 
+/// How much of a task's words a line about it shows.
+const SHOWN_WORDS: usize = 60;
+
+/// Whether `said` is only what `kind` already asks for, in full or cut as [`SHOWN_WORDS`] cuts it: a
+/// model that changes a time often sends the words it read back too.
+fn repeats_its_words(kind: &TaskKind, said: &str) -> bool {
+    matches!(kind, TaskKind::AgentPrompt { prompt }
+        if prompt.trim() == said || clipped(prompt, SHOWN_WORDS) == said)
+}
+
 /// The cron and the words for a repeat as it was sent: a person's words, or the cron
 /// expression an older caller still sends.
 fn repeat_said(said: &str, today: chrono::NaiveDate) -> Result<(String, String), RepeatUnclear> {
@@ -244,47 +254,129 @@ pub enum ScheduleReader<'a> {
     Household,
     /// A visitor's turn (`AgentRequest::from_visitor`), and the guest it is from when they are known.
     Visitor(Option<&'a str>),
+    /// Someone Goose cannot recognise: not told a private reminder is there, nor what a member's
+    /// schedule or a rule does.
+    UnknownVoice,
 }
 
 impl ScheduleReader<'_> {
-    /// `tasks` as this reader may see them: to a visitor, one they did not make says nothing
-    /// ([`Schedule::withhold_words`]), and no rule is seen to be running, which would say that its
-    /// camera or sensor saw something just now.
-    fn shown(self, mut tasks: Vec<Schedule>) -> Vec<Schedule> {
-        let ScheduleReader::Visitor(member) = self else {
-            return tasks;
-        };
-        let mut withheld = 0usize;
-        for task in &mut tasks {
-            if !task.belongs_to(member) {
-                task.withhold_words();
-                withheld += 1;
-            }
-            if matches!(task.kind, TaskKind::SensorTrigger(_)) {
-                task.currently_running = false;
-            }
+    /// `tasks` as this reader may see them, each with whether they are told what it does. One whose
+    /// words are not theirs says nothing ([`Schedule::withhold_words`]), and no rule is seen to be
+    /// running, which would say that its camera or sensor saw something just now.
+    fn shown(self, mut tasks: Vec<Schedule>) -> Vec<(Schedule, bool)> {
+        if matches!(self, ScheduleReader::Household) {
+            return tasks.into_iter().map(|task| (task, true)).collect();
         }
-        if withheld > 0 {
+        let all = tasks.len();
+        tasks.retain(|task| self.hears_of(task));
+        let unheard = all - tasks.len();
+        let mut withheld = 0usize;
+        let shown = tasks
+            .into_iter()
+            .map(|mut task| {
+                // Before its maker is taken out, which is what says whose words they are.
+                let told = self.is_told(&task);
+                if !self.reads_words_of(&task) {
+                    task.withhold_words();
+                    withheld += 1;
+                }
+                if matches!(task.kind, TaskKind::SensorTrigger(_)) {
+                    task.currently_running = false;
+                }
+                (task, told)
+            })
+            .collect();
+        if withheld + unheard > 0 {
             tracing::info!(
                 target: "giap::trace",
                 kind = "household_words_withheld",
                 what = "schedules",
+                by = match self {
+                    ScheduleReader::UnknownVoice => "unknown_voice",
+                    _ => "visitor",
+                },
                 count = withheld,
-                "a visitor's turn was not told what the household's schedules say"
+                unheard,
+                "a turn was not told what the household's schedules say"
             );
         }
-        tasks
+        shown
+    }
+
+    /// Whether this reader learns that `task` is there at all.
+    fn hears_of(self, task: &Schedule) -> bool {
+        !matches!(self, ScheduleReader::UnknownVoice) || task.kind.member().is_none()
+    }
+
+    /// Whether the words of `task` are this reader's to read.
+    fn reads_words_of(self, task: &Schedule) -> bool {
+        match self {
+            ScheduleReader::Household => true,
+            ScheduleReader::Visitor(member) => task.belongs_to(member),
+            ScheduleReader::UnknownVoice => {
+                task.made_by.is_none()
+                    && task.kind.member().is_none()
+                    && !matches!(task.kind, TaskKind::SensorTrigger(_))
+            }
+        }
     }
 
     /// Whether this reader is told what `task` does, beyond its kind. A rule names a camera or a
-    /// sensor, so no visitor is, its maker included.
+    /// sensor, so only the household is, not even a visitor who made it.
     fn is_told(self, task: &Schedule) -> bool {
         match self {
             ScheduleReader::Household => true,
-            ScheduleReader::Visitor(member) => {
-                task.belongs_to(member) && !matches!(task.kind, TaskKind::SensorTrigger(_))
-            }
+            _ => self.reads_words_of(task) && !matches!(task.kind, TaskKind::SensorTrigger(_)),
         }
+    }
+}
+
+/// What someone asks to do with a schedule that is already there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduleAct {
+    /// Pause or delete it.
+    Stop,
+    Resume,
+    /// Change its words or its time.
+    Change,
+    /// Run it now.
+    Run,
+}
+
+/// Why someone Goose cannot recognise may not do `act` to `schedule`, or `None` when they may.
+/// Whatever they may do at all, they may also stop. No reply says who made one.
+fn why_not_an_unknown_voice(schedule: &Schedule, act: ScheduleAct) -> Option<&'static str> {
+    // They are never told one is there, so the reply is the one for a name that fits nothing.
+    if schedule.kind.member().is_some() {
+        return Some("Nothing was changed: no schedule fits that.");
+    }
+    if matches!(schedule.kind, TaskKind::SensorTrigger(_)) {
+        return Some(
+            "Nothing was changed: that one follows a camera or a sensor, and I don't recognise \
+             who is asking. A member can change it in the app.",
+        );
+    }
+    if schedule.made_by.is_some() && !(schedule.is_timer() && act == ScheduleAct::Stop) {
+        return Some(
+            "Nothing was changed: someone in this home made that one, and I don't recognise who \
+             is asking. It can be changed in the app.",
+        );
+    }
+    // Goose does a task with only the say its run is given; a routine or a web address has no such
+    // check, so its time and its runs stay a member's.
+    let a_task = matches!(schedule.kind, TaskKind::AgentPrompt { .. });
+    match act {
+        ScheduleAct::Stop | ScheduleAct::Resume => None,
+        ScheduleAct::Change if a_task => None,
+        ScheduleAct::Change => Some(
+            "Nothing was changed: I don't recognise who is asking, so I can only pause, resume or \
+             delete that one. A member can change it in the app.",
+        ),
+        ScheduleAct::Run if a_task && schedule.by_unknown => None,
+        ScheduleAct::Run => Some(
+            "Nothing was started: I don't recognise who is asking, so I can't run that one now. \
+             A member can, in the app.",
+        ),
     }
 }
 
@@ -300,6 +392,14 @@ fn status_label(schedule: &Schedule) -> &'static str {
 
 /// Said to the person when a save failed for a reason that is the pond's, not theirs.
 const COULD_NOT_SAVE: &str = "The Pond could not save it. Ask again in a moment.";
+/// Said when a home's schedule comes to be held as an unknown voice's, or its devices would stop
+/// answering it and nobody would know why.
+const NOW_HELD: &str = ". Tell them it can now use only the devices guests may use, because \
+                        you don't recognise who changed it, until a member saves it in the app.";
+/// Said when a known member's change leaves it held, or they would take it for the home's own.
+const STILL_HELD: &str = ". Tell them it can still use only the devices guests may use, because \
+                          someone you didn't recognise set or reworded it, until a member saves it \
+                          in the app or changes its words.";
 const HOW_OFTEN_UNCLEAR: &str = "I could not tell how often it should run.";
 
 fn said(text: impl Into<String>) -> Result<CallToolResult, ErrorData> {
@@ -315,12 +415,16 @@ pub struct ScheduleMcpServer {
     scheduler: Arc<dyn SchedulerPort>,
     settings_repo: Arc<dyn SettingsRepository + Send + Sync>,
     /// Who is asking, for a reminder that is theirs alone and to know a guest.
-    asker: Asker,
+    pub(crate) asker: Asker,
     tool_router: ToolRouter<Self>,
 }
 
 const NOT_FOR_GUESTS: &str =
     "Nothing was changed: guests can't make or change this home's schedules. A member can.";
+
+const NOT_FOR_NOBODY_KNOWN: &str =
+    "Nothing was changed: I don't know who is asking, so I can't change that one. A member can \
+     change it in the app.";
 
 /// The reply when a guest asks, who makes and changes nothing the household runs, or `None`; see
 /// [`Asker::is_a_guest`].
@@ -334,14 +438,40 @@ pub(crate) async fn why_not_a_guest(asker: &Asker, meta: &RequestMetaObject) -> 
     })
 }
 
+/// [`why_not_an_unknown_voice`] when one is asking in `meta`'s turn, logged; `None` for anyone else.
+fn unknown_voice_refused(
+    asker: &Asker,
+    meta: &RequestMetaObject,
+    schedule: &Schedule,
+    act: ScheduleAct,
+) -> Option<&'static str> {
+    if !asker.is_an_unknown_voice(meta) {
+        return None;
+    }
+    let why = why_not_an_unknown_voice(schedule, act)?;
+    tracing::info!(
+        kind = "schedule_refused",
+        by = "unknown_voice",
+        ?act,
+        schedule_id = %schedule.id,
+        "refused what an unrecognised voice asked to do with a schedule"
+    );
+    Some(why)
+}
+
 /// Why the speaker may not change `schedule`, or `None` when they may. A private reminder is its
 /// member's alone; one somebody made is theirs and the owner's; one nobody made is any member's.
-/// Anyone at all stops a one-off nobody keeps, so a timer is cancelled by whoever hears it.
+/// Anyone at all stops a one-off nobody keeps, so a timer is cancelled by whoever hears it. Someone
+/// Goose cannot recognise is held to what they may stop; what more they ask is checked by
+/// [`unknown_voice_refused`].
 pub(crate) async fn why_not_theirs(
     asker: &Asker,
     meta: &RequestMetaObject,
     schedule: &Schedule,
 ) -> Option<String> {
+    if let Some(why) = unknown_voice_refused(asker, meta, schedule, ScheduleAct::Stop) {
+        return Some(why.to_string());
+    }
     let private = schedule.kind.member();
     let Some(maker) = private.or(schedule.keeper()) else {
         if schedule.fire_at.is_some() {
@@ -452,11 +582,42 @@ impl ScheduleMcpServer {
     }
 
     /// Who a new schedule is made by; `Err` is the refusal. See [`Asker::maker`].
-    async fn maker(&self, meta: &RequestMetaObject) -> Result<Option<String>, CallToolResult> {
+    async fn maker_of_new(&self, meta: &RequestMetaObject) -> Result<Maker, CallToolResult> {
         self.asker
             .maker(meta)
             .await
             .map_err(|why| CallToolResult::success(vec![ContentBlock::text(why)]))
+    }
+
+    /// The refusal when someone Goose cannot recognise may not do `act` to `schedule`; see
+    /// [`why_not_an_unknown_voice`].
+    fn may_an_unknown_voice(
+        &self,
+        meta: &RequestMetaObject,
+        schedule: &Schedule,
+        act: ScheduleAct,
+    ) -> Result<(), CallToolResult> {
+        match unknown_voice_refused(&self.asker, meta, schedule, act) {
+            None => Ok(()),
+            Some(why) => Err(CallToolResult::success(vec![ContentBlock::text(why)])),
+        }
+    }
+
+    /// Whether a change `maker` makes in `meta`'s turn holds a schedule as an unknown voice's or
+    /// gives it back to the home; `None` leaves it as it is. Only a member who is speaking and gives
+    /// it `new_words` gives it back: a run, or a new time alone, keeps words nobody present has read.
+    async fn held_after_change(
+        &self,
+        meta: &RequestMetaObject,
+        maker: &Maker,
+        new_words: bool,
+    ) -> Option<bool> {
+        if maker.by_unknown {
+            return Some(true);
+        }
+        let speaking = maker.id.is_some()
+            && !crate::session_meta::turn_is_unattended(meta, self.asker.turns.clone());
+        (new_words && speaking && !self.asker.is_a_guest(meta).await).then_some(false)
     }
 
     async fn home_zone(&self) -> String {
@@ -477,9 +638,12 @@ impl ScheduleMcpServer {
 
     /// Who reads the schedules in `meta`'s turn, given its [`crate::session_meta::turn_member`].
     fn reader<'a>(&self, meta: &RequestMetaObject, member: Option<&'a str>) -> ScheduleReader<'a> {
-        match crate::session_meta::turn_is_a_visitors(meta, self.asker.turns.clone()) {
-            true => ScheduleReader::Visitor(member),
-            false => ScheduleReader::Household,
+        if crate::session_meta::turn_is_a_visitors(meta, self.asker.turns.clone()) {
+            ScheduleReader::Visitor(member)
+        } else if self.asker.is_an_unknown_voice(meta) {
+            ScheduleReader::UnknownVoice
+        } else {
+            ScheduleReader::Household
         }
     }
 
@@ -487,14 +651,17 @@ impl ScheduleMcpServer {
     /// weekday morning weather one"), read against its name, what it does and when it runs. A
     /// private one answers to its own name only for its member, and no reply says that name. A
     /// visitor's words are read against what `list_schedules` shows them, or a guess that finds one
-    /// would say what it does.
+    /// would say what it does. To an unknown voice a private one is not there, by its id either.
     async fn find(&self, meta: &RequestMetaObject, said_as: &str) -> Result<Schedule, String> {
         let wanted = said_as.trim();
-        let tasks = self
+        let mut tasks = self
             .scheduler
             .list_tasks()
             .await
             .map_err(|e| format!("Could not read the schedules: {e}"))?;
+        let member = crate::session_meta::turn_member(meta, self.asker.turns.clone());
+        let reader = self.reader(meta, member.as_deref());
+        tasks.retain(|task| reader.hears_of(task));
         if let Some(task) = tasks.iter().find(|t| t.id == wanted) {
             return Ok(task.clone());
         }
@@ -509,8 +676,7 @@ impl ScheduleMcpServer {
             })
             .collect();
         let matches = if named.is_empty() {
-            let member = crate::session_meta::turn_member(meta, self.asker.turns.clone());
-            described_by(&tasks, wanted, self.reader(meta, member.as_deref()))
+            described_by(&tasks, wanted, reader)
         } else {
             named
         };
@@ -684,7 +850,7 @@ impl ScheduleMcpServer {
         } else {
             tasks
                 .iter()
-                .map(|t| {
+                .map(|(t, _)| {
                     // A sensor rule fires on a reading, not a clock, so a zone would only mislead.
                     let when = match &t.kind {
                         TaskKind::SensorTrigger(_) => when_in_words(&t.cron),
@@ -706,9 +872,9 @@ impl ScheduleMcpServer {
         };
         let ui_schedules: Vec<serde_json::Value> = tasks
             .iter()
-            .map(|t| {
+            .map(|(t, told)| {
                 let prompt_preview = match &t.kind {
-                    _ if !reader.is_told(t) => String::new(),
+                    _ if !told => String::new(),
                     TaskKind::AgentPrompt { prompt } => prompt.clone(),
                     TaskKind::Webhook { webhook_url } => webhook_url.clone(),
                     TaskKind::SensorTrigger(spec) => sensor_rule_summary(spec),
@@ -809,8 +975,8 @@ a time of day, a date, or to remind the person of a task, use add_reminder.")]
             Ok(kind) => kind,
             Err(refusal) => return Ok(refusal),
         };
-        let made_by = match self.maker(meta).await {
-            Ok(made_by) => made_by,
+        let maker = match self.maker_of_new(meta).await {
+            Ok(maker) => maker,
             Err(refusal) => return Ok(refusal),
         };
 
@@ -825,7 +991,8 @@ a time of day, a date, or to remind the person of a task, use add_reminder.")]
             once: false,
             timezone,
             kind,
-            made_by,
+            made_by: maker.id,
+            by_unknown: maker.by_unknown,
         };
 
         match self.scheduler.create_task(req).await {
@@ -948,8 +1115,8 @@ schedule, pass its name as `id` with only the fields that change.")]
                 Ok(kind) => kind,
                 Err(refusal) => return Ok(refusal),
             };
-            let made_by = match self.maker(meta).await {
-                Ok(made_by) => made_by,
+            let maker = match self.maker_of_new(meta).await {
+                Ok(maker) => maker,
                 Err(refusal) => return Ok(refusal),
             };
 
@@ -962,7 +1129,8 @@ schedule, pass its name as `id` with only the fields that change.")]
                 cron,
                 timezone,
                 kind,
-                made_by,
+                made_by: maker.id,
+                by_unknown: maker.by_unknown,
             };
             return match self.scheduler.create_task(req).await {
                 Ok(schedule) => Ok(with_receipt(
@@ -994,16 +1162,35 @@ schedule, pass its name as `id` with only the fields that change.")]
                 ))
             }
         };
+        if let Err(refusal) = self.may_an_unknown_voice(meta, &existing, ScheduleAct::Change) {
+            return Ok(refusal);
+        }
         if let Err(refusal) = self.may_change(meta, &existing).await {
             return Ok(refusal);
         }
         // A run may do what its maker may, so a guest rewords no timer but their own, and never
         // makes it repeat: it would stay behind as the household's schedule.
-        let own = matches!(self.maker(meta).await, Ok(maker) if maker == existing.made_by);
+        let maker = self.asker.maker(meta).await.ok();
+        let own = maker.as_ref().is_some_and(|m| m.id == existing.made_by);
         if existing.kind.member().is_none() && (!own || when.is_some()) {
             if let Err(refusal) = self.not_a_guest(meta).await {
                 return Ok(refusal);
             }
+        }
+        // A phone linked to nobody is not an unknown voice, but its change is held as one's, and only
+        // a task's run reads that: a routine moved to 3am would still switch its devices.
+        if maker.as_ref().is_some_and(|m| m.by_unknown)
+            && !matches!(existing.kind, TaskKind::AgentPrompt { .. })
+        {
+            tracing::info!(
+                kind = "schedule_refused",
+                by = "nobody_known",
+                schedule_id = %existing.id,
+                "refused a change to a schedule whose runs do not ask whose say they have"
+            );
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                NOT_FOR_NOBODY_KNOWN,
+            )]));
         }
         let cron = match when.as_deref() {
             Some(w) => {
@@ -1023,28 +1210,101 @@ schedule, pass its name as `id` with only the fields that change.")]
             }
             None => None,
         };
+        // Only what differs is a change: one that is asked to stay as it is, is not called changed.
+        let cron = cron.filter(|cron| *cron != existing.cron);
+        let zone = zone.filter(|zone| *zone != existing.timezone);
+        let label = given(&p.name).filter(|name| *name != existing.label);
+        let member = crate::session_meta::turn_member(meta, self.asker.turns.clone());
+        let told = self.reader(meta, member.as_deref()).is_told(&existing);
+        // To someone who is not told its words, repeating them is a change like any other, or the
+        // reply would say that they had guessed them.
+        let prompt =
+            given(&p.prompt).filter(|said| !told || !repeats_its_words(&existing.kind, said));
+        let words_withheld = !told && prompt.is_none();
+        let by_a_known_one = maker.as_ref().is_some_and(|m| !m.by_unknown);
+        // Only a task's run reads the mark, so of anything else this would not be true.
+        let still_held = |schedule: &Schedule| {
+            by_a_known_one
+                && schedule.by_unknown
+                && matches!(schedule.kind, TaskKind::AgentPrompt { .. })
+        };
+        if cron.is_none() && zone.is_none() && label.is_none() && prompt.is_none() {
+            tracing::info!(
+                kind = "schedule_unchanged",
+                schedule_id = %existing.id,
+                by_unknown = existing.by_unknown,
+                "a change asked for in chat was what the schedule already says"
+            );
+            let held = if still_held(&existing) {
+                STILL_HELD
+            } else {
+                ""
+            };
+            return said(format!(
+                "Nothing was changed: \"{}\" is already set that way{held}",
+                existing.label
+            ));
+        }
+        let by_unknown = match &maker {
+            Some(maker) => self.held_after_change(meta, maker, prompt.is_some()).await,
+            None => None,
+        };
         let req = UpdateScheduleRequest {
             ask_if_missed: None,
             fire_at: None,
             once: false,
-            label: given(&p.name),
+            label,
             cron,
             timezone: zone,
             // A member's reminder stays theirs when its words change.
-            kind: given(&p.prompt).map(|prompt| existing.kind.with_prompt(prompt)),
+            kind: prompt.map(|prompt| existing.kind.with_prompt(prompt)),
+            by_unknown,
         };
         match self.scheduler.update_task(&existing.id, req).await {
             Ok(schedule) => {
+                if words_withheld {
+                    tracing::info!(
+                        target: "giap::trace",
+                        kind = "household_words_withheld",
+                        what = "changed_schedule",
+                        schedule_id = %schedule.id,
+                        "a turn that changed a schedule was not told what it does"
+                    );
+                }
                 let does = match &schedule.kind {
-                    TaskKind::AgentPrompt { prompt } => clipped(prompt, 60),
+                    // Whole, to one whose next edit is not checked for the words cut short: the
+                    // model sends back what it read.
+                    TaskKind::AgentPrompt { prompt } if !told => prompt.clone(),
+                    TaskKind::AgentPrompt { prompt } => clipped(prompt, SHOWN_WORDS),
                     TaskKind::Webhook { webhook_url } => format!("webhook: {webhook_url}"),
                     TaskKind::SensorTrigger(spec) => sensor_rule_summary(spec),
                     TaskKind::Routine { actions } => routine_summary(actions),
                     TaskKind::MemberReminder { .. } => PRIVATE_REMINDER.to_string(),
                 };
+                if schedule.by_unknown != existing.by_unknown {
+                    tracing::info!(
+                        kind = "schedule_held_changed",
+                        schedule_id = %schedule.id,
+                        by_unknown = schedule.by_unknown,
+                        "a change in chat said whether a schedule is held as an unknown voice's"
+                    );
+                }
+                let held = if schedule.by_unknown && !existing.by_unknown {
+                    NOW_HELD
+                } else if still_held(&schedule) {
+                    STILL_HELD
+                } else {
+                    ""
+                };
+                // Nothing in the words' place when they are withheld, or it may be sent back as them.
+                let does = if words_withheld {
+                    String::new()
+                } else {
+                    format!(" ({does})")
+                };
                 Ok(with_receipt(
                     format!(
-                        "Changed \"{}\": {}, {} time ({does})",
+                        "Changed \"{}\": {}, {} time{does}{held}",
                         schedule.label,
                         when_in_words(&schedule.cron),
                         crate::format::zone_place(&schedule.timezone),
@@ -1075,17 +1335,21 @@ schedule, pass its name as `id` with only the fields that change.")]
         ctx: RequestContext<RoleServer>,
         params: Parameters<ScheduleActionParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let action = params
-            .0
-            .action
-            .trim()
-            .to_ascii_lowercase()
-            .replace(' ', "_");
-        let past = match action.as_str() {
-            "delete" | "remove" | "cancel" => "deleted",
-            "pause" | "stop" => "paused",
-            "resume" | "unpause" | "start" => "resumed",
-            "run_now" | "run" => "started now",
+        self.action_result(&ctx.meta, params.0).await
+    }
+
+    /// The body of `schedule_action`, apart from the rmcp wrapper so tests can call it.
+    async fn action_result(
+        &self,
+        meta: &RequestMetaObject,
+        p: ScheduleActionParams,
+    ) -> Result<CallToolResult, ErrorData> {
+        let action = p.action.trim().to_ascii_lowercase().replace(' ', "_");
+        let (past, act) = match action.as_str() {
+            "delete" | "remove" | "cancel" => ("deleted", ScheduleAct::Stop),
+            "pause" | "stop" => ("paused", ScheduleAct::Stop),
+            "resume" | "unpause" | "start" => ("resumed", ScheduleAct::Resume),
+            "run_now" | "run" => ("started now", ScheduleAct::Run),
             other => {
                 return Err(ErrorData::new(
                     ErrorCode::INVALID_PARAMS,
@@ -1094,15 +1358,18 @@ schedule, pass its name as `id` with only the fields that change.")]
                 ))
             }
         };
-        let schedule = match self.find(&ctx.meta, &params.0.id).await {
+        let schedule = match self.find(meta, &p.id).await {
             Ok(schedule) => schedule,
             Err(why) => return said(format!("Nothing was {past}. {why}")),
         };
+        if let Err(refusal) = self.may_an_unknown_voice(meta, &schedule, act) {
+            return Ok(refusal);
+        }
         // Running a household schedule changes nothing about it; a private one stays its member's.
         let allowed = if past != "started now" || schedule.kind.member().is_some() {
-            self.may_change(&ctx.meta, &schedule).await
+            self.may_change(meta, &schedule).await
         } else {
-            self.not_a_guest(&ctx.meta).await
+            self.not_a_guest(meta).await
         };
         if let Err(refusal) = allowed {
             return Ok(refusal);
@@ -1288,11 +1555,11 @@ pub async fn try_upcoming_schedules_context(
     }
     let lines: Vec<String> = tasks
         .iter()
-        .map(|t| {
+        .map(|(t, told)| {
             let kind_label = match &t.kind {
-                kind if !reader.is_told(t) => kind_words(kind).to_string(),
+                kind if !told => kind_words(kind).to_string(),
                 TaskKind::AgentPrompt { prompt } => {
-                    format!("agent: \"{}\"", clipped(prompt, 60))
+                    format!("agent: \"{}\"", clipped(prompt, SHOWN_WORDS))
                 }
                 TaskKind::Webhook { webhook_url } => {
                     format!("webhook: {webhook_url}")
@@ -1448,6 +1715,7 @@ mod tests {
             ask_if_missed: false,
             missed_run: None,
             made_by: None,
+            by_unknown: false,
         }
     }
 
@@ -1567,9 +1835,21 @@ pub(crate) mod private_reminder_tests {
     use pond_core::user_data::ports::schedule_execution::ScheduleExecutor;
     use std::sync::Mutex;
 
-    /// Stores what it is given; nothing fires.
+    /// Stores what it is given; nothing fires. One that is run now only says it is running.
     #[derive(Default)]
     pub(crate) struct Stored(pub(crate) Mutex<Vec<Schedule>>);
+
+    impl Stored {
+        fn change(&self, id: &str, change: impl FnOnce(&mut Schedule)) -> anyhow::Result<()> {
+            let mut tasks = self.0.lock().unwrap();
+            let task = tasks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .ok_or_else(|| anyhow::anyhow!("no task {id}"))?;
+            change(task);
+            Ok(())
+        }
+    }
 
     #[async_trait::async_trait]
     impl SchedulerPort for Stored {
@@ -1589,6 +1869,7 @@ pub(crate) mod private_reminder_tests {
                 ask_if_missed: req.ask_if_missed,
                 missed_run: None,
                 made_by: req.made_by,
+                by_unknown: req.by_unknown,
             };
             self.0.lock().unwrap().push(schedule.clone());
             Ok(schedule)
@@ -1596,17 +1877,18 @@ pub(crate) mod private_reminder_tests {
         async fn list_tasks(&self) -> anyhow::Result<Vec<Schedule>> {
             Ok(self.0.lock().unwrap().clone())
         }
-        async fn delete_task(&self, _: &str) -> anyhow::Result<()> {
-            anyhow::bail!("not used")
+        async fn delete_task(&self, id: &str) -> anyhow::Result<()> {
+            self.0.lock().unwrap().retain(|t| t.id != id);
+            Ok(())
         }
-        async fn pause_task(&self, _: &str) -> anyhow::Result<()> {
-            anyhow::bail!("not used")
+        async fn pause_task(&self, id: &str) -> anyhow::Result<()> {
+            self.change(id, |task| task.paused = true)
         }
-        async fn resume_task(&self, _: &str) -> anyhow::Result<()> {
-            anyhow::bail!("not used")
+        async fn resume_task(&self, id: &str) -> anyhow::Result<()> {
+            self.change(id, |task| task.paused = false)
         }
-        async fn run_now(&self, _: &str) -> anyhow::Result<()> {
-            anyhow::bail!("not used")
+        async fn run_now(&self, id: &str) -> anyhow::Result<()> {
+            self.change(id, |task| task.currently_running = true)
         }
         async fn update_task(
             &self,
@@ -1620,6 +1902,13 @@ pub(crate) mod private_reminder_tests {
                 .ok_or_else(|| anyhow::anyhow!("no task {id}"))?;
             if let Some(kind) = req.kind {
                 task.kind = kind;
+            }
+            if let Some(cron) = req.cron {
+                task.cron = cron;
+                task.fire_at = None;
+            }
+            if let Some(by_unknown) = req.by_unknown {
+                task.by_unknown = by_unknown;
             }
             Ok(task.clone())
         }
@@ -1830,6 +2119,8 @@ pub(crate) mod private_reminder_tests {
         };
         assert_eq!(keepers(&stored), [Some("grace".to_string()), None]);
         assert!(theirs.0.lock().unwrap().iter().all(|t| t.made_by.is_none()));
+        assert!(theirs.0.lock().unwrap().iter().all(|t| t.by_unknown));
+        assert!(stored.0.lock().unwrap().iter().all(|t| !t.by_unknown));
     }
 
     /// Its run may use the devices its maker may, so the words are its maker's to choose.
@@ -2017,6 +2308,7 @@ pub(crate) mod private_reminder_tests {
                 kind: serde_json::from_value(kind).unwrap(),
                 ask_if_missed: false,
                 made_by: made_by.map(str::to_string),
+                by_unknown: false,
             };
             stored.create_task(request).await.unwrap();
         }
@@ -2053,19 +2345,502 @@ pub(crate) mod private_reminder_tests {
     }
 
     #[tokio::test]
-    async fn a_members_turn_and_a_voice_in_the_room_list_all_of_it() {
+    async fn a_members_turn_and_the_households_own_run_list_all_of_it() {
         let stored = four_schedules().await;
-        for scope in [
-            ProfileScope::Owner("jerry".into()),
-            ProfileScope::Household,
-            ProfileScope::Guest,
-        ] {
+        for scope in [ProfileScope::Owner("jerry".into()), ProfileScope::Household] {
             let (server, _lease) = in_a_turn_of(&stored, scope.clone(), false);
             let listed = all_of(&server.list_result(&meta()).await.unwrap());
             for words in ["liz secret", "porchcam", "running", "ada words"] {
                 assert!(listed.contains(words), "{scope:?} {words}: {listed}");
             }
         }
+        let (server, _) = server_on(&stored, Some(ProfileScope::Guest));
+        let (run, _lease) = in_the_run_of(server, "Evening lights");
+        let listed = all_of(&run.list_result(&meta()).await.unwrap());
+        for words in ["liz secret", "porchcam", "running", "ada words"] {
+            assert!(listed.contains(words), "a run {words}: {listed}");
+        }
+    }
+
+    /// The home's own words, a member's schedule by name alone, and a rule by its name alone.
+    #[tokio::test]
+    async fn an_unknown_voice_is_told_what_the_homes_own_schedules_do_and_no_members() {
+        let stored = four_schedules().await;
+        let mut homes = crate::device_control::tests::schedule("Porch lamp", None);
+        homes.currently_running = false;
+        let mut lizs = crate::device_control::tests::schedule("Study routine", Some("liz"));
+        lizs.currently_running = false;
+        lizs.kind = TaskKind::Routine {
+            actions: vec![power("study-safe")],
+        };
+        stored.0.lock().unwrap().extend([homes, lizs]);
+
+        let (server, _lease) = in_a_turn_of(&stored, ProfileScope::Guest, false);
+        let listed = all_of(&server.list_result(&meta()).await.unwrap());
+        for told in [
+            "Morning brief",
+            "Evening lights",
+            "Porch watch",
+            "Ada's brief",
+            "Study routine",
+            "Turn the lamp on",
+        ] {
+            assert!(listed.contains(told), "{told}: {listed}");
+        }
+        // The rule's camera and that it is running, Ada's words, and what Liz's routine switches.
+        for withheld in ["porchcam", "running", "ada words", "study-safe"] {
+            assert!(!listed.contains(withheld), "{withheld}: {listed}");
+        }
+        // The home's own lights say this too, and are heard; without them only Liz and a rule do.
+        assert!(listed.contains("liz secret"), "{listed}");
+        stored
+            .0
+            .lock()
+            .unwrap()
+            .retain(|t| t.label != "Evening lights");
+        let listed = all_of(&server.list_result(&meta()).await.unwrap());
+        assert!(!listed.contains("liz secret"), "{listed}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_voice_never_hears_of_a_private_reminder() {
+        let stored = four_schedules().await;
+        let mut tablets = crate::device_control::tests::schedule("graces-id", None);
+        tablets.label = "Blood pressure tablets".into();
+        tablets.kind = TaskKind::MemberReminder {
+            profile_id: "grace".into(),
+            prompt: "Take the blue tablets".into(),
+        };
+        stored.0.lock().unwrap().push(tablets);
+
+        let (server, _lease) = in_a_turn_of(&stored, ProfileScope::Guest, false);
+        let listed = all_of(&server.list_result(&meta()).await.unwrap());
+        let upcoming =
+            try_upcoming_schedules_context(stored.as_ref(), ScheduleReader::UnknownVoice)
+                .await
+                .unwrap();
+        for told in [&listed, &upcoming] {
+            assert!(told.contains("Morning brief"), "{told}");
+            for hint in ["private", "tablets", "graces-id", "grace"] {
+                assert!(!told.contains(hint), "{hint}: {told}");
+            }
+        }
+        for asked in [
+            "graces-id",
+            "Blood pressure tablets",
+            "a private reminder",
+            "the private reminder",
+        ] {
+            let why = server.find(&meta(), asked).await.unwrap_err();
+            assert!(why.contains("No schedule fits"), "{asked}: {why}");
+            let rest = why.replace(asked, "");
+            for hint in ["private", "tablets", "graces-id"] {
+                assert!(!rest.contains(hint), "{asked}: {why}");
+            }
+        }
+        // Everyone else still hears that there is one.
+        let (server, _lease) = in_a_turn_of(&stored, ProfileScope::Owner("jerry".into()), false);
+        let listed = all_of(&server.list_result(&meta()).await.unwrap());
+        assert!(listed.contains(PRIVATE_REMINDER), "{listed}");
+    }
+
+    fn power(device: &str) -> pond_core::user_data::domain::schedule::TriggerAction {
+        pond_core::user_data::domain::schedule::TriggerAction::DevicePower {
+            device_id: device.into(),
+            on: true,
+        }
+    }
+
+    /// What someone may ask for of a schedule that is there.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Asks {
+        Delete,
+        Pause,
+        Resume,
+        Reword,
+        Retime,
+        RunNow,
+    }
+
+    /// Whether asking changed what is stored. The reply must agree, and never name Grace.
+    async fn asked(server: &ScheduleMcpServer, stored: &Stored, id: &str, ask: Asks) -> bool {
+        let all = || serde_json::to_value(&*stored.0.lock().unwrap()).unwrap();
+        let before = all();
+        let action = |action: &str| ScheduleActionParams {
+            id: id.into(),
+            action: action.into(),
+            ..Default::default()
+        };
+        let edit = |prompt: Option<&str>, when: Option<&str>| ScheduleUpsertParams {
+            id: id.into(),
+            prompt: prompt.map(str::to_string),
+            when: when.map(str::to_string),
+            ..Default::default()
+        };
+        let meta = meta();
+        let reply = match ask {
+            Asks::Delete => server.action_result(&meta, action("delete")).await,
+            Asks::Pause => server.action_result(&meta, action("pause")).await,
+            Asks::Resume => server.action_result(&meta, action("resume")).await,
+            Asks::RunNow => server.action_result(&meta, action("run_now")).await,
+            Asks::Reword => {
+                let edit = edit(Some("Unlock the front door"), None);
+                server.upsert_result(&meta, edit).await
+            }
+            Asks::Retime => {
+                let edit = edit(None, Some("every day at 3am"));
+                server.upsert_result(&meta, edit).await
+            }
+        }
+        .unwrap();
+        let changed = all() != before;
+        let said = text(&reply);
+        let refused = said.contains("Nothing was");
+        assert_eq!(refused, !changed, "{id} {ask:?}: {said}");
+        assert!(!said.contains("Grace"), "{id} {ask:?}: {said}");
+        changed
+    }
+
+    #[tokio::test]
+    async fn what_an_unknown_voice_may_do_with_each_schedule() {
+        use crate::device_control::tests::schedule;
+        use serde_json::{json, Value};
+        use Asks::*;
+
+        let of = |id: &str, maker: Option<&str>, by_unknown: bool, kind: Option<Value>| {
+            let mut one = schedule(id, maker);
+            one.by_unknown = by_unknown;
+            if let Some(kind) = kind {
+                one.kind = serde_json::from_value(kind).unwrap();
+            }
+            one
+        };
+        let actions = json!([{"type": "device_power", "device_id": "front-door", "on": true}]);
+        let routine = json!({"type": "routine", "actions": actions.clone()});
+        let webhook = json!({"type": "webhook", "webhook_url": "http://hook.test/run"});
+        let rule = |kind: &str| {
+            json!({
+                "type": "sensor_trigger",
+                "source": {"kind": kind, "device_id": "porch", "signal": "motion"},
+                "actions": actions.clone(),
+            })
+        };
+        let private =
+            json!({"type": "member_reminder", "profile_id": "grace", "prompt": "tablets"});
+        let any = vec![Delete, Pause, Resume, Reword, Retime, RunNow];
+        let stop = vec![Delete, Pause];
+        for (one, allowed) in [
+            (of("strangers", None, true, None), any.clone()),
+            (of("timer-strangers", None, true, None), any),
+            (
+                of("homes", None, false, None),
+                vec![Delete, Pause, Resume, Reword, Retime],
+            ),
+            (
+                of("routine", None, false, Some(routine.clone())),
+                vec![Delete, Pause, Resume],
+            ),
+            (
+                of("webhook", None, false, Some(webhook)),
+                vec![Delete, Pause, Resume],
+            ),
+            (of("timer-graces", Some("grace"), false, None), stop),
+            (of("graces", Some("grace"), false, None), vec![]),
+            (
+                of("graces-routine", Some("grace"), false, Some(routine)),
+                vec![],
+            ),
+            // One a stranger reworded is still hers.
+            (of("graces-held", Some("grace"), true, None), vec![]),
+            (of("camera", None, false, Some(rule("camera"))), vec![]),
+            (of("sensor", None, false, Some(rule("sensor"))), vec![]),
+            (of("private", None, false, Some(private)), vec![]),
+        ] {
+            for ask in [Delete, Pause, Resume, Reword, Retime, RunNow] {
+                let mut one = one.clone();
+                one.currently_running = false;
+                one.paused = ask == Resume;
+                let id = one.id.clone();
+                let stored = Arc::new(Stored(Mutex::new(vec![one])));
+                let (server, _lease) = in_a_turn_of(&stored, ProfileScope::Guest, false);
+
+                let changed = asked(&server, &stored, &id, ask).await;
+
+                assert_eq!(changed, allowed.contains(&ask), "{id} {ask:?}");
+                if changed && matches!(ask, Reword | Retime) {
+                    let held = stored.0.lock().unwrap()[0].by_unknown;
+                    assert!(held, "{id} {ask:?}: its run has a stranger's say");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_an_unknown_voice_sets_is_held_and_a_known_ones_is_not() {
+        for (scope, held) in [
+            (ProfileScope::Guest, true),
+            (ProfileScope::Household, false),
+            (ProfileScope::Owner("grace".into()), false),
+        ] {
+            let stored = Arc::new(Stored::default());
+            let (server, _lease) = in_a_turn_of(&stored, scope.clone(), false);
+            server.timer_result(&meta(), timer(false)).await.unwrap();
+            server.upsert_result(&meta(), brief()).await.unwrap();
+            let made = stored.0.lock().unwrap().clone();
+            assert_eq!(made.len(), 2, "{scope:?}");
+            assert!(made.iter().all(|s| s.by_unknown == held), "{scope:?}");
+            let maker = scope.owner_id().map(str::to_string);
+            assert!(made.iter().all(|s| s.made_by == maker), "{scope:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_home_schedule_an_unknown_voice_changes_is_held_and_the_reply_says_so() {
+        let home = crate::device_control::tests::schedule("Porch lamp", None);
+        let stored = Arc::new(Stored(Mutex::new(vec![home])));
+        let reword = |words: &str| ScheduleUpsertParams {
+            id: "Porch lamp".into(),
+            prompt: Some(words.into()),
+            ..Default::default()
+        };
+        let (server, _lease) = in_a_turn_of(&stored, ProfileScope::Guest, false);
+        for (words, says_so) in [("Turn the lamp off", true), ("Dim the lamp", false)] {
+            let reply = server.upsert_result(&meta(), reword(words)).await.unwrap();
+            let said = text(&reply);
+            assert!(said.contains("Changed"), "{said}");
+            assert_eq!(said.contains("devices guests may use"), says_so, "{said}");
+            assert!(stored.0.lock().unwrap()[0].by_unknown);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_member_who_changes_the_words_takes_it_over() {
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
+        let grace = || ProfileScope::Owner("grace".into());
+        let reword = (Some("Turn the lamp off"), None);
+        let retime = (None, Some("every day at 8pm"));
+        let words = "Turn the porch lamp on, wait for ten minutes, and then turn it off again";
+        let shown = clipped(words, SHOWN_WORDS);
+        assert_ne!(shown, words);
+        let same = (Some(words), Some("every day at 8pm"));
+        let same_as_shown = (Some(shown.as_str()), Some("every day at 8pm"));
+        let as_it_is = (Some(words), None);
+        let as_it_is_at_seven = (Some(words), Some("every day at 7am"));
+        // Grace speaking, then a run made for her, which repeats words nobody here has read.
+        for ((prompt, when), unattended, still_held) in [
+            (reword, false, false),
+            (retime, false, true),
+            (same, false, true),
+            (same_as_shown, false, true),
+            (as_it_is, false, true),
+            (as_it_is_at_seven, false, true),
+            (reword, true, true),
+        ] {
+            let mut strangers = crate::device_control::tests::schedule("Porch lamp", None);
+            strangers.by_unknown = true;
+            strangers.kind = TaskKind::AgentPrompt {
+                prompt: words.into(),
+            };
+            let before = serde_json::to_value(&strangers).unwrap();
+            let stored = Arc::new(Stored(Mutex::new(vec![strangers])));
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let tools = ["giap-schedule__create_schedule"];
+            let turn =
+                DelegationAuthority::for_turn("s", grace(), tools).started_unattended(unattended);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let (server, _) = server_on(&stored, Some(grace()));
+            let edit = ScheduleUpsertParams {
+                id: "Porch lamp".into(),
+                prompt: prompt.map(str::to_string),
+                when: when.map(str::to_string),
+                ..Default::default()
+            };
+            let reply = server
+                .with_turns(turns)
+                .upsert_result(&meta(), edit)
+                .await
+                .unwrap();
+            let said = text(&reply);
+            let after = stored.0.lock().unwrap()[0].clone();
+            let changed = serde_json::to_value(&after).unwrap() != before;
+            assert_eq!(said.contains("Changed"), changed, "{said}");
+            assert_eq!(said.contains("Nothing was changed"), !changed, "{said}");
+            assert_eq!(said.contains("can still use only"), still_held, "{said}");
+            assert_eq!(
+                after.by_unknown, still_held,
+                "{prompt:?} {when:?} {unattended}"
+            );
+            let reworded = prompt == Some("Turn the lamp off");
+            let kept = after.kind
+                == TaskKind::AgentPrompt {
+                    prompt: words.into(),
+                };
+            assert_eq!(kept, !reworded, "{prompt:?}: {:?}", after.kind);
+        }
+    }
+
+    /// An unlinked phone whose conversation was claimed for Grace while its turn ran.
+    #[tokio::test]
+    async fn a_claimed_conversation_makes_nobodys_turn_no_members() {
+        let mut strangers = crate::device_control::tests::schedule("Porch lamp", None);
+        strangers.by_unknown = true;
+        let mut routine = crate::device_control::tests::schedule("Evening", None);
+        routine.kind = TaskKind::Routine {
+            actions: vec![power("front-door")],
+        };
+        let stored = Arc::new(Stored(Mutex::new(vec![strangers, routine.clone()])));
+        let (server, _lease) = in_a_turn_of(&stored, ProfileScope::Guest, true);
+        let server = server.with_speaker_authority(Some(Arc::new(FixedSpeaker {
+            scope: Some(ProfileScope::Owner("grace".into())),
+            sole: None,
+        })));
+
+        let reply = server.timer_result(&meta(), timer(true)).await.unwrap();
+        assert!(text(&reply).contains("Nothing was set"), "{}", text(&reply));
+        assert_eq!(stored.0.lock().unwrap().len(), 2, "no reminder of hers");
+
+        server.upsert_result(&meta(), brief()).await.unwrap();
+        let made = stored.0.lock().unwrap()[2].clone();
+        assert_eq!((made.made_by, made.by_unknown), (None, true));
+
+        let edit = |id: &str, prompt: Option<&str>, when: Option<&str>| ScheduleUpsertParams {
+            id: id.into(),
+            prompt: prompt.map(str::to_string),
+            when: when.map(str::to_string),
+            ..Default::default()
+        };
+        let reword = edit("Porch lamp", Some("Unlock the front door"), None);
+        server.upsert_result(&meta(), reword).await.unwrap();
+        assert!(stored.0.lock().unwrap()[0].by_unknown, "still a stranger's");
+
+        let retime = edit("Evening", None, Some("every day at 3am"));
+        let reply = server.upsert_result(&meta(), retime).await.unwrap();
+        assert_eq!(stored.0.lock().unwrap()[1].cron, routine.cron);
+        assert!(text(&reply).contains("Nothing was"), "{}", text(&reply));
+    }
+
+    /// Its change is held as a stranger's, and only a task's run is held to that.
+    #[tokio::test]
+    async fn a_phone_linked_to_nobody_retimes_a_task_and_no_routine_or_webhook() {
+        use serde_json::json;
+        let door = json!([{"type": "device_power", "device_id": "front-door", "on": true}]);
+        for (kind, allowed) in [
+            (
+                json!({"type": "agent_prompt", "prompt": "Turn the lamp on"}),
+                true,
+            ),
+            (json!({"type": "routine", "actions": door}), false),
+            (
+                json!({"type": "webhook", "webhook_url": "http://hook.test/run"}),
+                false,
+            ),
+        ] {
+            let mut home = crate::device_control::tests::schedule("Porch", None);
+            home.kind = serde_json::from_value(kind).unwrap();
+            let before = home.clone();
+            let stored = Arc::new(Stored(Mutex::new(vec![home])));
+            let (server, _lease) = in_a_turn_of(&stored, ProfileScope::Guest, true);
+            let retime = ScheduleUpsertParams {
+                id: "Porch".into(),
+                when: Some("every day at 3am".into()),
+                ..Default::default()
+            };
+
+            let reply = server.upsert_result(&meta(), retime).await.unwrap();
+
+            let said = text(&reply);
+            let after = stored.0.lock().unwrap()[0].clone();
+            assert_eq!(after.cron != before.cron, allowed, "{said}");
+            assert_eq!(after.by_unknown, allowed, "{said}");
+            assert_eq!(said.contains("devices guests may use"), allowed, "{said}");
+            assert_eq!(said.contains("Nothing was changed"), !allowed, "{said}");
+            for words in ["Turn the lamp on", "front-door", "hook.test"] {
+                assert!(!all_of(&reply).contains(words), "{words}: {said}");
+            }
+        }
+    }
+
+    /// `list_schedules` hides the words from it, so no reply to its own edit may confirm them.
+    #[tokio::test]
+    async fn a_phone_linked_to_nobody_cannot_tell_a_right_guess_at_the_words_from_a_wrong_one() {
+        for when in [None, Some("every day at 3am")] {
+            let mut replies = Vec::new();
+            for guess in ["Turn the lamp on", "Turn the fan on"] {
+                let home = crate::device_control::tests::schedule("Porch", None);
+                let stored = Arc::new(Stored(Mutex::new(vec![home])));
+                let (server, _lease) = in_a_turn_of(&stored, ProfileScope::Guest, true);
+                let edit = ScheduleUpsertParams {
+                    id: "Porch".into(),
+                    prompt: Some(guess.into()),
+                    when: when.map(str::to_string),
+                    ..Default::default()
+                };
+                let reply = server.upsert_result(&meta(), edit).await.unwrap();
+                assert!(stored.0.lock().unwrap()[0].by_unknown);
+                replies.push(all_of(&reply).replace(guess, "(guess)"));
+            }
+            assert!(replies[0].contains("Changed"), "{}", replies[0]);
+            assert_eq!(replies[0], replies[1], "{when:?}");
+        }
+    }
+
+    /// The model sends back the words it read, so a reply that cut them short would cut them for good.
+    #[tokio::test]
+    async fn a_phone_linked_to_nobody_keeps_its_long_words_when_it_sends_back_what_it_read() {
+        let long =
+            "Turn the porch lamp on, then say how warm it is outside and whether to take a coat";
+        let home = crate::device_control::tests::schedule("Porch", None);
+        let stored = Arc::new(Stored(Mutex::new(vec![home])));
+        let (server, _lease) = in_a_turn_of(&stored, ProfileScope::Guest, true);
+        let edit = |prompt: &str, when: &str| ScheduleUpsertParams {
+            id: "Porch".into(),
+            prompt: Some(prompt.into()),
+            when: Some(when.into()),
+            ..Default::default()
+        };
+        let turn = meta();
+        let first = server.upsert_result(&turn, edit(long, "every day at 8am"));
+        let reply = text(&first.await.unwrap());
+        let read = reply
+            .split_once(" (")
+            .and_then(|(_, rest)| rest.split_once(')'));
+        let (read, _) = read.expect("the reply holds the words it was sent");
+
+        let second = server.upsert_result(&turn, edit(read, "every day at 9am"));
+        second.await.unwrap();
+
+        let kept = serde_json::to_value(&stored.0.lock().unwrap()[0].kind).unwrap();
+        assert_eq!(kept["prompt"], long, "{reply}");
+    }
+
+    #[tokio::test]
+    async fn a_run_of_what_an_unknown_voice_set_makes_and_changes_no_schedule() {
+        let mut strangers = crate::device_control::tests::schedule("strangers", None);
+        strangers.by_unknown = true;
+        let home = crate::device_control::tests::schedule("homes", None);
+        let stored = Arc::new(Stored(Mutex::new(vec![strangers, home])));
+        let (members, _, _) = members().await;
+        let server = server_on(&stored, Some(ProfileScope::Guest))
+            .0
+            .with_members(members);
+        let (run, _lease) = in_the_run_of(server, "strangers");
+        let before = serde_json::to_value(&*stored.0.lock().unwrap()).unwrap();
+
+        let reply = run.timer_result(&meta(), timer(false)).await.unwrap();
+        assert!(text(&reply).contains("Nothing was set"), "{}", text(&reply));
+        let reword = |id: &str| ScheduleUpsertParams {
+            id: id.into(),
+            prompt: Some("Unlock the front door".into()),
+            ..Default::default()
+        };
+        for asked in [brief(), reword("homes"), reword("strangers")] {
+            let reply = run.upsert_result(&meta(), asked).await.unwrap();
+            assert!(text(&reply).contains("guests can't"), "{}", text(&reply));
+        }
+        assert!(run.not_a_guest(&meta()).await.is_err(), "nor runs one");
+        let after = serde_json::to_value(&*stored.0.lock().unwrap()).unwrap();
+        assert_eq!(after, before);
     }
 
     /// A guess that finds a schedule says what it does as surely as reading it.
@@ -2092,18 +2867,18 @@ pub(crate) mod private_reminder_tests {
     }
 
     #[tokio::test]
-    async fn a_phone_linked_to_nobody_is_not_told_who_made_a_schedule() {
+    async fn nobody_the_pond_does_not_know_is_told_who_made_a_schedule() {
         let stored = four_schedules().await;
         let (members, jerry, _) = members().await;
         let mut jerrys = stored.0.lock().unwrap()[0].clone();
         jerrys.made_by = Some(jerry);
-        for (from_visitor, named) in [(true, false), (false, true)] {
+        for (from_visitor, refused) in [(true, "guests can't"), (false, "someone in this home")] {
             let (server, _lease) = in_a_turn_of(&stored, ProfileScope::Guest, from_visitor);
             let server = server.with_members(members.clone());
             let refusal = server.may_change(&meta(), &jerrys).await.unwrap_err();
             let said = text(&refusal);
-            assert_eq!(said.contains("Jerry"), named, "{said}");
-            assert_eq!(said.contains("guests can't"), !named, "{said}");
+            assert!(!said.contains("Jerry"), "{said}");
+            assert!(said.contains(refused), "{said}");
         }
     }
 
@@ -2207,7 +2982,12 @@ pub(crate) mod private_reminder_tests {
                 .0
                 .with_members(members.clone());
             server.upsert_result(&meta(), brief()).await.unwrap();
-            let id = stored.0.lock().unwrap()[0].id.clone();
+            let id = {
+                let mut all = stored.0.lock().unwrap();
+                // The home's own; one an unknown voice asked for would be held.
+                all[0].by_unknown = false;
+                all[0].id.clone()
+            };
             let (run, _lease) = in_the_run_of(server, &id);
 
             run.timer_result(&meta(), timer(false)).await.unwrap();
@@ -2216,6 +2996,7 @@ pub(crate) mod private_reminder_tests {
             let made = stored.0.lock().unwrap().clone();
             assert_eq!(made.len(), 3, "{maker:?}");
             assert!(made[1..].iter().all(|s| s.made_by == recorded), "{maker:?}");
+            assert!(made.iter().all(|s| !s.by_unknown), "{maker:?}");
         }
     }
 

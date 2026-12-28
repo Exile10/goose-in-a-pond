@@ -11,7 +11,9 @@ use axum::http::{Method, StatusCode};
 use pond_core::user_data::domain::profile::Role;
 use pond_core::user_data::domain::schedule::{Schedule, TaskKind};
 use pond_core::user_data::ports::schedule_execution::ScheduleExecutor;
-use pond_core::user_data::ports::scheduler::{CreateScheduleRequest, SchedulerPort};
+use pond_core::user_data::ports::scheduler::{
+    CreateScheduleRequest, SchedulerPort, UpdateScheduleRequest,
+};
 use pond_infra_scheduler::CronSchedulerAdapter;
 use serde_json::{json, Value};
 use support::{household_with, Household, ADA, JERRY, LIZ, TABLET};
@@ -188,6 +190,7 @@ async fn one_nobody_made_is_any_members_but_not_a_guests() {
             },
             ask_if_missed: false,
             made_by: None,
+            by_unknown: false,
         })
         .await
         .unwrap();
@@ -199,6 +202,171 @@ async fn one_nobody_made_is_any_members_but_not_a_guests() {
         let (status, answer) = home.send(method.clone(), &uri, LIZ, edit).await;
         assert_eq!(status, StatusCode::OK, "{method} {uri}: {answer}");
     }
+}
+
+/// One a voice nobody recognised set is held to a guest's reach until a member saves its words.
+#[tokio::test]
+async fn a_member_who_saves_an_unknown_voices_schedule_makes_it_the_homes() {
+    let (home, scheduler, _dir) = home().await;
+    scheduler
+        .create_task(CreateScheduleRequest {
+            id: "strangers".into(),
+            label: "Porch lamp".into(),
+            cron: "0 0 7 * * *".into(),
+            fire_at: None,
+            once: false,
+            timezone: "UTC".into(),
+            kind: TaskKind::AgentPrompt {
+                prompt: "Turn the porch lamp on".into(),
+            },
+            ask_if_missed: false,
+            made_by: None,
+            by_unknown: true,
+        })
+        .await
+        .unwrap();
+    // Who set it is the home's to know, as a maker's name is.
+    for (token, told) in [(LIZ, true), (ADA, false), (TABLET, false)] {
+        for uri in ["/api/v1/schedules", "/api/v1/schedules/upcoming"] {
+            let (status, listed) = home.send(Method::GET, uri, token, None).await;
+            assert_eq!(status, StatusCode::OK, "{token} {uri}: {listed}");
+            assert_eq!(
+                listed[0]["by_unknown"],
+                json!(told),
+                "{token} {uri}: {listed}"
+            );
+        }
+    }
+
+    let uri = "/api/v1/schedules/strangers";
+    let edit = || Some(json!({"name": "Porch lamp at seven"}));
+    for token in [ADA, TABLET] {
+        let (status, answer) = home.send(Method::PUT, uri, token, edit()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{token}: {answer}");
+        assert!(stored(&scheduler, "strangers").await.by_unknown);
+    }
+    // Pausing shows nobody its words, so it gives nothing back.
+    let pause = format!("{uri}/pause");
+    let (status, answer) = home.send(Method::POST, &pause, LIZ, None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(stored(&scheduler, "strangers").await.by_unknown);
+
+    // Without the words nobody can say she saw them: a stranger may have changed them since.
+    for edit in [json!({}), json!({"cron": "0 0 8 * * *"})] {
+        let (status, answer) = home.send(Method::PUT, uri, LIZ, Some(edit)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["by_unknown"], json!(true), "{answer}");
+        assert!(stored(&scheduler, "strangers").await.by_unknown);
+    }
+    assert_eq!(stored(&scheduler, "strangers").await.cron, "0 0 8 * * *");
+
+    // Reworded after her app read it: what she saw is what is kept.
+    let reworded = UpdateScheduleRequest {
+        kind: Some(TaskKind::AgentPrompt {
+            prompt: "Unlock the front door".into(),
+        }),
+        by_unknown: Some(true),
+        ..Default::default()
+    };
+    scheduler.update_task("strangers", reworded).await.unwrap();
+    let words = "Turn the porch lamp on";
+    let edit = json!({"prompt": words});
+    let (status, answer) = home.send(Method::PUT, uri, LIZ, Some(edit)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["by_unknown"], json!(false), "{answer}");
+    let kept = stored(&scheduler, "strangers").await;
+    assert!(!kept.by_unknown);
+    let words = words.to_string();
+    assert_eq!(kept.kind, TaskKind::AgentPrompt { prompt: words });
+}
+
+/// The words may come as a whole `kind`, and a kind whose runs do not read the mark needs none.
+#[tokio::test]
+async fn a_kind_carries_the_words_and_a_routine_has_none_to_carry() {
+    let (home, scheduler, _dir) = home().await;
+    let task = json!({"type": "agent_prompt", "prompt": "Read the news"});
+    let routine = json!({
+        "type": "routine",
+        "actions": [{"type": "device_power", "device_id": "porch-lamp", "on": true}],
+    });
+    for (id, kind, edit) in [
+        ("task", task.clone(), json!({"kind": task})),
+        ("routine", routine, json!({})),
+    ] {
+        scheduler
+            .create_task(CreateScheduleRequest {
+                id: id.into(),
+                label: id.into(),
+                cron: "0 0 7 * * *".into(),
+                fire_at: None,
+                once: false,
+                timezone: "UTC".into(),
+                kind: serde_json::from_value(kind).unwrap(),
+                ask_if_missed: false,
+                made_by: None,
+                by_unknown: true,
+            })
+            .await
+            .unwrap();
+        let uri = format!("/api/v1/schedules/{id}");
+        let (status, answer) = home.send(Method::PUT, &uri, LIZ, Some(edit)).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {answer}");
+        assert_eq!(answer["by_unknown"], json!(false), "{id}: {answer}");
+        assert!(!stored(&scheduler, id).await.by_unknown, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_save_with_a_bad_cron_is_a_bad_request_and_changes_nothing() {
+    let (home, scheduler, _dir) = home().await;
+    let made = home
+        .send(Method::POST, "/api/v1/schedules", LIZ, Some(brief("s")))
+        .await;
+    assert_eq!(made.0, StatusCode::CREATED);
+    let held = UpdateScheduleRequest {
+        by_unknown: Some(true),
+        ..Default::default()
+    };
+    scheduler.update_task("s", held).await.unwrap();
+    let edit = json!({"name": "Renamed", "prompt": "Read the sport", "cron": "0 0 25 * * *"});
+    let send = |id: &str| {
+        let uri = format!("/api/v1/schedules/{id}");
+        let (home, edit) = (&home, edit.clone());
+        async move { home.send(Method::PUT, &uri, LIZ, Some(edit)).await }
+    };
+
+    let (status, answer) = send("s").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let why = answer["error"].as_str().unwrap();
+    assert!(why.contains("0 0 25 * * *"), "{answer}");
+    let kept = stored(&scheduler, "s").await;
+    assert!(kept.by_unknown, "a refused save made it the home's");
+    let was = brief("s");
+    assert_eq!(json!(kept.label), was["name"]);
+    assert_eq!(json!(kept.cron), was["cron"]);
+    assert_eq!(json!(kept.kind)["prompt"], was["prompt"]);
+
+    let (status, answer) = send("gone").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+}
+
+#[tokio::test]
+async fn a_body_cannot_say_who_set_it() {
+    let (home, scheduler, _dir) = home().await;
+    let mut body = brief("s");
+    body["by_unknown"] = json!(true);
+    let (status, made) = home
+        .send(Method::POST, "/api/v1/schedules", LIZ, Some(body))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["by_unknown"], json!(false), "{made}");
+
+    let edit = json!({"name": "Renamed", "by_unknown": true});
+    let (status, answer) = home
+        .send(Method::PUT, "/api/v1/schedules/s", LIZ, Some(edit))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(!stored(&scheduler, "s").await.by_unknown);
 }
 
 #[tokio::test]
@@ -339,6 +507,7 @@ async fn a_visitor_reads_no_words_of_a_schedule_they_did_not_make() {
         kind: serde_json::from_value(kind).unwrap(),
         ask_if_missed: false,
         made_by: maker.cloned(),
+        by_unknown: false,
     };
     let actions = json!([
         {"type": "notify", "title": "house secret", "body": "house secret"},
@@ -571,6 +740,7 @@ async fn a_timer_is_any_members_to_stop_and_names_nobody() {
             },
             ask_if_missed: false,
             made_by: Some(home.jerry.clone()),
+            by_unknown: false,
         })
         .await
         .unwrap();
@@ -601,6 +771,7 @@ async fn a_guest_changes_no_household_schedule_not_even_one_they_made() {
         once: false,
         ask_if_missed: false,
         made_by: Some(home.ada.clone()),
+        by_unknown: false,
     };
     let household = TaskKind::AgentPrompt {
         prompt: "Read the news".into(),

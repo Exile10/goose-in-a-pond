@@ -32,8 +32,10 @@ fn hash_string(s: &str) -> u64 {
 pub const TEMPORAL_RULE: &str = "Each turn's CURRENT CONTEXT line gives the date and time: answer \
                                  time/date questions directly from it — no tools needed.";
 
-/// Told to the model on a turn whose speaker the pond could not identify. Their personal tools
-/// are withheld, and a small model that is not told reaches for one anyway and answers nothing.
+/// Told to the model on a turn from a phone the pond cannot name a member for, one that is locked
+/// or linked to nobody, and to a voice it does not recognise when schedules are out of reach.
+/// Their personal tools are withheld, and a small model that is not told reaches for one anyway
+/// and answers nothing.
 pub const UNKNOWN_SPEAKER_RULE: &str = "You do not know who is speaking this turn, so nothing \
                                         personal is in reach: you cannot remember or recall \
                                         anything about them, set a reminder or a to-do, read a \
@@ -41,6 +43,17 @@ pub const UNKNOWN_SPEAKER_RULE: &str = "You do not know who is speaking this tur
                                         of that, say so in one sentence and tell them to use the \
                                         app on a phone paired with this home, or to say who they \
                                         are. Answer everything else as usual.";
+
+/// Told to the model when a voice in the room, or whoever is at the pond's own screen, is nobody it
+/// recognises. They may set timers and schedules, so [`UNKNOWN_SPEAKER_RULE`] would have it refuse
+/// what its tools allow.
+pub const UNKNOWN_VOICE_RULE: &str = "You do not know who is speaking. You may set, change and \
+                                      stop timers and this home's schedules for them with your \
+                                      tools. Nothing personal is in reach: no memories, \
+                                      reminders, to-dos, calendar, messages or watches, and you \
+                                      cannot change settings. If they ask for those, say so in \
+                                      one sentence and tell them to use the app on a phone \
+                                      paired with this home. Answer everything else as usual.";
 
 /// Told to the model on a run a schedule or an automation started for the whole home. It has no
 /// personal tools either, and [`UNKNOWN_SPEAKER_RULE`] had it tell the room that it did not know
@@ -56,12 +69,13 @@ pub const HOUSEHOLD_RUN_RULE: &str = "A schedule or an automation started this f
                                       include it. When the task is itself a reminder, say that \
                                       reminder. Do the rest as usual.";
 
-/// The standing rule for a turn that may reach nobody's personal data.
-pub fn nothing_personal_rule(unattended: bool) -> &'static str {
-    if unattended {
-        HOUSEHOLD_RUN_RULE
-    } else {
-        UNKNOWN_SPEAKER_RULE
+/// The standing rule for a turn that may reach nobody's personal data. `may_schedule` is whether it
+/// was asked at the pond itself, by voice or on its screen, and holds the tools to set a schedule.
+pub fn nothing_personal_rule(unattended: bool, may_schedule: bool) -> &'static str {
+    match (unattended, may_schedule) {
+        (true, _) => HOUSEHOLD_RUN_RULE,
+        (false, true) => UNKNOWN_VOICE_RULE,
+        (false, false) => UNKNOWN_SPEAKER_RULE,
     }
 }
 
@@ -212,7 +226,8 @@ mod tests {
 
     #[test]
     fn a_household_run_is_never_told_about_a_stranger() {
-        let rule = super::nothing_personal_rule(true);
+        let rule = super::nothing_personal_rule(true, false);
+        assert_eq!(super::nothing_personal_rule(true, true), rule);
         for must in [
             "Nobody is speaking",
             "never ask",
@@ -229,9 +244,25 @@ mod tests {
         }
         assert!(!rule.contains("You do not know who is speaking"));
         assert_eq!(
-            super::nothing_personal_rule(false),
+            super::nothing_personal_rule(false, false),
             super::UNKNOWN_SPEAKER_RULE
         );
+    }
+
+    #[test]
+    fn a_voice_in_the_room_is_offered_timers_and_schedules_and_no_settings() {
+        let rule = super::nothing_personal_rule(false, true);
+        for must in [
+            "do not know who is speaking",
+            "timers",
+            "schedules",
+            "cannot change settings",
+            "no memories, reminders, to-dos",
+            "paired",
+        ] {
+            assert!(rule.contains(must), "{must}");
+        }
+        assert!(!rule.contains("read a schedule"), "{rule}");
     }
 
     #[test]

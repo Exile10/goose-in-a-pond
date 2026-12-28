@@ -852,6 +852,7 @@ mod tests {
             ask_if_missed: false,
             missed_run: None,
             made_by: None,
+            by_unknown: false,
         }
     }
 

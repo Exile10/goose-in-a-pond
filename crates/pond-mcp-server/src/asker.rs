@@ -113,6 +113,15 @@ async fn schedule_of(
         .max_by_key(|s| s.id.len()))
 }
 
+/// Who is recorded as having made a schedule or a timer; see [`Asker::maker`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Maker {
+    pub(crate) id: Option<String>,
+    /// Someone Goose could not recognise, so what they make is held as theirs:
+    /// [`Schedule::by_unknown`].
+    pub(crate) by_unknown: bool,
+}
+
 /// What tells who a chat call is for.
 #[derive(Clone)]
 pub(crate) struct Asker {
@@ -149,13 +158,11 @@ impl Asker {
     }
 
     /// Who is recorded as having made what this call makes: the maker of the schedule whose run it
-    /// is, else the member speaking. `None` when nobody is identified: it is then the household's,
-    /// as anyone in the room may have asked for it. `Err` is the reply for a run whose maker cannot
-    /// be told, or what it made would have more say than the run does.
-    pub(crate) async fn maker(
-        &self,
-        meta: &RequestMetaObject,
-    ) -> Result<Option<String>, &'static str> {
+    /// is, else the member speaking. When nobody is identified it is the household's in a turn that
+    /// is, and otherwise held as an unknown voice's: anyone may have asked for it. `Err` is the
+    /// reply for a run whose maker cannot be told, or what it made would have more say than the
+    /// run does.
+    pub(crate) async fn maker(&self, meta: &RequestMetaObject) -> Result<Maker, &'static str> {
         match self.run(meta).await {
             Some(RunSay::Guests { made_by: None, .. }) => {
                 tracing::info!(
@@ -164,15 +171,32 @@ impl Asker {
                 );
                 Err("Nothing was set: the Pond could not tell who set up the task that asked.")
             }
-            Some(RunSay::Guests { made_by, .. } | RunSay::Household { made_by }) => Ok(made_by),
+            Some(RunSay::Guests { made_by, .. } | RunSay::Household { made_by }) => Ok(Maker {
+                id: made_by,
+                by_unknown: false,
+            }),
             None => match self.speaker(meta).await {
-                Ok(member) => Ok(Some(member)),
+                Ok(member) => Ok(Maker {
+                    id: Some(member),
+                    by_unknown: false,
+                }),
                 Err(why) => {
-                    tracing::debug!(why, "a schedule made in chat is the household's");
-                    Ok(None)
+                    let by_unknown =
+                        !crate::session_meta::turn_is_the_households(meta, self.turns.clone());
+                    tracing::debug!(why, by_unknown, "a schedule made in chat names no maker");
+                    Ok(Maker {
+                        id: None,
+                        by_unknown,
+                    })
                 }
             },
         }
+    }
+
+    /// Whether someone Goose cannot recognise is asking; see
+    /// [`crate::session_meta::turn_is_an_unknown_voices`].
+    pub(crate) fn is_an_unknown_voice(&self, meta: &RequestMetaObject) -> bool {
+        crate::session_meta::turn_is_an_unknown_voices(meta, self.turns.clone())
     }
 
     /// Whether this is known to be a guest's call: one speaking, or a run held as a guest's. A
@@ -190,21 +214,34 @@ impl Asker {
         }
     }
 
-    /// The reply when a guest asks to change a setting of the home, or `None` when no guest does.
+    /// The reply when a guest, or someone Goose cannot recognise, asks to change a setting of the
+    /// home; `None` for anyone else.
     pub(crate) async fn why_not_a_setting(
         &self,
         meta: &RequestMetaObject,
         tool: &'static str,
     ) -> Option<&'static str> {
-        if !self.is_a_guest(meta).await {
+        let (by, why) = if self.is_an_unknown_voice(meta) {
+            (
+                "unknown_voice",
+                "Nothing was changed: I don't recognise who is asking, so I can't change this \
+                 home's settings. A member can, in the app.",
+            )
+        } else if self.is_a_guest(meta).await {
+            (
+                "guest",
+                "Nothing was changed: guests can't change this home's settings. A member can.",
+            )
+        } else {
             return None;
-        }
+        };
         tracing::info!(
             kind = "setting_refused",
             tool,
-            "refused a guest who asked to change a setting of the home in chat"
+            by,
+            "refused someone who asked to change a setting of the home in chat"
         );
-        Some("Nothing was changed: guests can't change this home's settings. A member can.")
+        Some(why)
     }
 
     pub(crate) async fn member(&self, id: Option<&str>) -> Option<Profile> {
@@ -241,6 +278,119 @@ pub(crate) mod fakes {
             }))),
             members: Dep::Fixed(Some(members)),
             ..Asker::installed()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_meta::fakes::{meta, FixedSpeaker};
+    use pond_core::shared::domain::orchestration::DelegationAuthority;
+    use pond_core::user_data::mocks::mock_profile::MockProfileRepository;
+
+    /// Who is recorded for a call in a turn at `scope`, a visitor's or not, whose conversation is
+    /// `row`'s.
+    async fn made_in(scope: ProfileScope, from_visitor: bool, row: ProfileScope) -> Maker {
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let turn = DelegationAuthority::for_turn("s", scope, ["giap-schedule__set_timer"])
+            .with_visitor(from_visitor);
+        let _lease = turns.publish("engine-1", turn, Default::default());
+        asker(row, Some(turns)).maker(&meta()).await.unwrap()
+    }
+
+    fn asker(row: ProfileScope, turns: Option<Arc<TurnAuthorityRegistry>>) -> Asker {
+        Asker {
+            authority: Dep::Fixed(Some(Arc::new(FixedSpeaker {
+                scope: Some(row),
+                sole: None,
+            }))),
+            members: Dep::Fixed(Some(Arc::new(MockProfileRepository::new()))),
+            scheduler: Dep::Fixed(None),
+            turns,
+        }
+    }
+
+    #[tokio::test]
+    async fn what_nobody_is_known_to_ask_for_is_held_unless_the_turn_is_the_households() {
+        let grace = || ProfileScope::Owner("grace".into());
+        let unknown = Maker {
+            id: None,
+            by_unknown: true,
+        };
+        let household = Maker {
+            id: None,
+            by_unknown: false,
+        };
+        let hers = Maker {
+            id: Some("grace".into()),
+            by_unknown: false,
+        };
+        for from_visitor in [false, true] {
+            // Her conversation too, but the turn does not know who is speaking now.
+            for row in [ProfileScope::Guest, grace()] {
+                let made = made_in(ProfileScope::Guest, from_visitor, row.clone()).await;
+                assert_eq!(made, unknown, "visitor {from_visitor} in {row:?}");
+            }
+        }
+        assert_eq!(
+            made_in(ProfileScope::Household, false, ProfileScope::Household).await,
+            household
+        );
+        assert_eq!(made_in(grace(), false, grace()).await, hers);
+
+        let ended = asker(
+            ProfileScope::Guest,
+            Some(Arc::new(TurnAuthorityRegistry::new())),
+        );
+        assert_eq!(ended.maker(&meta()).await.unwrap(), unknown);
+    }
+
+    #[tokio::test]
+    async fn a_run_makes_for_the_household_unless_an_unknown_voice_set_it() {
+        use crate::schedule::private_reminder_tests::Stored;
+        for (by_unknown, made) in [(false, true), (true, false)] {
+            let mut lights = crate::device_control::tests::schedule("lights", None);
+            lights.by_unknown = by_unknown;
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let tools = ["giap-schedule__set_timer"];
+            let run = "sched-lights-1794700000";
+            let turn = DelegationAuthority::for_turn(run, ProfileScope::Guest, tools)
+                .started_unattended(true);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let mut asker = asker(ProfileScope::Guest, Some(turns));
+            let stored = Stored(std::sync::Mutex::new(vec![lights]));
+            asker.scheduler = Dep::Fixed(Some(Arc::new(stored)));
+
+            let maker = asker.maker(&meta()).await;
+            assert_eq!(maker.is_ok(), made, "{maker:?}");
+            if let Ok(maker) = maker {
+                assert_eq!((maker.id, maker.by_unknown), (None, false));
+            }
+            assert_eq!(asker.is_a_guest(&meta()).await, by_unknown);
+            let refused = asker.why_not_a_setting(&meta(), "a_tool").await;
+            assert_eq!(refused.is_some(), by_unknown);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_voice_changes_no_setting_and_a_member_does() {
+        let grace = ProfileScope::Owner("grace".into());
+        for (scope, refused) in [
+            (ProfileScope::Guest, true),
+            (ProfileScope::Household, false),
+            (grace, false),
+        ] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn("s", scope.clone(), ["giap-device__x"]);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let why = asker(scope.clone(), Some(turns))
+                .why_not_a_setting(&meta(), "a_tool")
+                .await;
+            assert_eq!(why.is_some(), refused, "{scope:?}: {why:?}");
+            if let Some(why) = why {
+                assert!(why.contains("don't recognise who is asking"), "{why}");
+            }
         }
     }
 }

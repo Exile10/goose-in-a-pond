@@ -83,10 +83,13 @@ pub struct AgentRequest {
     /// The turn came from a guest's device, or one linked to nobody in a home of several: it holds
     /// no camera tool and is not told whose Pond this is as if that were who is asking.
     ///
-    /// Set where an app's request comes in, from the device that sent it, and on a run a guest
-    /// left behind: a schedule they made or their own reminder. A voice nobody recognises in the
-    /// room and the household's own schedules may also reach the engine as `Guest`, but no visitor
-    /// asked, so this stays `false` and what they may do is unchanged.
+    /// Set where an app's request comes in, from the device that sent it, and on a run a guest or
+    /// an unknown voice left behind: a schedule a guest made, their own reminder, or one held by
+    /// [`Schedule::by_unknown`]. A voice nobody recognises in the room and the household's own
+    /// schedules may also reach the engine as `Guest`, but no visitor asked, so this stays `false`;
+    /// what such a voice may set, and with what reach, is told at that field.
+    ///
+    /// [`Schedule::by_unknown`]: crate::user_data::domain::schedule::Schedule::by_unknown
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_visitor: bool,
 }

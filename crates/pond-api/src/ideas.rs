@@ -279,6 +279,7 @@ async fn start_schedule(state: &AppState, member: &str, idea: &Idea) -> Result<(
             kind: TaskKind::AgentPrompt { prompt },
             ask_if_missed: false,
             made_by: Some(member.to_string()),
+            by_unknown: false,
         })
         .await
         .map_err(server_error)?;

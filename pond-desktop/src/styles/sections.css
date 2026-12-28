@@ -2303,6 +2303,7 @@
 .sched-modal__select--w78 { width: 78px; }
 .sched-modal__select--w80 { width: 80px; }
 .sched-modal__textarea { border: 1px solid var(--grey-300); border-radius: 8px; padding: 8px 10px; font-size: var(--text-base); font-family: var(--font-body); background: var(--color-surface); color: var(--fg); resize: vertical; min-height: 64px; width: 100%; }
+.sched-modal__error { padding: 12px 20px 0; flex-shrink: 0; }
 .sched-modal__footer { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px; flex-shrink: 0; }
 .sched-modal__cron-hint { font-size: 11px; color: var(--grey-500); font-weight: 400; margin-left: 6px; }
 

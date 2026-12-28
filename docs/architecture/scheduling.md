@@ -233,8 +233,24 @@ There is no per-member presence check.
 
 A schedule or rule keeps `made_by`, the profile id of the member who made it: the caller's over
 REST, the speaker's for `create_schedule` and `create_vision_automation`, the member an idea belongs
-to. It is `None`, the household's, when nobody is identified, for every schedule from before the
-field, and for a timer, so whoever hears one can stop it.
+to. It is `None` when nobody is identified and for every schedule from before the field. A timer keeps
+who set it, which decides what its run may do, and is still nobody's to keep (`Schedule::keeper`), so
+whoever hears one can stop it.
+
+`by_unknown` says that someone Goose did not recognise set or reworded it: a voice in the room that is
+no member's, the pond's own screen with nobody known at it, or a phone that is locked or linked to
+nobody. Its run is then a guest's (`say_of`), whoever made it: no camera events or sensor history, only
+the devices in rooms open to guests, and no schedule or timer of its own. A member who saves its words from
+the phone or the dashboard clears the mark, changed or not, and so does one who changes its words in
+chat. A save without the words does not: it may have been reworded after the app read it, so both apps
+send the prompt their form showed, and what the member saw is what is stored. In chat a new time alone
+does not, even sent with the same words again, nor does a run, and the reply then says that it is still
+held. A refused save changes nothing. Files from before the field read as `false`, so one an unknown
+voice set earlier keeps the household's say.
+
+The turn says who is asking, not its conversation: while a turn is held as nobody's, no member is read
+from the conversation it is in (`speaking_member`), for a schedule, a private reminder or a list, even
+if a device claims the conversation for one as the turn runs.
 
 - **Change** (edit, pause, resume, delete): its maker or the owner (`may_change_schedule`). With no
   maker, any member.
@@ -248,16 +264,33 @@ field, and for a timer, so whoever hears one can stop it.
   visitor (a guest, or a phone linked to nobody in a home of several) reads no words of one they did not
   make, nor whose it is or when it last ran: `Schedule::withhold_words`, over REST, in `list_schedules`
   and in the list of what is coming up that a chat turn is given. `schedule_action` finds one for them by no
-  more than that. Over REST a caller whose role cannot be read is answered 503, not taken for a visitor.
-- **In chat**, someone Goose cannot tell apart (a voice nobody recognised, a phone linked to nobody)
-  may still make a schedule and change one with no maker: it may well be a member. Anyone at all
-  stops a timer.
+  more than that, and the reply to a change they make shows no words but the ones they sent. Over REST a caller whose role cannot be read is answered 503, not taken for a visitor.
+- **In chat**, a phone linked to nobody may still make a schedule and change one with no maker. What it
+  makes or changes is held as `by_unknown`, so it changes only a task Goose does: the run of a routine
+  or webhook does not read that mark, and its words and time are refused. Anyone at all stops a timer.
+- **In chat, a voice Goose does not recognise** may set timers and schedules, and is held to this table
+  (`why_not_an_unknown_voice`), as is a locked phone:
+
+  | The schedule | They are told | Pause, delete | Resume | Change words or time | Run now |
+  |---|---|---|---|---|---|
+  | Set by an unknown voice | all of it | yes | yes | yes | yes |
+  | A task nobody is named for | all of it | yes | yes | yes, and it is then held | no |
+  | A routine or webhook nobody is named for | all of it | yes | yes | no | no |
+  | A member's timer | name and time | yes | no | no | no |
+  | A member's schedule | name and time | no | no | no | no |
+  | A camera or sensor rule | name | no | no | no | no |
+  | A private reminder | nothing | no | no | no | no |
+
+  No refusal names a member, and one about a private reminder is the same as for a name that fits
+  nothing. When a change holds a home's schedule, Goose says that it can now use only the devices
+  guests may use, until a member saves it.
 
 `made_by` does not lend a run its maker's memories. An `AgentPrompt`'s reply is spoken aloud and kept
 where everyone reads it, so it runs with nobody's personal memories in a home of several. To use a
 member's own, make it a member's reminder.
 
-Refusals are logged as `schedule_refused` and `private_reminder_refused`. Deleting a member deletes
+Refusals are logged as `schedule_refused` and `private_reminder_refused`, and a change of `by_unknown`
+in chat as `schedule_held_changed`. Deleting a member deletes
 their private reminders, which nobody else could; what they made for the household stays, for the
 owner to change. `settle_private_reminders` does the same as the pond starts for a member deleted
 before that, or while the scheduler was down.

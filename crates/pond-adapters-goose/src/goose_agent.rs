@@ -3728,35 +3728,6 @@ impl GooseAdapter {
         if !dormant_groups_note.is_empty() {
             shim_appendix.push(dormant_groups_note.clone());
         }
-        // Personal tools are withheld below from an unidentified speaker and from a household
-        // run; told so, the model says it rather than reaching for a tool that is not there.
-        if turn_scope.excludes_everything() {
-            tracing::info!(
-                target: "giap::trace",
-                kind = "nothing_personal_rule",
-                session_id = %session_id,
-                unattended = request.unattended,
-            );
-            shim_appendix.push(
-                pond_core::models::services::prompt_builder::nothing_personal_rule(
-                    request.unattended,
-                )
-                .to_string(),
-            );
-        }
-        if request.from_visitor {
-            shim_appendix.push(
-                pond_core::models::services::prompt_builder::visitor_rule(request.unattended)
-                    .to_string(),
-            );
-        }
-        self.shim_controls
-            .session(&goose_sid)
-            .set_turn_appendix(if shim_appendix.is_empty() {
-                None
-            } else {
-                Some(shim_appendix.join("\n\n"))
-            });
 
         // ── 6d. Guest tool subtraction, in BOTH selection modes ──────────────
         // The group-level pass only runs when narrowing (not the default "all"); this set is
@@ -3932,6 +3903,42 @@ impl GooseAdapter {
                 entitled_tools.map(|tools| without(tools, &withheld)),
             )
         };
+
+        // Personal tools were withheld above from an unidentified speaker and from a household run;
+        // told so, the model says it rather than reaching for a tool that is not there. Read from the
+        // narrowed sets, so nobody is offered a schedule the turn cannot set.
+        if turn_scope.excludes_everything() {
+            let in_the_room = !request.from_visitor && !request.device_locked;
+            let schedules_in_reach = schedules_in_reach(&allowed_tools, entitled_tools.as_ref());
+            tracing::info!(
+                target: "giap::trace",
+                kind = "nothing_personal_rule",
+                session_id = %session_id,
+                unattended = request.unattended,
+                in_the_room,
+                schedules_in_reach,
+            );
+            shim_appendix.push(
+                pond_core::models::services::prompt_builder::nothing_personal_rule(
+                    request.unattended,
+                    in_the_room && schedules_in_reach,
+                )
+                .to_string(),
+            );
+        }
+        if request.from_visitor {
+            shim_appendix.push(
+                pond_core::models::services::prompt_builder::visitor_rule(request.unattended)
+                    .to_string(),
+            );
+        }
+        self.shim_controls
+            .session(&goose_sid)
+            .set_turn_appendix(if shim_appendix.is_empty() {
+                None
+            } else {
+                Some(shim_appendix.join("\n\n"))
+            });
 
         tracing::debug!(target: "pond_adapters_goose::goose_agent", "Allowed tools for turn: {:?}", allowed_tools);
 
@@ -6451,6 +6458,17 @@ async fn read_keyless_tools() -> HashSet<String> {
     .await
 }
 
+/// Whether a turn can set a timer or a schedule: with a tool it holds, or one of a group it may
+/// still load (`entitled`, `None` when it holds all it ever will). A recipe narrows what a turn
+/// holds and not what it is entitled to, so it loads one only while it holds the tool that does.
+fn schedules_in_reach(allowed: &HashSet<String>, entitled: Option<&HashSet<String>>) -> bool {
+    let loadable = entitled.filter(|_| allowed.contains("giap-toolkit__enable_tool_group"));
+    allowed
+        .iter()
+        .chain(loadable.into_iter().flatten())
+        .any(|t| pond_core::mcp::domain::tool_group::group_of_tool(t) == Some("giap-schedule"))
+}
+
 /// `tools` less `withheld`.
 fn without(tools: HashSet<String>, withheld: &HashSet<String>) -> HashSet<String> {
     tools
@@ -7284,10 +7302,50 @@ mod tests {
         assert!(at(".with_device_locked(request.device_locked)") > authority);
         assert!(at(".with_device_place(request.device_place.clone())") > authority);
         assert!(at("prompt_builder::visitor_rule(request.unattended)") < allow_set);
+        // Only a voice in the room, or the pond's own screen, is told it may set schedules, and only
+        // once every narrowing has said whether it can.
+        let in_the_room = at("let in_the_room = !request.from_visitor && !request.device_locked;");
+        let rule = at("prompt_builder::nothing_personal_rule(");
+        let reach = at("schedules_in_reach(&allowed_tools, entitled_tools.as_ref())");
+        assert!(in_the_room < reach && reach < rule && rule < allow_set);
+        for narrowing in [
+            "subtract_guest_denied_tools(tools.iter())",
+            "allowed_tools.into_iter().filter(voice_keeps)",
+            "kind = \"recipe_tools_restricted\"",
+            "entitled_tools.map(|tools| without(tools, &withheld))",
+        ] {
+            assert!(at(narrowing) < reach, "{narrowing}");
+        }
+        let told = lines[rule..rule + 4].join(" ");
+        assert!(told.contains("request.unattended,"), "{told}");
+        assert!(
+            told.contains("in_the_room && schedules_in_reach,"),
+            "{told}"
+        );
         // Nor is what the camera sees written into the turn's own words.
         let gate = at("if !is_voice && !request.from_visitor {");
         let status = at("pond_mcp_server::vision_runtime_context()");
         assert!(gate < status && status - gate <= 2);
+    }
+
+    #[test]
+    fn a_schedule_is_in_reach_only_with_its_tools_held_or_still_to_load() {
+        let set = |tools: &[&str]| -> HashSet<String> {
+            tools.iter().map(|tool| tool.to_string()).collect()
+        };
+        let without_it = set(&["giap-weather__get_forecast"]);
+        let with_it = set(&["giap-weather__get_forecast", "giap-schedule__set_timer"]);
+        let can_load = set(&[
+            "giap-weather__get_forecast",
+            "giap-toolkit__enable_tool_group",
+        ]);
+        assert!(schedules_in_reach(&with_it, None));
+        assert!(schedules_in_reach(&can_load, Some(&with_it)));
+        // A recipe that lists only the weather takes away the tool that loads a group.
+        assert!(!schedules_in_reach(&without_it, Some(&with_it)));
+        // Spoken chat with no scheduler, or the household turned the group off.
+        assert!(!schedules_in_reach(&without_it, None));
+        assert!(!schedules_in_reach(&can_load, Some(&can_load)));
     }
 
     /// A phone's spoken turn is a voice turn on a serve adapter, whose instance flag is off.

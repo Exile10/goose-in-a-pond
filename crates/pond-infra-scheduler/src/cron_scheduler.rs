@@ -10,7 +10,7 @@ use pond_core::user_data::domain::schedule::{
 };
 use pond_core::user_data::ports::schedule_execution::ScheduleExecutor;
 use pond_core::user_data::ports::scheduler::{
-    CreateScheduleRequest, SchedulerPort, UpdateScheduleRequest,
+    CreateScheduleRequest, EditRefused, SchedulerPort, UpdateScheduleRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -56,6 +56,10 @@ struct PersistedTask {
     /// The member who made it; absent in files from before it was kept.
     #[serde(default)]
     made_by: Option<String>,
+    /// Whether someone Goose could not recognise set or reworded it; absent, and so false, in files
+    /// from before it was kept.
+    #[serde(default)]
+    by_unknown: bool,
 }
 
 fn default_timezone() -> String {
@@ -518,6 +522,7 @@ impl CronSchedulerAdapter {
             next_run,
             created_at: entry.persisted.created_at.unwrap_or_else(Utc::now),
             made_by: entry.persisted.made_by.clone(),
+            by_unknown: entry.persisted.by_unknown,
         }
     }
 }
@@ -909,6 +914,7 @@ impl SchedulerPort for CronSchedulerAdapter {
             missed_run: None,
             asked_through: None,
             made_by: req.made_by.clone(),
+            by_unknown: req.by_unknown,
         };
 
         // Held from registration to insert, so an occurrence due at once finds its entry.
@@ -946,6 +952,7 @@ impl SchedulerPort for CronSchedulerAdapter {
             currently_running: false,
             created_at: record.created_at.unwrap(),
             made_by: req.made_by,
+            by_unknown: req.by_unknown,
         };
 
         guard.insert(
@@ -1081,7 +1088,7 @@ impl SchedulerPort for CronSchedulerAdapter {
     async fn update_task(&self, id: &str, req: UpdateScheduleRequest) -> Result<Schedule> {
         // Validated at the store, as in `create_task`.
         if let Some(kind) = &req.kind {
-            validate_kind(kind)?;
+            validate_kind(kind).map_err(|why| EditRefused::Invalid(why.to_string()))?;
         }
 
         // `fire_at` (given, or derived via `once`) makes a one-shot with the `"@once"` cron;
@@ -1090,93 +1097,97 @@ impl SchedulerPort for CronSchedulerAdapter {
         let shape_changed =
             req.cron.is_some() || req.fire_at.is_some() || req.once || req.timezone.is_some();
 
-        // Read current state and apply non-shape changes first.
-        let (old_job_id, new_cron, new_fire_at, new_kind, new_timezone, was_paused) = {
-            let mut guard = self.tasks.lock().await;
-            let entry = guard
-                .get_mut(id)
-                .ok_or_else(|| anyhow::anyhow!("task '{id}' not found"))?;
+        // Held to the last write, so nobody sees half an edit and an occurrence due at once finds
+        // its `job_id`. The entry is not touched until nothing more can refuse the edit.
+        let mut guard = self.tasks.lock().await;
+        let entry = guard
+            .get_mut(id)
+            .ok_or_else(|| EditRefused::NotFound { id: id.to_string() })?;
 
-            // An event rule has no clock job and a timed task no rule, so neither can become the other.
-            if let Some(kind) = &req.kind {
-                if kind.is_event_triggered() != Self::resolve_kind(entry).is_event_triggered() {
-                    anyhow::bail!(
-                        "'{id}' cannot change between a timed schedule and an event rule; \
-                         delete it and create the other"
-                    );
-                }
+        let current_kind = Self::resolve_kind(entry);
+        // An event rule has no clock job and a timed task no rule, so neither can become the other.
+        if let Some(kind) = &req.kind {
+            if kind.is_event_triggered() != current_kind.is_event_triggered() {
+                return Err(EditRefused::Invalid(format!(
+                    "'{id}' cannot change between a timed schedule and an event rule; \
+                     delete it and create the other"
+                ))
+                .into());
             }
-
-            if let Some(label) = &req.label {
-                entry.persisted.label = label.clone();
-            }
-            if let Some(tz) = &req.timezone {
-                entry.persisted.timezone = tz.clone();
-            }
-            if let Some(kind) = &req.kind {
-                entry.persisted.kind = Some(kind.clone());
-            }
-            // Fire times before a reshape, or while nobody asked, were never owed a question.
-            if shape_changed || (req.ask_if_missed == Some(true) && !entry.persisted.ask_if_missed)
-            {
-                entry.persisted.asked_through = Some(Utc::now());
-            }
-            if let Some(ask) = req.ask_if_missed {
-                entry.persisted.ask_if_missed = ask;
-            }
-
-            let old_job_id = entry.job_id;
-            let paused = entry.persisted.paused;
-            // Use the NEW shape for scheduling but don't commit it to metadata yet.
-            let (cron, fire_at) = if let Some(at) = req.fire_at {
-                (CRON_ONCE.to_string(), Some(at))
-            } else if req.once {
-                let basis_cron = req.cron.as_deref().unwrap_or(&entry.persisted.cron);
-                let basis_tz = req.timezone.as_deref().unwrap_or(&entry.persisted.timezone);
-                let at = compute_next_run(basis_cron, basis_tz).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "cannot switch '{id}' to a one-shot: '{basis_cron}' is not a valid \
-                         cron expression to derive a next occurrence from"
-                    )
-                })?;
-                (CRON_ONCE.to_string(), Some(at))
-            } else if let Some(cron) = &req.cron {
-                (cron.clone(), None)
-            } else {
-                (entry.persisted.cron.clone(), entry.persisted.fire_at)
-            };
-            let kind = Self::resolve_kind(entry);
-            let timezone = entry.persisted.timezone.clone();
-            (old_job_id, cron, fire_at, kind, timezone, paused)
+        }
+        let kind = req.kind.clone().unwrap_or(current_kind);
+        let timezone = req
+            .timezone
+            .clone()
+            .unwrap_or_else(|| entry.persisted.timezone.clone());
+        let (cron, fire_at) = if let Some(at) = req.fire_at {
+            (CRON_ONCE.to_string(), Some(at))
+        } else if req.once {
+            let basis_cron = req.cron.as_deref().unwrap_or(&entry.persisted.cron);
+            let at = compute_next_run(basis_cron, &timezone).ok_or_else(|| {
+                EditRefused::Invalid(format!(
+                    "cannot switch '{id}' to a one-shot: '{basis_cron}' is not a valid \
+                     cron expression to derive a next occurrence from"
+                ))
+            })?;
+            (CRON_ONCE.to_string(), Some(at))
+        } else if let Some(cron) = &req.cron {
+            (cron.clone(), None)
+        } else {
+            (entry.persisted.cron.clone(), entry.persisted.fire_at)
         };
 
         // Event rules have no job to replace: the rules engine fires them through `run_now`.
-        if shape_changed && !was_paused && !new_kind.is_event_triggered() {
-            // Create the new job first, so a bad cron leaves the old job running; hold the lock
-            // to the `job_id` write, so an occurrence due at once finds it.
-            let mut guard = self.tasks.lock().await;
-            let new_job_id = if let Some(at) = new_fire_at {
-                self.add_one_shot_to_scheduler(id, at, new_kind).await?
+        let timed = !kind.is_event_triggered();
+        // A paused one is checked too, or it could never be resumed.
+        if shape_changed
+            && timed
+            && fire_at.is_none()
+            && compute_next_run(&cron, &timezone).is_none()
+        {
+            return Err(EditRefused::Invalid(format!(
+                "invalid cron expression '{cron}': it has no next occurrence"
+            ))
+            .into());
+        }
+
+        let mut replaced_job = uuid::Uuid::nil();
+        if shape_changed && timed && !entry.persisted.paused {
+            // The new job first, so a failure to add it leaves the old one running.
+            let new_job_id = if let Some(at) = fire_at {
+                self.add_one_shot_to_scheduler(id, at, kind).await?
             } else {
-                self.add_job_to_scheduler(id, &new_cron, &new_timezone, new_kind)
+                self.add_job_to_scheduler(id, &cron, &timezone, kind)
                     .await?
             };
-            if let Some(entry) = guard.get_mut(id) {
-                entry.persisted.cron = new_cron;
-                entry.persisted.fire_at = new_fire_at;
-                entry.job_id = new_job_id;
-            }
-            drop(guard);
-            if old_job_id != uuid::Uuid::nil() {
-                let _ = self.scheduler.remove(&old_job_id).await;
-            }
-        } else if shape_changed {
-            // Paused, or an event rule: just update the stored shape (no active job to replace).
-            let mut guard = self.tasks.lock().await;
-            if let Some(entry) = guard.get_mut(id) {
-                entry.persisted.cron = new_cron;
-                entry.persisted.fire_at = new_fire_at;
-            }
+            replaced_job = std::mem::replace(&mut entry.job_id, new_job_id);
+        }
+
+        if shape_changed {
+            entry.persisted.cron = cron;
+            entry.persisted.fire_at = fire_at;
+            entry.persisted.timezone = timezone;
+        }
+        if let Some(label) = req.label {
+            entry.persisted.label = label;
+        }
+        if let Some(kind) = req.kind {
+            entry.persisted.kind = Some(kind);
+        }
+        // With the words, so they are never stored apart from who may have written them.
+        if let Some(by_unknown) = req.by_unknown {
+            entry.persisted.by_unknown = by_unknown;
+        }
+        // Fire times before a reshape, or while nobody asked, were never owed a question.
+        if shape_changed || (req.ask_if_missed == Some(true) && !entry.persisted.ask_if_missed) {
+            entry.persisted.asked_through = Some(Utc::now());
+        }
+        if let Some(ask) = req.ask_if_missed {
+            entry.persisted.ask_if_missed = ask;
+        }
+        drop(guard);
+        if !replaced_job.is_nil() {
+            let _ = self.scheduler.remove(&replaced_job).await;
         }
 
         // Settled only once the edit has held, so a refused edit leaves the question open.
@@ -1200,7 +1211,7 @@ impl SchedulerPort for CronSchedulerAdapter {
         let guard = self.tasks.lock().await;
         let entry = guard
             .get(id)
-            .ok_or_else(|| anyhow::anyhow!("task '{id}' not found"))?;
+            .ok_or_else(|| EditRefused::NotFound { id: id.to_string() })?;
         Ok(Self::to_schedule(entry))
     }
 
@@ -1310,6 +1321,7 @@ mod tests {
                 prompt: "Hello".to_string(),
             },
             made_by: None,
+            by_unknown: false,
         }
     }
 
@@ -1811,6 +1823,7 @@ mod tests {
                     kind: None,
                     fire_at: None,
                     once: false,
+                    by_unknown: None,
                 },
             )
             .await
@@ -1900,6 +1913,7 @@ mod tests {
                     kind: None,
                     fire_at: None,
                     once: false,
+                    by_unknown: None,
                 },
             )
             .await
@@ -2507,6 +2521,7 @@ mod tests {
                     kind: None,
                     fire_at: None,
                     once: false,
+                    by_unknown: None,
                 },
             )
             .await;
@@ -2523,16 +2538,78 @@ mod tests {
         assert!(!task.paused, "schedule should still be active");
     }
 
+    /// Its words above all: one a stranger set would become the home's by a save that failed.
     #[tokio::test]
-    async fn update_nonexistent_errors() {
-        use pond_core::user_data::ports::scheduler::UpdateScheduleRequest;
-
+    async fn a_refused_edit_changes_nothing_of_a_strangers_schedule() {
         let tmp = tempfile::tempdir().unwrap();
         let sched = make_scheduler(tmp.path()).await;
-        assert!(sched
+        for id in ["active", "paused"] {
+            sched
+                .create_task(CreateScheduleRequest {
+                    by_unknown: true,
+                    ..create_req(id, "0 0 7 * * *")
+                })
+                .await
+                .unwrap();
+        }
+        sched.pause_task("paused").await.unwrap();
+        let edit = |cron: &str, once: bool| UpdateScheduleRequest {
+            label: Some("Porch lamp".into()),
+            cron: Some(cron.into()),
+            timezone: Some("Africa/Nairobi".into()),
+            kind: Some(TaskKind::AgentPrompt {
+                prompt: "Turn the porch lamp on".into(),
+            }),
+            once,
+            ask_if_missed: Some(true),
+            by_unknown: Some(false),
+            ..Default::default()
+        };
+        for id in ["active", "paused"] {
+            let state = || async {
+                let guard = sched.tasks.lock().await;
+                let entry = &guard[id];
+                (
+                    serde_json::to_value(&entry.persisted).unwrap(),
+                    entry.job_id,
+                )
+            };
+            let before = state().await;
+            for (cron, once) in [("0 0 25 * * *", false), ("0 0 25 * * *", true)] {
+                let err = sched.update_task(id, edit(cron, once)).await.unwrap_err();
+                assert!(
+                    matches!(
+                        err.downcast_ref::<EditRefused>(),
+                        Some(EditRefused::Invalid(_))
+                    ),
+                    "{id} once {once}: {err}"
+                );
+                assert_eq!(state().await, before, "{id} once {once}");
+            }
+
+            let edited = sched
+                .update_task(id, edit("0 0 8 * * *", false))
+                .await
+                .unwrap();
+            assert!(!edited.by_unknown, "{id}");
+            assert_eq!(edited.cron, "0 0 8 * * *", "{id}");
+            assert_eq!(edited.timezone, "Africa/Nairobi", "{id}");
+            assert_eq!(edited.label, "Porch lamp", "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_of_a_schedule_that_is_not_there_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sched = make_scheduler(tmp.path()).await;
+        let err = sched
             .update_task("ghost", UpdateScheduleRequest::default())
             .await
-            .is_err());
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<EditRefused>(),
+            Some(&EditRefused::NotFound { id: "ghost".into() })
+        );
     }
 
     // ── Rules that can never fire are refused at the STORE ───────────────
@@ -2563,6 +2640,7 @@ mod tests {
                 cooldown_secs: 60,
             }),
             made_by: None,
+            by_unknown: false,
         }
     }
 
@@ -2878,6 +2956,7 @@ mod tests {
                 missed_run: None,
                 asked_through: None,
                 made_by: None,
+                by_unknown: false,
             })
             .collect()
     }
@@ -3142,6 +3221,61 @@ mod tests {
         };
         assert_eq!(made_by("hers").as_deref(), Some("grace"));
         assert_eq!(made_by("old"), None);
+    }
+
+    #[tokio::test]
+    async fn who_set_it_survives_a_restart_and_old_files_read_as_known() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sched = make_scheduler(tmp.path()).await;
+        for id in ["strangers", "old"] {
+            let created = sched
+                .create_task(CreateScheduleRequest {
+                    by_unknown: true,
+                    ..create_req(id, "0 0 7 * * *")
+                })
+                .await
+                .unwrap();
+            assert!(created.by_unknown);
+        }
+        drop(sched);
+
+        // As a file from before it was kept: the field is not there at all.
+        let path = tmp.path().join("schedules.json");
+        let mut records: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for record in &mut records {
+            if record["id"] == "old" {
+                let removed = record.as_object_mut().unwrap().remove("by_unknown");
+                assert_eq!(removed, Some(serde_json::json!(true)));
+            }
+        }
+        std::fs::write(&path, serde_json::to_vec(&records).unwrap()).unwrap();
+
+        let read = |tasks: Vec<Schedule>, id: &str| {
+            let task = tasks.into_iter().find(|t| t.id == id).expect("it was kept");
+            (task.by_unknown, task.label, task.cron, task.kind)
+        };
+        let sched = make_scheduler(tmp.path()).await;
+        let whole = create_req("old", "0 0 7 * * *");
+        let tasks = sched.list_tasks().await.unwrap();
+        assert!(read(tasks.clone(), "strangers").0);
+        assert_eq!(
+            read(tasks, "old"),
+            (false, whole.label, whole.cron, whole.kind)
+        );
+
+        // An edit that does not say leaves it; one that does is kept.
+        for (by_unknown, kept) in [(None, true), (Some(false), false)] {
+            let edit = UpdateScheduleRequest {
+                by_unknown,
+                ..Default::default()
+            };
+            let edited = sched.update_task("strangers", edit).await.unwrap();
+            assert_eq!(edited.by_unknown, kept);
+        }
+        drop(sched);
+        let tasks = make_scheduler(tmp.path()).await.list_tasks().await.unwrap();
+        assert!(!read(tasks, "strangers").0);
     }
 
     #[tokio::test]

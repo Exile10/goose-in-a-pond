@@ -29,6 +29,10 @@ pub struct CreateScheduleRequest {
     /// The member making it, or `None` for the household's.
     #[serde(default)]
     pub made_by: Option<String>,
+    /// Whether someone Goose could not recognise is making it: see
+    /// [`Schedule::by_unknown`](crate::user_data::domain::schedule::Schedule::by_unknown).
+    #[serde(default)]
+    pub by_unknown: bool,
 }
 
 /// Partial update of a scheduled task: only provided fields change.
@@ -47,6 +51,21 @@ pub struct UpdateScheduleRequest {
     pub once: bool,
     #[serde(default)]
     pub ask_if_missed: Option<bool>,
+    /// `Some(true)` when someone Goose could not recognise reworded it, `Some(false)` when a member
+    /// made it the home's own.
+    #[serde(default)]
+    pub by_unknown: Option<bool>,
+}
+
+/// Why an edit was refused, with the schedule left as it was. Callers downcast an `anyhow::Error`
+/// to this to tell what the person can put right from a failure of the pond's own.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EditRefused {
+    #[error("task '{id}' not found")]
+    NotFound { id: String },
+    /// What was asked for cannot be stored, such as a cron that never fires; says why.
+    #[error("{0}")]
+    Invalid(String),
 }
 
 #[async_trait]
@@ -62,7 +81,8 @@ pub trait SchedulerPort: Send + Sync {
     async fn resume_task(&self, id: &str) -> Result<()>;
     async fn run_now(&self, id: &str) -> Result<()>;
 
-    /// Update an existing schedule. Only non-None fields are changed.
+    /// Update an existing schedule. Only non-None fields are changed, and none is when the edit is
+    /// refused with [`EditRefused`].
     async fn update_task(&self, id: &str, req: UpdateScheduleRequest) -> Result<Schedule>;
 
     /// Retrieve execution history for a schedule, most recent first.

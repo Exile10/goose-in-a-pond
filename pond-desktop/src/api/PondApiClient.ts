@@ -1007,6 +1007,7 @@ export class PondApiClient {
             next_run: t.next_run as string | undefined,
             created_at: t.created_at as string | undefined,
             made_by: t.made_by as string | null | undefined,
+            by_unknown: t.by_unknown as boolean | undefined,
           };
         }),
     );

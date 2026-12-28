@@ -476,6 +476,8 @@ export interface Schedule {
   created_at?: string;
   /** The profile id of the member who made it; null when it is the household's. */
   made_by?: string | null;
+  /** Set or reworded by someone Goose did not recognise: it uses only what guests can until a member saves it. */
+  by_unknown?: boolean;
   /** Ask before running a fire time missed while the Pond was down. */
   ask_if_missed?: boolean;
   /** The missed fire time waiting for an answer. */

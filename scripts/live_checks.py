@@ -484,9 +484,15 @@ def section_schedule_owners(jerry, liz):
         token=OWNER_TOKEN,
     )
     if not expect("the owner makes a schedule", code, 201, owned,
-                  ("made by him", lambda b: b.get("made_by") == jerry)):
+                  ("made by him", lambda b: b.get("made_by") == jerry),
+                  ("not by a stranger", lambda b: b.get("by_unknown") is False)):
         return liz_token
     path = "/api/v1/schedules/" + owned["id"]
+    code, body = call("PUT", path, {"cron": "0 0 25 * * *"}, token=OWNER_TOKEN)
+    expect("a time that never comes is refused", code, 400, body,
+           ("says which", lambda b: "0 0 25 * * *" in b.get("error", "")))
+    code, body = call("PUT", path + "-gone", {"name": "gone"}, token=OWNER_TOKEN)
+    expect("a schedule that is not there is not found", code, 404, body)
     code, body = call("DELETE", path, token=liz_token)
     expect("another member may not delete it", code, 403, body,
            ("says who can", lambda b: b.get("who_can_grant") == "owner"))
@@ -944,6 +950,7 @@ def section_schedule_owners_after_restart():
     if not check("the owner's schedule is still there", len(owned) == 1, str(body)):
         return
     check("and still his", bool(owned[0].get("made_by")), str(owned[0]))
+    check("and not a stranger's", owned[0].get("by_unknown") is False, str(owned[0]))
     code, body = call("DELETE", "/api/v1/schedules/" + owned[0]["id"])
     check("it is removed", code in (200, 204), "HTTP %s: %s" % (code, body))
 

@@ -162,6 +162,7 @@ mod tests {
             next_run: None,
             created_at: Utc::now(),
             made_by: None,
+            by_unknown: false,
         }
     }
 
@@ -421,6 +422,7 @@ mod tests {
                     timezone: "UTC".into(),
                     kind: TaskKind::SensorTrigger(spec),
                     made_by: None,
+                    by_unknown: false,
                 })
                 .await
                 .expect("event rules must not require a valid cron");
@@ -501,6 +503,7 @@ mod tests {
                         timezone: "UTC".into(),
                         kind: TaskKind::SensorTrigger(spec(3600)),
                         made_by: None,
+                        by_unknown: false,
                     })
                     .await
                     .unwrap();
@@ -566,6 +569,7 @@ mod tests {
                     timezone: "UTC".into(),
                     kind: TaskKind::SensorTrigger(spec(0)),
                     made_by: None,
+                    by_unknown: false,
                 })
                 .await
                 .unwrap();

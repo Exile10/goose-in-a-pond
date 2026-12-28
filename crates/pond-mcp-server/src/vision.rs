@@ -1084,8 +1084,8 @@ face:<profile_id>). Never for an image attached to the message.")]
         if let Some(why) = crate::schedule::why_not_a_guest(&self.asker, &ctx.meta).await {
             return Ok(CallToolResult::success(vec![ContentBlock::text(why)]));
         }
-        let made_by = match self.asker.maker(&ctx.meta).await {
-            Ok(made_by) => made_by,
+        let maker = match self.asker.maker(&ctx.meta).await {
+            Ok(maker) => maker,
             Err(why) => return Ok(CallToolResult::success(vec![ContentBlock::text(why)])),
         };
 
@@ -1207,7 +1207,8 @@ face:<profile_id>). Never for an image attached to the message.")]
             once: false,
             timezone,
             kind: TaskKind::SensorTrigger(spec),
-            made_by,
+            made_by: maker.id,
+            by_unknown: maker.by_unknown,
         };
 
         match scheduler.create_task(req).await {
@@ -1495,6 +1496,45 @@ mod tests {
             assert_eq!(changed, saved, "{}", text_of(&answer));
             assert_eq!(text_of(&answer).contains("guests can't"), !saved);
         }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_voice_changes_no_camera_setting() {
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
+        use pond_core::user_data::domain::profile::ProfileScope;
+        use rmcp::model::RequestId;
+        let mut server = server(true).await;
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let tools = ["giap-vision__configure_vision_bus"];
+        let turn = DelegationAuthority::for_turn("s", ProfileScope::Guest, tools);
+        let _lease = turns.publish("engine-1", turn, Default::default());
+        server.asker.turns = Some(turns);
+        let (_client, stream) = tokio::io::duplex(64);
+        let running = rmcp::service::serve_directly(server.clone(), stream, None);
+        let mut ctx = RequestContext::new(RequestId::Number(0), running.peer().clone());
+        ctx.meta = crate::session_meta::fakes::meta();
+
+        let before = server.settings_repo.get().await.unwrap();
+        let change = ConfigureVisionBusParams {
+            min_event_interval_secs: Some(before.vision_event_cooldown_secs + 1),
+            ..Default::default()
+        };
+        let answer = server
+            .configure_vision_bus(ctx, Parameters(change))
+            .await
+            .unwrap();
+
+        let after = server.settings_repo.get().await.unwrap();
+        assert_eq!(
+            after.vision_event_cooldown_secs,
+            before.vision_event_cooldown_secs
+        );
+        assert!(
+            text_of(&answer).contains("don't recognise who is asking"),
+            "{}",
+            text_of(&answer)
+        );
     }
 
     #[tokio::test]

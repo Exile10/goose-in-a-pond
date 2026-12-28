@@ -98,6 +98,23 @@ describe("Schedules section", () => {
     expect(screen.getAllByText(/^Made by/)).toHaveLength(1);
   });
 
+  it("says when someone Goose did not recognise set a schedule, and only then", async () => {
+    vi.mocked(api.listSchedules).mockResolvedValue([
+      { ...activeSchedule, made_by: null, by_unknown: true },
+      { ...pausedSchedule, made_by: null, by_unknown: false },
+      // An older Pond does not say.
+      { ...pausedSchedule, id: "sched-older", name: "Bins", made_by: null },
+    ]);
+
+    renderSchedules();
+
+    const lines = await screen.findAllByText("Set by someone Goose did not recognise");
+    expect(lines).toHaveLength(1);
+    expect(lines[0].getAttribute("title")).toBe(
+      "It can only use what guests can. Edit and save it, changed or not, to make it the home's own.",
+    );
+  });
+
   describe("on a visitor's browser", () => {
     const NOT_SHOWN = "Not shown on this device";
     const kept: Schedule = { ...activeSchedule, prompt: "", kind: { type: "agent_prompt", prompt: "" }, made_by: null };
@@ -333,12 +350,99 @@ describe("Schedules edit", () => {
     fireEvent.click(screen.getByRole("button", { name: "Update Schedule" }));
   }
 
+  const prompted: Schedule = {
+    ...activeSchedule,
+    timezone: "UTC",
+    kind: { type: "agent_prompt", prompt: activeSchedule.prompt },
+  };
+
   it("a rename sends the name and no timing fields", async () => {
     await openEdit({ ...activeSchedule, cron: "0 0 7 * * 1-5", timezone: "UTC" });
     fireEvent.change(screen.getByLabelText("Schedule name"), { target: { value: "Weekday briefing" } });
     save();
     await waitFor(() => expect(api.updateSchedule).toHaveBeenCalled());
     expect(api.updateSchedule).toHaveBeenCalledWith("sched-morning", { name: "Weekday briefing" });
+  });
+
+  it("one a stranger set is saved though nothing changed, which makes it the home's own", async () => {
+    await openEdit({ ...prompted, by_unknown: true });
+    save();
+    await waitFor(() => expect(api.updateSchedule).toHaveBeenCalled());
+    expect(api.updateSchedule).toHaveBeenCalledWith("sched-morning", { prompt: prompted.prompt });
+  });
+
+  it("sends the words it showed, which may have been reworded in chat since the list was read", async () => {
+    await openEdit({ ...prompted, by_unknown: false });
+    fireEvent.change(screen.getByLabelText("Hour"), { target: { value: "8" } });
+    save();
+    await waitFor(() => expect(api.updateSchedule).toHaveBeenCalled());
+    expect(api.updateSchedule).toHaveBeenCalledWith("sched-morning", { prompt: prompted.prompt, cron: "0 0 8 * * *" });
+  });
+
+  it("sends an older Pond, which keeps no mark, only what changed", async () => {
+    await openEdit(prompted);
+    fireEvent.change(screen.getByLabelText("Schedule name"), { target: { value: "Dawn" } });
+    save();
+    await waitFor(() => expect(api.updateSchedule).toHaveBeenCalled());
+    expect(api.updateSchedule).toHaveBeenCalledWith("sched-morning", { name: "Dawn" });
+  });
+
+  it("says why a save failed inside the form, until the next try", async () => {
+    await openEdit({ ...prompted, by_unknown: true });
+    vi.mocked(api.updateSchedule).mockRejectedValueOnce(new Error("invalid cron expression"));
+    save();
+    const why = await screen.findByText(/invalid cron expression/);
+    expect(why.closest(".sched-modal__dialog")).not.toBeNull();
+    expect(screen.getAllByText(/invalid cron expression/)).toHaveLength(1);
+
+    let answer: (saved: Schedule) => void = () => {};
+    vi.mocked(api.updateSchedule).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    save();
+    await waitFor(() => expect(screen.queryByText(/invalid cron expression/)).toBeNull());
+    await act(async () => answer(prompted));
+    expect(screen.queryByLabelText("Schedule name")).toBeNull();
+  });
+
+  it("opens a new schedule empty after another was edited", async () => {
+    await openEdit(prompted);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getAllByRole("button", { name: /New Schedule/ })[0]);
+    expect((screen.getByLabelText("Schedule name") as HTMLInputElement).value).toBe("");
+  });
+
+  it("says it on the page when the form was closed before the save failed", async () => {
+    await openEdit({ ...prompted, by_unknown: true });
+    let fail: (e: Error) => void = () => {};
+    vi.mocked(api.updateSchedule).mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    save();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await act(async () => fail(new Error("timed out")));
+    expect(screen.getByText(/timed out/).closest(".sched-modal__dialog")).toBeNull();
+  });
+
+  it("keeps it on the page while another form is open, and names the schedule", async () => {
+    await openEdit({ ...prompted, by_unknown: true });
+    let fail: (e: Error) => void = () => {};
+    vi.mocked(api.updateSchedule).mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    save();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getAllByRole("button", { name: /New Schedule/ })[0]);
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => fail(new Error("timed out")));
+      const why = /"Morning Briefing" was not saved: .*timed out/;
+      await act(async () => vi.advanceTimersByTime(60_000));
+      expect(screen.getByText(why).closest(".sched-modal__dialog")).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await act(async () => vi.advanceTimersByTime(3_000));
+      expect(screen.getByText(why)).toBeTruthy();
+      await act(async () => vi.advanceTimersByTime(2_000));
+      expect(screen.queryByText(why)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([
@@ -405,7 +509,8 @@ describe("Schedules edit", () => {
     await openEdit({ ...oneOff, fire_at: "2099-03-14T06:30:00Z" });
     fireEvent.change(screen.getByLabelText("Run date"), { target: { value: "2000-01-01" } });
     save();
-    await waitFor(() => expect(screen.getByText(/already passed/)).toBeTruthy());
+    const why = await screen.findByText(/already passed/);
+    expect(why.closest(".sched-modal__dialog")).not.toBeNull();
     expect(api.updateSchedule).not.toHaveBeenCalled();
   });
 

@@ -102,6 +102,28 @@ pub(crate) fn turn_is_a_visitors(
     }
 }
 
+/// Whether someone Goose cannot recognise is asking in the live turn behind this call: a voice in a
+/// home of several, whoever is at the pond's own screen, or whoever holds a locked phone. A
+/// visitor's turn ([`turn_is_a_visitors`]) and a run, which nobody asked for, never are.
+pub(crate) fn turn_is_an_unknown_voices(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> bool {
+    live_authority(meta, turns).is_some_and(|turn| {
+        turn.profile_scope().excludes_everything() && !turn.is_unattended() && !turn.from_visitor()
+    })
+}
+
+/// Whether the live turn behind this call is the whole household's, as in a home of one or one
+/// with no members yet. A call with no live turn is not.
+pub(crate) fn turn_is_the_households(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> bool {
+    live_authority(meta, turns)
+        .is_some_and(|turn| matches!(turn.profile_scope(), ProfileScope::Household))
+}
+
 /// Whether the live turn behind this call was sent from a locked phone, a member's own included.
 pub(crate) fn turn_is_from_a_locked_phone(
     meta: &RequestMetaObject,
@@ -196,8 +218,9 @@ pub(crate) async fn role_of(
 }
 
 /// The household member speaking in this call, or why there is none. An unidentified
-/// speaker in a one-member household can only be that member; a guest is nobody's, and nor is the
-/// run of a schedule a guest left behind, which the turn knows and its conversation does not.
+/// speaker in a one-member household can only be that member. A live turn held as nobody's has none,
+/// whoever its conversation names: a device can claim a conversation while its turn runs, and the run
+/// of a schedule a guest left behind is known by its turn alone.
 pub async fn speaking_member(
     authority: Option<Arc<dyn DraftAuthority>>,
     turns: Option<Arc<TurnAuthorityRegistry>>,
@@ -206,11 +229,15 @@ pub async fn speaking_member(
     const NOT_ONE_MEMBER: &str = "the speaker is not identified as one household member";
     let authority = authority.ok_or("this pond cannot tell who is speaking")?;
     let session = session_from_meta(meta).ok_or("this call carries no session")?;
+    if turn_is_nobodys(meta, turns) {
+        tracing::debug!(
+            "this turn is held as nobody's; not reading a member from its conversation"
+        );
+        return Err(NOT_ONE_MEMBER);
+    }
     match authority.actor_for_engine_session(&session).await {
         Some((ProfileScope::Owner(id), _)) => Ok(id),
-        Some((ProfileScope::Household, _)) if !turn_is_nobodys(meta, turns) => {
-            authority.sole_member().await.ok_or(NOT_ONE_MEMBER)
-        }
+        Some((ProfileScope::Household, _)) => authority.sole_member().await.ok_or(NOT_ONE_MEMBER),
         _ => Err(NOT_ONE_MEMBER),
     }
 }
@@ -296,6 +323,31 @@ mod tests {
         }
     }
 
+    /// As when an unlinked phone claims its conversation for Grace while its turn still runs.
+    #[tokio::test]
+    async fn a_turn_held_as_nobodys_is_not_whoever_its_conversation_names() {
+        let grace = || ProfileScope::Owner("grace".into());
+        for (scope, from_visitor, speaks) in [
+            (ProfileScope::Guest, true, false),
+            (ProfileScope::Guest, false, false),
+            (grace(), false, true),
+            (grace(), true, true),
+        ] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn("s", scope.clone(), ["giap-todo__todo"])
+                .with_visitor(from_visitor);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let authority = fakes::FixedSpeaker {
+                scope: Some(grace()),
+                sole: None,
+            };
+            let speaker =
+                speaking_member(Some(Arc::new(authority)), Some(turns), &fakes::meta()).await;
+            let case = format!("{scope:?} visitor {from_visitor}");
+            assert_eq!(speaker.ok().as_deref(), speaks.then_some("grace"), "{case}");
+        }
+    }
+
     /// A guest with a profile is a visitor though the pond knows them; a voice nobody recognises
     /// is not, though it is held as nobody's.
     #[test]
@@ -316,6 +368,45 @@ mod tests {
             let _lease = turns.publish("engine-1", turn, Default::default());
             let read = turn_is_a_visitors(&fakes::meta(), Some(turns));
             assert_eq!(read, from_visitor, "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_voice_is_someone_asking_whom_nothing_names() {
+        let owner = || ProfileScope::Owner("ada".into());
+        for (scope, from_visitor, unattended, unknown, households) in [
+            (ProfileScope::Guest, false, false, true, false),
+            (ProfileScope::Guest, true, false, false, false),
+            (ProfileScope::Guest, false, true, false, false),
+            (ProfileScope::Guest, true, true, false, false),
+            (owner(), false, false, false, false),
+            (owner(), true, false, false, false),
+            (ProfileScope::Household, false, false, false, true),
+        ] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn(
+                "s",
+                scope.clone(),
+                ["giap-system__get_current_time"],
+            )
+            .with_visitor(from_visitor)
+            .started_unattended(unattended);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let meta = fakes::meta();
+            let case = format!("{scope:?} visitor {from_visitor} unattended {unattended}");
+            assert_eq!(
+                turn_is_an_unknown_voices(&meta, Some(turns.clone())),
+                unknown,
+                "{case}"
+            );
+            assert_eq!(
+                turn_is_the_households(&meta, Some(turns.clone())),
+                households,
+                "{case}"
+            );
+            let elsewhere = meta_with(SESSION_ID_META_KEY, "engine-2");
+            assert!(!turn_is_an_unknown_voices(&elsewhere, Some(turns.clone())));
+            assert!(!turn_is_the_households(&elsewhere, Some(turns)));
         }
     }
 

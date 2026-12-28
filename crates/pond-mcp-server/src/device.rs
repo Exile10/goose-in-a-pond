@@ -116,6 +116,7 @@ impl DeviceMcpServer {
         turns: Arc<TurnAuthorityRegistry>,
         children: Arc<ChildSessionRegistry>,
     ) -> Self {
+        self.asker.turns = Some(turns.clone());
         self.turns = Some(turns);
         self.children = children;
         self
@@ -271,6 +272,13 @@ impl DeviceMcpServer {
                  microphones. A member can."
                     .into(),
             );
+        }
+        if let Some(why) = self
+            .asker
+            .why_not_a_setting(&ctx.meta, "set_audio_device")
+            .await
+        {
+            return text(why.into());
         }
         let Some(control) = audio::audio_control() else {
             return text("This pond is not choosing its own speaker and microphone here.".into());
@@ -906,7 +914,15 @@ mod tests {
         }
         assert!(settings.set.lock().unwrap().is_empty());
         let (room, _rooms_turn) = unknowns(false);
-        let heard = in_a_turn(room, None).await;
+        for device in [None, Some("the USB speaker"), Some("the headphones")] {
+            let refused = in_a_turn(room.clone(), device).await;
+            assert!(refused.contains("don't recognise who"), "{refused}");
+            assert!(!refused.contains("USB"), "{device:?}: {refused}");
+        }
+        assert!(settings.set.lock().unwrap().is_empty());
+        let mut a_members = server.clone();
+        a_members.asker = crate::asker::fakes::asked_by(Role::Member).await;
+        let heard = in_a_turn(a_members, None).await;
         assert!(heard.contains("USB PnP Audio Device"), "{heard}");
         let switched = ask("speaker", Some("the USB speaker")).await;
         assert!(

@@ -452,6 +452,10 @@ pub struct Schedule {
     /// the devices that guest may use.
     #[serde(default)]
     pub made_by: Option<String>,
+    /// Set, or last reworded, by someone Goose could not recognise in a home of several. Its run
+    /// may do no more than a guest nobody can name, until a member saves its words as the home's own.
+    #[serde(default)]
+    pub by_unknown: bool,
 }
 
 /// What the id of a timer set in chat starts with.
@@ -523,6 +527,7 @@ impl Schedule {
     /// devices it switches stay.
     pub fn withhold_words(&mut self) {
         self.made_by = None;
+        self.by_unknown = false;
         self.last_run = None;
         match &mut self.kind {
             TaskKind::AgentPrompt { prompt } => prompt.clear(),
@@ -642,7 +647,7 @@ mod tests {
                 "id": "s", "label": "Morning", "cron": "0 30 6 * * *", "timezone": "UTC",
                 "kind": kind, "paused": true, "currently_running": false,
                 "last_run": "2026-12-01T06:30:00Z", "next_run": "2026-12-02T06:30:00Z",
-                "created_at": "2026-10-01T00:00:00Z", "made_by": "liz",
+                "created_at": "2026-10-01T00:00:00Z", "made_by": "liz", "by_unknown": true,
             }))
             .unwrap()
         };
@@ -669,6 +674,7 @@ mod tests {
                 !text.contains("a secret") && !text.contains("liz"),
                 "{text}"
             );
+            assert!(whole.by_unknown && !seen.by_unknown);
             assert_eq!((seen.made_by, seen.last_run), (None, None));
             assert_eq!(seen.label, whole.label);
             assert_eq!(seen.cron, whole.cron);
@@ -692,6 +698,7 @@ mod tests {
         let schedule: Schedule = serde_json::from_value(stored).unwrap();
         assert!(!schedule.ask_if_missed);
         assert_eq!(schedule.missed_run, None);
+        assert!(!schedule.by_unknown);
     }
 
     #[test]

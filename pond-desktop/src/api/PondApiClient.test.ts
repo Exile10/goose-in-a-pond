@@ -54,6 +54,23 @@ describe("health()", () => {
   });
 });
 
+describe("listSchedules()", () => {
+  it("keeps who set each schedule, and leaves it out when the Pond does not say", async () => {
+    const stored = { label: "Lamp", cron: "0 0 7 * * *", kind: { type: "agent_prompt", prompt: "Lamp on" } };
+    fetchMock.mockResolvedValueOnce(
+      okJson([
+        { ...stored, id: "strangers", by_unknown: true },
+        { ...stored, id: "homes", by_unknown: false },
+        { ...stored, id: "older" },
+      ]),
+    );
+
+    const listed = await client().listSchedules();
+
+    expect(listed.map((s) => s.by_unknown)).toEqual([true, false, undefined]);
+  });
+});
+
 // ── settings ──────────────────────────────────────────────────────────────────
 
 describe("getSettings()", () => {

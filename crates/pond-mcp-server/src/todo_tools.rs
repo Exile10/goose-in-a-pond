@@ -25,6 +25,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::asker::Asker;
 use crate::format::format_not_done;
 use crate::schedule::ScheduleMcpServer;
 
@@ -124,11 +125,11 @@ checking whether the dollar is under 130\", \"add this to your heartbeat\". `che
 question to ask each time. For one page use web_watch; for a time or place, add_reminder.")]
     async fn add_to_heartbeat(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<AddToHeartbeatParams>,
     ) -> Result<CallToolResult, ErrorData> {
         crate::set_current_tool("add_to_heartbeat");
-        Ok(add_to_heartbeat(params.0).await)
+        Ok(add_to_heartbeat(&self.asker, &ctx.meta, params.0).await)
     }
 
     #[tool(description = "\
@@ -169,7 +170,12 @@ pub struct AddToHeartbeatParams {
     pub extra: std::collections::HashMap<String, Value>,
 }
 
-async fn add_to_heartbeat(p: AddToHeartbeatParams) -> CallToolResult {
+/// Adds `p` to the checklist, which is the home's own, so not for a voice Goose does not recognise.
+async fn add_to_heartbeat(
+    asker: &Asker,
+    meta: &RequestMetaObject,
+    p: AddToHeartbeatParams,
+) -> CallToolResult {
     use pond_core::prompts::{
         add_heartbeat_item, HeartbeatItemRefused, HEARTBEAT, PROMPT_HEARTBEAT,
     };
@@ -189,6 +195,19 @@ async fn add_to_heartbeat(p: AddToHeartbeatParams) -> CallToolResult {
             Receipt::not_set("standing", asked.clone(), said),
         )
     };
+    if asker.is_an_unknown_voice(meta) {
+        tracing::info!(
+            kind = "setting_refused",
+            tool = "add_to_heartbeat",
+            by = "unknown_voice",
+            "refused an unrecognised voice's addition to the heartbeat's checklist"
+        );
+        return refuse(
+            "I don't recognise who is asking, so I can't change what this home checks.",
+            "You do not recognise who is asking, and this changes the home's settings. Tell them \
+             a member can add it in the app.",
+        );
+    }
     let Some(documents) = HEARTBEAT_DOCS.get().cloned() else {
         return refuse(
             "The heartbeat is not set up on this Pond yet.",
@@ -811,6 +830,7 @@ async fn complete(meta: &RequestMetaObject, p: CompleteTodoParams) -> String {
 mod tests {
     use super::*;
     use pond_core::shared::mocks::mock_todo::MockTodoRepository;
+    use pond_core::user_data::domain::profile::ProfileScope;
 
     const NAIROBI: Tz = chrono_tz::Africa::Nairobi;
 
@@ -818,6 +838,46 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-11-09T07:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    /// What the heartbeat's checklist says after `scope` asks to add to it in a live turn, and the
+    /// reply.
+    async fn checked_by(scope: ProfileScope, check: &str) -> (Option<String>, String) {
+        use pond_core::prompts::HEARTBEAT;
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
+        use pond_core::user_data::mocks::mock_prompt_template::MockPromptTemplateRepository;
+
+        let documents = HEARTBEAT_DOCS
+            .get_or_init(|| Arc::new(MockPromptTemplateRepository::new()))
+            .clone();
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let turn = DelegationAuthority::for_turn("s", scope, ["giap-schedule__add_to_heartbeat"]);
+        let _lease = turns.publish("engine-1", turn, Default::default());
+        let asker = Asker {
+            turns: Some(turns),
+            ..Asker::installed()
+        };
+        let asked = AddToHeartbeatParams {
+            check: check.to_string(),
+            ..Default::default()
+        };
+        let reply = add_to_heartbeat(&asker, &crate::session_meta::fakes::meta(), asked).await;
+        let kept = documents.get(HEARTBEAT).await.unwrap().map(|t| t.content);
+        (kept, serde_json::to_string(&reply.content).unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_unknown_voice_adds_nothing_to_the_heartbeat_and_a_member_does() {
+        let (kept, reply) = checked_by(ProfileScope::Guest, "Is the gate open?").await;
+        assert!(!kept.unwrap_or_default().contains("gate"));
+        assert!(reply.contains("recognise who is asking"), "{reply}");
+
+        let member = ProfileScope::Owner("grace".into());
+        let (kept, reply) = checked_by(member, "Is the porch lamp on?").await;
+        let kept = kept.expect("it was saved");
+        assert!(kept.contains("Is the porch lamp on?"), "{kept}: {reply}");
+        assert!(!kept.contains("gate"), "{kept}");
     }
 
     #[test]

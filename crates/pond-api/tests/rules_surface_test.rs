@@ -114,6 +114,7 @@ impl SchedulerPort for InMemoryScheduler {
             currently_running: false,
             created_at: chrono::Utc::now(),
             made_by: req.made_by,
+            by_unknown: req.by_unknown,
         };
         guard.insert(req.id, schedule.clone());
         Ok(schedule)

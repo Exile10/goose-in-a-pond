@@ -125,17 +125,26 @@ impl ContextMcpServer {
         self
     }
 
-    /// Resolve the caller's scope, or say why not.
+    /// Resolve the caller's scope, or say why not. A live turn held as nobody's reads nothing,
+    /// whoever its conversation names, as in [`crate::session_meta::speaking_member`]. This is the
+    /// gate: a tool withheld from a turn still runs when the model calls it by name.
     async fn scope_for(&self, meta: &RequestMetaObject) -> Result<ProfileScope, Refusal> {
         let authority = self.authority.as_ref().ok_or(Refusal::Unresolved)?;
         let session = crate::session_meta::session_from_meta(meta).ok_or(Refusal::Unresolved)?;
+        if crate::session_meta::turn_is_nobodys(meta, self.turns.clone()) {
+            tracing::info!(
+                target: "giap::trace",
+                kind = "context_refused",
+                by = "nobody_known",
+                "a turn held as nobody's asked for personal context"
+            );
+            return Err(Refusal::Guest);
+        }
         let (scope, _source) = authority
             .actor_for_engine_session(&session)
             .await
             .ok_or(Refusal::Unresolved)?;
-        let nobodys = scope == ProfileScope::Household
-            && crate::session_meta::turn_is_nobodys(meta, self.turns.clone());
-        if nobodys || scope.excludes_everything() {
+        if scope.excludes_everything() {
             return Err(Refusal::Guest);
         }
         Ok(scope)
@@ -575,6 +584,41 @@ mod tests {
                 .run_recent(&meta_for("engine-1"), RecentContextParams::default())
                 .await;
             assert_eq!(read.is_ok(), allowed, "{:?}", read.err());
+        }
+    }
+
+    /// As when an unlinked phone claims its conversation for a member while its turn still runs.
+    #[tokio::test]
+    async fn a_claimed_conversation_gives_nobodys_turn_no_members_context() {
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        let member = || ProfileScope::Owner(EXEMPLAR_OWNER_ID.into());
+        for (scope, from_visitor, allowed) in [
+            (ProfileScope::Guest, true, false),
+            (ProfileScope::Guest, false, false),
+            (member(), false, true),
+        ] {
+            let case = format!("{scope:?} visitor {from_visitor}");
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn("s", scope, ["giap-context__search_context"])
+                .with_visitor(from_visitor);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let mut server = server_for(Some(member()));
+            server.turns = Some(turns);
+            let meta = meta_for("engine-1");
+            let search = SearchContextParams {
+                query: Some("dentist".into()),
+                limit: None,
+            };
+
+            let recent = server
+                .run_recent(&meta, RecentContextParams::default())
+                .await;
+            let found = server.run_search(&meta, search).await;
+            let recalled = server.run_recall(&meta, "dentist", 5).await;
+
+            assert_eq!(recent.is_ok(), allowed, "{case}: {:?}", recent.err());
+            assert_eq!(found.is_ok(), allowed, "{case}: {:?}", found.err());
+            assert_eq!(recalled.is_ok(), allowed, "{case}: {:?}", recalled.err());
         }
     }
 

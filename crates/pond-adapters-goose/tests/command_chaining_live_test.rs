@@ -165,6 +165,7 @@ impl SchedulerPort for RecordingScheduler {
             next_run: None,
             created_at: chrono::Utc::now(),
             made_by: req.made_by,
+            by_unknown: req.by_unknown,
         };
         self.created.lock().unwrap().push(schedule.clone());
         Ok(schedule)

@@ -1263,8 +1263,8 @@ so; the other four are open.
   one, and `create_schedule` refuses only a guest the pond can name, not a voice or phone it does
   not recognise. Both make a household prompt (`prompt_kind`), and `DeviceControlMcpServer::caller` gives
   a schedule's run the owner's say over devices. So a guest refused a device can ask for it in a
-  minute's time. **2026-12-23:** closed for a guest the pond knows (4o). A voice or phone it does not
-  recognise still does this.
+  minute's time. **2026-12-23:** closed for a guest the pond knows (4o). **2026-12-28:** closed for a
+  voice or phone it does not recognise (4r).
 - **Device names reach guests.** `list_registered_devices` narrows only for a speaker nobody
   recognises; an invited guest has a profile, so sees every device. The "No device matches" reply
   names them all to any guest (reproduced), and `GET /devices` is open to every paired device.
@@ -1329,7 +1329,8 @@ guest could set a timer to do what they were refused. Chat named every device to
   member reads (4p), records that the address changed and never what to, for older entries too
   (`without_withheld_values`).
 - In chat, a known guest changes neither the camera settings (`configure_vision_bus`) nor the
-  microphone and speaker (`set_audio_device`). They may still ask what those are.
+  microphone and speaker (`set_audio_device`). They may still ask what those are. Since 2026-12-28
+  neither does a voice it does not recognise (4r).
 - **First-run setup is unchanged.** Three rules carry it, each older than this section. With no member
   or one, a phone linked to nobody counts as the owner. The pond's own screen acts as the main member,
   or keeps the owner's say while there is none. And `is_the_setup_wizard` lets the phone that claimed
@@ -1372,10 +1373,9 @@ and with members added part way, and refuses a second phone that is not the one 
 
 ### Still open
 
-- A timer or schedule set by a voice or phone the pond does not recognise records nobody, so its run
-  has the household's say over devices. Such a speaker may also reword one, and change the camera
-  settings, the microphone and the speaker. A decision is needed: it may be a member the pond failed
-  to recognise.
+- **Closed 2026-12-28 (4r).** A timer or schedule set by a voice or phone the pond does not recognise
+  recorded nobody, so its run had the household's say over devices. Such a speaker could also reword one,
+  and change the camera settings, the microphone and the speaker.
 - A household schedule made by a guest who has since been removed runs with the household's say, as any
   removed member's does. Nothing keeps what they were.
 - A routine or rule that switches a device itself, without asking the model, is not checked against its
@@ -1503,9 +1503,9 @@ What was kept back is logged once for an answer that held some of it (`household
 refusal as `route_refused`.
 
 **Other callers are untouched.** The REST chat routes set `from_visitor` from the device that sent the
-turn, and the schedule executor sets it on a run a guest left behind. A voice the room does not recognise,
-the household's own schedules, one a member made and any other unattended turn have no visitor behind them,
-so it stays false and they may do what they could before. So may a member's locked phone, and a
+turn, and the schedule executor sets it on a run a guest, or since 2026-12-28 an unknown voice (4r), left
+behind. A voice the room does not recognise, the household's own schedules, one a member made and any other unattended turn have no visitor behind them,
+so it stays false and they may do what they could before; what an unknown voice may do is 4r. So may a member's locked phone, and a
 member a face named on a shared screen. A turn a restart cut off is a visitor's when the conversation was
 begun on a visitor's phone.
 
@@ -1566,8 +1566,6 @@ Tests: `a_guest_reads_their_own_rows_and_none_the_household_shared` and
 - What a member was told before they became a guest stays theirs to read: the suggestions, notices and answers
   in their own Goose thread, some of which say what a camera saw.
 
----
-
 ## 4q. Removing a member signs their phones out (2026-12-28)
 
 ### What the pond did
@@ -1617,14 +1615,81 @@ unit tests of `audience.rs`, `runs.rs`, `phone_presence.rs`, `sqlite_handshake.r
 `pairing_lock.rs`. In the dashboard,
 `PondApiClient.test.ts`, `AppContext.viewer.test.tsx` and `SignedOutNotice.test.tsx`.
 
-**Not proved.** The Rust tests were written without being compiled or run. Nothing here has run on the
-Orin or against a real phone.
+**Not proved.** The tests and `scripts/live-test.sh` pass on the Mac. Nothing here has run on the Orin or
+against a real phone.
 
 ### Still open
 
 - A phone linked to nobody stays signed in, since the pond cannot know whose it is.
 - Whoever can use the pond's own computer account keeps the dashboard, whatever their membership.
 - `POST /handshake`, the host-only legacy pairing, still issues tokens without writing a device row.
+
+---
+
+## 4r. A voice Goose does not recognise sets timers and schedules only (2026-12-28)
+
+Decided by the owner 2026-12-28: such a voice may set timers and schedules, and change no setting. It may
+be a member the pond failed to recognise, so it is not refused everything, and it may be anyone, so what it
+leaves behind has a guest's reach.
+
+### What the pond did
+
+What it set recorded nobody, which reads as the household's, so its run switched any device and read the
+cameras. "In a minute, turn the hall light on" did what the same voice was refused when it asked outright.
+It could reword and run the home's schedules, heard what each member's said, was told that a private
+reminder was there, and could change the camera settings, the microphone, the speaker and the list Goose
+checks on its own. The prompt told it that no tool of a schedule was in reach, though they were.
+
+### What it does now
+
+- **Kept with the schedule.** `Schedule::by_unknown`, apart from `made_by`, which stays null: nobody is
+  named, and the two are not the same (`PersistedTask`, defaulting to false). `say_of` reads it before
+  anything else, so its runs are a guest's by the path 4o and 4p already built.
+- **Who is unknown.** An attended turn that reaches nobody's data and is not a visitor's
+  (`turn_is_an_unknown_voices`). The turn decides, not whom its conversation names
+  (`speaking_member`, and `scope_for` for personal context), so claiming a conversation while its turn runs gives that turn nothing. A phone that is locked counts too. An unlinked phone keeps the rules of 4p, and what it
+  makes or changes in chat is held the same way. It may change only a task Goose does: a routine's or a
+  webhook's run does not read the mark.
+- **What it may do with each schedule** is the table in
+  [scheduling.md](../scheduling.md#who-made-it-and-who-may-change-it). It is not told that a private
+  reminder is there, by a list, by name or by id, and no refusal names a member.
+- **Settings.** `configure_vision_bus`, `set_audio_device` and `add_to_heartbeat` refuse it.
+- **Given back to the home** by a member whose save carries its words (`PUT /schedules/{id}`; a kind whose
+  runs do not read the mark needs none, nor does `PUT /rules/{id}`), or who changes its words in chat. A
+  save without them, or one that is refused, leaves the mark. A new time alone does not, since nobody need have read the words, and words
+  sent back unchanged beside it are not a change. The
+  dashboard says "Set by someone Goose did not recognise" on its card.
+- **What the model is told.** `UNKNOWN_VOICE_RULE` for a voice in the room or the pond's own screen, when
+  the turn holds a `giap-schedule` tool or can load one (`schedules_in_reach`); `UNKNOWN_SPEAKER_RULE`
+  stays for every other such turn, and for a phone that is locked or linked to nobody. No tool description changed.
+
+Logged as `schedule_refused` and `setting_refused` with `by = "unknown_voice"`, `schedule_held_changed`,
+and `schedule_changed` or `schedule_edit_failed` for a save over REST.
+
+### Tests
+
+`pond-mcp-server` `schedule.rs` (`what_an_unknown_voice_may_do_with_each_schedule` holds every row),
+`asker.rs`, `session_meta.rs`, `device_control.rs`, `device.rs`, `vision.rs` and `todo_tools.rs`;
+`pond-core` `run_say.rs`, `schedule.rs` and `prompt_builder.rs`; `pond-infra-scheduler`
+`cron_scheduler.rs` for older files; `pond-server` `schedule_executors.rs`; `pond-api`
+`schedule_owners.rs`; and the dashboard's `Schedules.test.tsx`. They and
+`scripts/live-test.sh` pass on the Mac (2026-12-28); nothing has run on hardware.
+
+### Still open
+
+- One an unknown voice set before this cannot be told from the home's own, and keeps the household's say.
+- A routine that switches a device itself is not checked against its maker (4o), so such a voice cannot
+  change or start one, but may resume one that is paused.
+- **A decision is needed: an unrecognised follow-up has the waker's reach.** After Grace's recognised
+  wake, a follow-up in a voice Voice Match does not recognise continues as hers (`pond-adapters-ear`
+  logs it and goes on; `turn_speaker` still names the waker), so whoever speaks can change settings, set
+  her reminders, and set schedules recorded as hers. It is deliberate and older than this section: a
+  short follow-up is often too little to recognise even the waker. Closing it means carrying "this
+  follow-up was not recognised" into the turn and refusing settings for it, without dropping the
+  conversation, and would sometimes refuse the waker herself.
+- A phone linked to nobody may still start, pause or delete a household schedule from chat, which REST
+  refuses it.
+- A guest the pond does recognise may still add to the list Goose checks on its own.
 
 ---
 
