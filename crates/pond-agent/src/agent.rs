@@ -508,6 +508,8 @@ impl Agent for PondAgent {
                             card: None,
                             keep: None,
                             outcome: None,
+                            // The text is all this loop keeps of a result.
+                            failed: false,
                         }))
                         .await;
 
@@ -541,7 +543,6 @@ impl Agent for PondAgent {
                         prompt_tokens: None,
                         completion_tokens: None,
                         reasoning_tokens: None,
-                        liked: None,
                         note: None,
                     };
                     if let Err(e) = storage_ref

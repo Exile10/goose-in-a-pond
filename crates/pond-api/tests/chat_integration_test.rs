@@ -501,6 +501,7 @@ impl pond_core::models::ports::agent::Agent for ToolEmittingMockAgent {
                 card: None,
                 keep: None,
                 outcome: None,
+                failed: false,
             });
             yield Ok(AgentStreamEvent::Text { content: "Tool done".to_string() });
             yield Ok(AgentStreamEvent::Done { session_id, model_role, usage: None, stats: None });
@@ -747,6 +748,7 @@ impl pond_core::models::ports::agent::Agent for TransientToolMockAgent {
                 ),
                 keep: Some(TRANSIENT_STUB.to_string()),
                 outcome: None,
+                failed: false,
             });
             yield Ok(AgentStreamEvent::Text { content: "It closes at 6 pm.".to_string() });
             yield Ok(AgentStreamEvent::Done { session_id, model_role, usage: None, stats: None });
@@ -1043,6 +1045,7 @@ impl pond_core::models::ports::agent::Agent for ClaimsAnUnsetTimer {
                     "Doomsday",
                     "I could not tell how long the timer should run.",
                 )),
+                failed: false,
             });
             yield Ok(AgentStreamEvent::Text { content: "I have set a timer.".to_string() });
             yield Ok(AgentStreamEvent::Done { session_id, model_role, usage: None, stats: None });

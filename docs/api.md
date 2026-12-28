@@ -157,6 +157,7 @@ and ends for a caller who stops being a member.
 | self or owner | The caller is the member named, or the owner; the pond's own screen acts as the main member, and in a household of one an unlinked caller is that member (`member_access::require_manages`) | `403` naming the owner |
 | owner | The caller's member is the owner, or the caller is the pond's own screen, acting as the main member or while none is set (`audience::enforce`, or the handler where a rule needs more than the route) | `403` naming the owner |
 | not a guest | Any member but a guest. A caller linked to nobody counts as a guest, unless the household is one person (`audience::enforce`) | `403` naming the owner |
+| self | Acts for the caller's own member alone: their device's, the main member for the pond's own screen, or the only member there is. No member is named, so nobody reaches another's | `409` with `reason: "not_linked"` when there is none |
 | owner if shared | A memory with no member is the household's, and only the owner deletes it | `403` naming the owner |
 | own chat | The conversation is the caller's own member's; or nobody's, for a member who is not a guest and for the device it began on. A shared screen a face identified goes on with that conversation, but can't say whose it is (`member_access::require_session`). A turn may also begin a conversation under a new id, but not under `goose-` or `sched-`, which the pond writes itself. A turn whose conversation became another member's while its recording was heard ends with the same words as an `error` event | `404`, as for a missing conversation; `503` when the pond could not look it up |
 | scoped | Results are scoped to the member the caller resolves to: their device's, else the one a face named in a conversation begun on this shared screen (`session_id`), never one a conversation names by itself | narrower results, or `403` for a write |
@@ -306,7 +307,9 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | DELETE | /sessions/{session_id} | token +onb | | Delete with its messages |
 | GET | /sessions/{session_id}/messages | token +onb | | Messages, paged |
 | DELETE | /sessions/{session_id}/messages/{message_id} | token +onb | own chat | Delete a message and every later one |
-| PUT | /sessions/{session_id}/messages/{message_id}/feedback | token +onb | own chat | Like, dislike or clear |
+| PUT | /sessions/{session_id}/messages/{message_id}/feedback | token +onb | own chat | Like, dislike or clear, as the calling member |
+| GET | /me/feedback | token +onb | self | How much of the caller's own feedback on answers is kept |
+| DELETE | /me/feedback | token +onb | self | Erase it |
 | POST | /sessions/{session_id}/messages/{message_id}/offer | token +onb | | Take or pass over the suggestion a message offers |
 | GET | /sessions/{session_id}/attachments/{attachment_id} | token +onb | | Raw bytes of one chat image |
 | POST | /sessions/{session_id}/compact | token +onb | own chat | Compact this session now |
@@ -1183,10 +1186,14 @@ The same `ChatRequest`, answered as Server-Sent Events. Every frame is an unname
 
 An error frame is `{"error": "..."}` with no `type`. The last frame is
 `{"done": true, "interrupted", "run_id", "session_id", "user_message_id", "hearing", "model_role", "model_name", "usage": {prompt_tokens, completion_tokens}}`.
+`assistant_message_id` names the saved answer, the row a vote is cast on; the key is absent when nothing
+was saved, and from a Pond older than member votes. A stopped or timed-out turn keeps what it had
+said, so it can carry one too.
 `hearing` is true when the request was a voice note without words and the pond has words for it: they
 are in the note of message `user_message_id` by then. It is false for every other request, a voice
 note the model heard as sound included ([why](voice-pipeline-efficiency.md#what-goose-heard)).
-`/agent/chat/stream` carries both fields too.
+`/agent/chat/stream` carries `user_message_id` and `hearing` too, and not the answer's id: its `done`
+comes before the answer is saved.
 
 Before the stream opens the route can answer: `400` bad body; `409 {"code":"no_model"}` when no
 conversation model is chosen; `409` with `code` `vision_unsupported` or `vision_not_ready` for
@@ -1292,17 +1299,31 @@ All chat history lives in `pond_system.db`.
 | `DELETE /sessions/{session_id}` | | `204`, also for a missing session |
 | `GET /sessions/{session_id}/messages` | `?limit=` (default 100, max 500), `?offset=` | `{messages: [...]}`. Without `offset`, the newest `limit`; with it, oldest-first from `offset` |
 | `DELETE /sessions/{session_id}/messages/{message_id}` | | `204`; the client then resubmits |
-| `PUT .../messages/{message_id}/feedback` | `{liked: true \| false \| null}` | `204` |
+| `PUT .../messages/{message_id}/feedback` | `{liked: true \| false \| null}`; `null` clears | `204`. `404` for anything but a finished answer of this conversation. `409 {error, reason: "not_linked"}` when there is no member to keep it for |
+| `GET /me/feedback` | | `{votes, tool_outcomes}`: how many of the caller's own are kept. `409` `not_linked` as above; `404` from a Pond older than member votes |
+| `DELETE /me/feedback` | | The same shape, counting what was erased. The conversations stay |
 | `POST .../messages/{message_id}/offer` | `{take: bool}` | `{state: "done" \| "dismissed", prompt}`; `prompt` is what to send as the member's own turn, `null` when passed over. `409` with `state` once answered, `404` for a message with no offer |
 | `GET /sessions/{session_id}/attachments/{attachment_id}` | | Raw bytes, `Content-Type`, `Cache-Control: private, max-age=31536000, immutable`; `404` if the attachment is not this session's |
 | `POST /sessions/{session_id}/compact` | | `200` with `status` and `reason`; `404` only for an unknown session |
 | `POST /sessions/retitle` | | `{started, reason}`; `503` without a language model |
 | `POST /sessions/{session_id}/retitle` | | `{session_id, outcome, title, reason}` |
 
-A message has `id, session_id, role, content, created_at`, and when they apply: `liked`, tool calls
+A message has `id, session_id, role, content, created_at, liked`, and when they apply: tool calls
 (`name`, `arguments`), `images: [{id, mime_type, byte_size, url}]` (the `url` is the protected
 attachment route, so fetch it with the bearer token rather than a bare `<img src>`), and `thinking`
 (reasoning passages, kept while `persist_thinking` is on).
+
+`liked` is the reader's own vote, `true`, `false` or `null`, and never another member's. It is on every
+row; a row without the key comes from a Pond older than member votes, which kept one vote per message
+for everybody. A vote belongs to the conversation's member, whom a shared screen that recognised them
+votes for too. In a conversation that is nobody's it belongs to the caller: their device's member, the
+main member for the pond's own screen, or the only member there is.
+
+Beside the votes the pond keeps, for each tool call behind a finished answer in a member's
+conversation, the tool's name and whether it worked; never what it was asked or what it said. They are
+kept for `/chat/stream`, `/agent/chat/stream` and spoken turns. `POST /chat` keeps none, because its
+engine call returns only the text. A stopped, timed-out or interrupted turn keeps none, nor does one
+whose engine failed part way. Nothing trains on either, and neither reaches a prompt.
 
 `surface` is where a conversation began: `phone`, `desktop`, `cli`, `pond` (the pond's own screen),
 `room` (room voice), `schedule` or `goose`; absent for one begun before it was recorded, which

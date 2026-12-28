@@ -1572,6 +1572,10 @@ export interface ChatEvent {
   detail?: string;
   done?: boolean;
   session_id?: string;      // present on done events
+  /** On "done": the id of the question this turn answered. */
+  user_message_id?: string;
+  /** On "done": the saved answer's id. Absent when it was not saved, and from an older pond. */
+  assistant_message_id?: string;
   model_role?: string;      // present on done events (chat | think | task)
   model_name?: string;      // present on done events — name of the model that responded
   usage?: {                 // token usage — present on done events when provider reports it
@@ -1837,10 +1841,16 @@ export interface SessionMessage {
   thinking?: string[];
   /** On a role="tool" row whose result is not kept: `content` holds only a stub naming the sources. */
   transient?: boolean;
-  /** Training-feedback vote: true keeps it as training data, false excludes it, null = no vote. */
+  /** The reader's own vote: true good, false bad, null none. Absent from a pond older than votes. */
   liked?: boolean | null;
   /** Where the message came from, what it set up, or an offer it makes. */
   note?: MessageNote;
+}
+
+/** How many ratings and tool results the pond keeps for the caller. */
+export interface FeedbackCounts {
+  votes: number;
+  tool_outcomes: number;
 }
 
 // ── HuggingFace / Model Download ──────────────────────────────

@@ -1,4 +1,5 @@
 use crate::models::domain::message::ImageAttachment;
+use crate::user_data::domain::answer_feedback::{FeedbackCounts, ToolOutcome};
 use crate::user_data::domain::message_note::MessageNote;
 use crate::user_data::domain::session::{
     ChatSend, CutSend, CutTurn, ExtractionCursor, MessageAttachment, Session, SessionIdentity,
@@ -25,6 +26,12 @@ pub enum SessionStorageError {
 fn sends_unsupported() -> SessionStorageError {
     SessionStorageError::General(
         "message ids are not supported by this SessionStorage adapter".to_string(),
+    )
+}
+
+fn feedback_unsupported() -> SessionStorageError {
+    SessionStorageError::General(
+        "answer feedback is not supported by this SessionStorage adapter".to_string(),
     )
 }
 
@@ -411,16 +418,55 @@ pub trait SessionStorage: Send + Sync {
         Ok(std::collections::HashMap::new())
     }
 
-    /// Set a message's training vote: `Some(true)` accept, `Some(false)` exclude, `None` clear.
+    // Feedback on answers: each member's own, for finished answers only. Never fed to a prompt
+    // (`tests/feedback_stays_out_of_prompts.rs` pins who may read the votes).
+
+    /// Set one member's vote on an answer; `None` clears it. Anything but a finished answer of
+    /// this conversation is [`SessionStorageError::MessageNotFound`].
     async fn set_message_feedback(
         &self,
         _session_id: &str,
         _message_id: &str,
+        _profile_id: &str,
         _liked: Option<bool>,
     ) -> Result<(), SessionStorageError> {
-        Err(SessionStorageError::General(
-            "message feedback is not supported by this SessionStorage adapter".to_string(),
-        ))
+        Err(feedback_unsupported())
+    }
+
+    /// One member's votes in a conversation, by message id.
+    async fn votes_by(
+        &self,
+        _session_id: &str,
+        _profile_id: &str,
+    ) -> Result<std::collections::HashMap<String, bool>, SessionStorageError> {
+        Ok(std::collections::HashMap::new())
+    }
+
+    /// Keep whether each tool call behind a finished answer worked, for the conversation's member.
+    /// Returns how many were kept: none in a conversation that is nobody's.
+    async fn add_tool_outcomes(
+        &self,
+        _session_id: &str,
+        _message_id: &str,
+        _outcomes: &[ToolOutcome],
+    ) -> Result<u64, SessionStorageError> {
+        Ok(0)
+    }
+
+    /// How many votes and tool outcomes the pond holds for one member.
+    async fn feedback_counts(
+        &self,
+        _profile_id: &str,
+    ) -> Result<FeedbackCounts, SessionStorageError> {
+        Err(feedback_unsupported())
+    }
+
+    /// Erase one member's votes and tool outcomes, both or neither; returns what went.
+    async fn forget_feedback(
+        &self,
+        _profile_id: &str,
+    ) -> Result<FeedbackCounts, SessionStorageError> {
+        Err(feedback_unsupported())
     }
 
     // ── Batch memory extraction cursor ──────────────────────────────────────

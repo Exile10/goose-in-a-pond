@@ -18,6 +18,7 @@ import {
   followExternalSession,
   truncateFrom,
   patchMessage,
+  clearVotes,
   takeRefusedDraft,
 } from "./chatRunStore";
 import type { ChatRunBridge } from "./chatRunStore";
@@ -1650,5 +1651,130 @@ describe("receipts on a reply", () => {
     await openSession("s");
     expect(getChatRun().messages[1].note?.from?.label).toBe("Daily Briefing");
     expect(getChatRun().messages[1].note?.receipts).toEqual([SET]);
+  });
+});
+
+describe("which saved answer a bubble is", () => {
+  const answered = (text: string, id?: string) =>
+    stream([
+      { type: "text", content: text },
+      { type: "done", done: true, session_id: "sess-1", assistant_message_id: id },
+    ]) as never;
+  const agents = () => getChatRun().messages.filter((m) => m.role === "agent");
+
+  it("keeps the id its own done named when the next answer is saved before the tail is read", async () => {
+    // Every read finds both answers saved, as when the first read is slower than the second turn.
+    vi.mocked(api.getSessionMessages).mockResolvedValue([
+      userRow({ id: "u1" }), assistantRow({ id: "a1", note: { from: { kind: "schedule", label: "Daily Briefing" } } }),
+      userRow({ id: "u2" }), assistantRow({ id: "a2" }),
+    ]);
+    vi.mocked(api.chatStream).mockReturnValueOnce(answered("one", "a1")).mockReturnValueOnce(answered("two", "a2"));
+    sendTurn({ text: "first" });
+    sendTurn({ text: "second" });
+    await flush();
+    await flush();
+    expect(agents().map((m) => [m.text, m.backendId, m.liked])).toEqual([["one", "a1", null], ["two", "a2", null]]);
+    expect(agents()[0].note?.from?.label).toBe("Daily Briefing");
+  });
+
+  it("can be rated though the tail cannot be read, and keeps a vote given while it was", async () => {
+    let answer!: (rows: ReturnType<typeof userRow>[]) => void;
+    vi.mocked(api.getSessionMessages).mockReturnValue(new Promise((r) => { answer = r; }));
+    vi.mocked(api.chatStream).mockReturnValue(answered("one", "a1"));
+    sendTurn({ text: "first" });
+    await flush();
+    expect(agents()[0]).toMatchObject({ backendId: "a1", liked: null });
+
+    patchMessage(agents()[0].id, { liked: true });
+    answer([userRow({ id: "u1" }), assistantRow({ id: "a1", liked: null })]);
+    await flush();
+    expect(agents()[0].liked).toBe(true);
+  });
+
+  it("takes the newest answer from an older pond, but no vote when that answer is an earlier turn's", async () => {
+    vi.mocked(api.getSessionMessages).mockResolvedValue([userRow({ id: "u1" }), assistantRow({ id: "a1", liked: false })]);
+    vi.mocked(api.chatStream).mockReturnValueOnce(answered("one"));
+    sendTurn({ text: "first" });
+    await flush();
+    expect(agents()[0]).toMatchObject({ backendId: "a1", liked: false });
+
+    vi.mocked(api.getSessionMessages).mockResolvedValue([
+      userRow({ id: "u1" }), assistantRow({ id: "a1", liked: false }), userRow({ id: "u2" }),
+    ]);
+    vi.mocked(api.chatStream).mockReturnValueOnce(answered("cut short"));
+    sendTurn({ text: "second" });
+    await flush();
+    expect(agents()[1].liked).toBeUndefined();
+  });
+
+  it.each([
+    ["named by its done", "a1", new Promise<never>(() => {})],
+    ["found by an older pond's tail", undefined, Promise.resolve([userRow({ id: "u1" }), assistantRow({ id: "a1", liked: null })])],
+  ])("is not one to rate when an error took its place, %s", async (_, id, tail) => {
+    vi.mocked(api.getSessionMessages).mockReturnValue(tail);
+    vi.mocked(api.chatStream).mockReturnValue(
+      stream([
+        { type: "text", content: "It is" },
+        { error: "the model went away" } as ChatEvent,
+        { type: "done", done: true, session_id: "sess-1", assistant_message_id: id },
+      ]) as never,
+    );
+    sendTurn({ text: "is it dry?" });
+    await flush();
+    expect(agents()[0]).toMatchObject({ error: true, text: "Error: the model went away", backendId: "a1" });
+    expect(agents()[0].liked).toBeUndefined();
+  });
+
+  it("is not the previous answer when its own question was dropped", async () => {
+    vi.mocked(api.getSessionMessages).mockResolvedValue([userRow({ id: "q1" }), assistantRow({ id: "a1", liked: true })]);
+    vi.mocked(api.chatStream).mockReturnValue(
+      stream([{ type: "done", done: true, session_id: "sess-1", user_message_id: "q2" }]) as never,
+    );
+    sendTurn({ text: "never mind" });
+    await flush();
+    expect(api.getSessionMessages).toHaveBeenCalled();
+    expect(agents()[0].liked).toBeUndefined();
+  });
+
+  it("takes an older pond's answer when the question before it is the one asked", async () => {
+    vi.mocked(api.getSessionMessages).mockResolvedValue([userRow({ id: "q1" }), assistantRow({ id: "a1", liked: null })]);
+    vi.mocked(api.chatStream).mockReturnValue(
+      stream([
+        { type: "text", content: "It is dry." },
+        { type: "done", done: true, session_id: "sess-1", user_message_id: "q1" },
+      ]) as never,
+    );
+    sendTurn({ text: "is it dry?" });
+    await flush();
+    expect(agents()[0]).toMatchObject({ backendId: "a1", liked: null });
+  });
+
+  it("cannot be rated when it was cut off, in history or just ended", async () => {
+    const cut = assistantRow({ id: "a1", liked: null, note: { interrupted: true } });
+    vi.mocked(api.getSessionMessages).mockResolvedValue([
+      userRow({ id: "q1" }), cut, userRow({ id: "q2" }), assistantRow({ id: "a2", liked: null }),
+    ]);
+    await openSession("sess-1");
+    expect(agents().map((m) => [m.backendId, m.liked])).toEqual([["a1", undefined], ["a2", null]]);
+
+    resetConversation();
+    vi.mocked(api.getSessionMessages).mockResolvedValue([userRow({ id: "q1" }), cut]);
+    vi.mocked(api.chatStream).mockReturnValue(answered("It is"));
+    sendTurn({ text: "is it dry?" });
+    await flush();
+    expect(agents()[0].backendId).toBe("a1");
+    expect(agents()[0].liked).toBeUndefined();
+  });
+
+  it("loses its vote when the votes are deleted, and still cannot be rated if it could not be", async () => {
+    vi.mocked(api.getSessionMessages).mockResolvedValue([
+      userRow({ id: "q1" }), assistantRow({ id: "a1", liked: true }),
+      userRow({ id: "q2" }), assistantRow({ id: "a2", liked: false }),
+      userRow({ id: "q3" }), assistantRow({ id: "a3", liked: undefined }),
+    ]);
+    await openSession("sess-1");
+    expect(agents().map((m) => m.liked)).toEqual([true, false, undefined]);
+    clearVotes();
+    expect(agents().map((m) => m.liked)).toEqual([null, null, undefined]);
   });
 });

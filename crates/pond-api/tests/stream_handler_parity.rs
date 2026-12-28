@@ -151,6 +151,18 @@ fn neither_stream_handler_extracts_inline() {
     }
 }
 
+/// The chat service sees none of a typed turn's tool results itself, so a handler that hands on
+/// nothing records nothing, silently.
+#[test]
+fn both_handlers_hand_over_whether_the_tools_worked_before_the_answer_is_saved() {
+    for handler in [CHAT, AGENT] {
+        let body = handler_body(handler);
+        let handed = position(body, "note_tool_outcomes(", handler);
+        let saved = position(body, "persist_assistant_turn(", handler);
+        assert!(handed < saved, "{handler} hands them over too late");
+    }
+}
+
 /// Vacuity control for `handler_body`, which every source guard here relies on.
 #[test]
 fn the_two_handler_bodies_are_really_two_different_handlers() {

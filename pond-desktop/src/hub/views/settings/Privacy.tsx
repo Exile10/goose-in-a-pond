@@ -1,9 +1,13 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import { useTranslation } from "react-i18next";
 import { HubIco } from "../../primitives/HubIco";
 import { DetailShell } from "./DetailShell";
 import { Card, Row, Toggle } from "./controls";
 import { api } from "../../../api/PondApiClient";
-import type { Settings } from "../../../api/types";
+import { useViewerTurn } from "../../../hooks/useViewer";
+import { clearVotes } from "../../../state/chatRunStore";
+import { ApiError } from "../../../api/types";
+import type { FeedbackCounts, Settings } from "../../../api/types";
 
 const SHIELD_PATH = "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
 
@@ -42,11 +46,15 @@ function FlashBanner({ flash }: FlashBannerProps) {
 
 interface ConfirmModalProps {
   message: string;
+  action: string;
+  /** The action's words while it runs. */
+  busyAction: string;
+  actionLabel: string;
   onConfirm: () => void;
   onCancel: () => void;
   busy: boolean;
 }
-function ConfirmModal({ message, onConfirm, onCancel, busy }: ConfirmModalProps) {
+function ConfirmModal({ message, action, busyAction, actionLabel, onConfirm, onCancel, busy }: ConfirmModalProps) {
   return (
     <div
       style={{
@@ -94,9 +102,9 @@ function ConfirmModal({ message, onConfirm, onCancel, busy }: ConfirmModalProps)
               borderColor: "#dc2626",
               opacity: busy ? 0.6 : 1,
             }}
-            aria-label="Confirm clear conversations"
+            aria-label={actionLabel}
           >
-            {busy ? "Clearing..." : "Clear All"}
+            {busy ? busyAction : action}
           </button>
         </div>
       </div>
@@ -104,14 +112,29 @@ function ConfirmModal({ message, onConfirm, onCancel, busy }: ConfirmModalProps)
   );
 }
 
+// ─── Ratings and tool results ─────────────────────────────────
+
+/** `hidden`: an older pond, or a screen linked to no member, has none to show. */
+type Feedback = FeedbackCounts | "loading" | "hidden" | "unread";
+
+function isHiddenFeedback(e: unknown): boolean {
+  return e instanceof ApiError && (e.status === 404 || e.status === 409);
+}
+
 // ─── Component ───────────────────────────────────────────────
 
 export function PrivacyDetail({ go }: PrivacyDetailProps) {
+  const { t } = useTranslation();
+  const viewerTurn = useViewerTurn();
   const [settings, setSettings] = useState<Partial<Settings>>({});
   const [sessionCount, setSessionCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [feedback, setFeedback] = useState<Feedback>("loading");
+  const [confirmForget, setConfirmForget] = useState(false);
+  const [forgetting, setForgetting] = useState(false);
+  const feedbackRead = useRef(0);
   const [flash, setFlash] = useState<{ text: string; ok: boolean } | null>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -144,6 +167,50 @@ export function PrivacyDetail({ go }: PrivacyDetailProps) {
     };
   }, [loadData]);
 
+  const loadFeedback = useCallback(async () => {
+    const read = ++feedbackRead.current;
+    let next: Feedback;
+    try {
+      next = await api.answerFeedback();
+    } catch (e) {
+      next = isHiddenFeedback(e) ? "hidden" : "unread";
+      if (next === "unread") console.warn("[PrivacyDetail] could not read the ratings kept:", e);
+    }
+    // An answer overtaken by a later read is out of date.
+    if (read === feedbackRead.current) setFeedback(next);
+  }, []);
+
+  // Read again when this browser becomes someone else's: the counts are one member's own.
+  useEffect(() => {
+    setFeedback("loading");
+    setConfirmForget(false);
+    void loadFeedback();
+  }, [loadFeedback, viewerTurn]);
+
+  async function handleForgetFeedback() {
+    setForgetting(true);
+    try {
+      const gone = await api.deleteAnswerFeedback();
+      // The open conversation outlives its screen, and would go on showing them.
+      clearVotes();
+      showFlash(t("feedback.deleted", countWords(gone)));
+      await loadFeedback();
+    } catch (e) {
+      console.error("[PrivacyDetail] could not delete the ratings kept:", e);
+      showFlash(t("feedback.deleteFailed"), false);
+    } finally {
+      setConfirmForget(false);
+      setForgetting(false);
+    }
+  }
+
+  function countWords(counts: FeedbackCounts) {
+    return {
+      ratings: t("feedback.ratings", { count: counts.votes }),
+      toolResults: t("feedback.toolResults", { count: counts.tool_outcomes }),
+    };
+  }
+
   async function handleToggle(field: keyof Settings, value: boolean) {
     // Optimistic update
     setSettings((prev) => ({ ...prev, [field]: value }));
@@ -171,8 +238,15 @@ export function PrivacyDetail({ go }: PrivacyDetailProps) {
       showFlash(`Clear failed: ${String(e)}`, false);
     } finally {
       setClearing(false);
+      // Ratings go with their conversations.
+      void loadFeedback();
     }
   }
+
+  const feedbackCounts = typeof feedback === "object" ? feedback : null;
+  const feedbackLine = feedbackCounts
+    ? t("feedback.kept", countWords(feedbackCounts))
+    : t(feedback === "unread" ? "feedback.unread" : "feedback.loading");
 
   const sessionSub = loading
     ? "Loading..."
@@ -185,9 +259,24 @@ export function PrivacyDetail({ go }: PrivacyDetailProps) {
       {confirmClear && (
         <ConfirmModal
           message="This will permanently delete every conversation this screen can see. Other members keep theirs. This action cannot be undone."
+          action="Clear All"
+          busyAction="Clearing..."
+          actionLabel="Confirm clear conversations"
           onConfirm={handleClearConversations}
           onCancel={() => setConfirmClear(false)}
           busy={clearing}
+        />
+      )}
+
+      {confirmForget && (
+        <ConfirmModal
+          message={t("feedback.confirm")}
+          action={t("feedback.delete")}
+          busyAction={t("feedback.deleting")}
+          actionLabel={t("feedback.confirmLabel")}
+          onConfirm={handleForgetFeedback}
+          onCancel={() => setConfirmForget(false)}
+          busy={forgetting}
         />
       )}
 
@@ -285,6 +374,23 @@ export function PrivacyDetail({ go }: PrivacyDetailProps) {
               </button>
             }
           />
+          {feedback !== "hidden" && (
+            <Row
+              label={t("feedback.title")}
+              sub={feedbackLine}
+              control={
+                <button
+                  className="mrow__btn"
+                  type="button"
+                  onClick={() => setConfirmForget(true)}
+                  disabled={!feedbackCounts || feedbackCounts.votes + feedbackCounts.tool_outcomes === 0}
+                  aria-label={t("feedback.deleteLabel")}
+                >
+                  {t("feedback.delete")}
+                </button>
+              }
+            />
+          )}
           <Row
             label="Camera clips"
             sub="Local · auto-deletes after 7 days"

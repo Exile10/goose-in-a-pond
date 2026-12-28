@@ -103,6 +103,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .merge(crate::interests::routes())
         .merge(crate::fact_sheet::routes())
         .merge(crate::anchors::routes())
+        .merge(crate::answer_feedback::routes())
         .merge(crate::deliverables::routes())
         .merge(crate::questions::routes())
         .merge(crate::engine_log::routes())

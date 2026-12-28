@@ -19,9 +19,6 @@ pub struct SessionMessage {
     /// Hidden reasoning-token count (the text is not stored); `None` = not counted, not zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u32>,
-    /// Training feedback from the like/dislike UI; `Some(false)` excludes the row from training.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub liked: Option<bool>,
     /// Where the pond's own message came from, what the turn set, a suggestion's offer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<MessageNote>,
@@ -37,7 +34,6 @@ impl SessionMessage {
             prompt_tokens: None,
             completion_tokens: None,
             reasoning_tokens: None,
-            liked: None,
             note: None,
         }
     }

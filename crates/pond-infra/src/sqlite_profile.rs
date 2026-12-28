@@ -265,10 +265,13 @@ impl ProfileRepository for SqliteProfileRepository {
         }
 
         // Explicit, since `PRAGMA foreign_keys` is per connection.
-        sqlx::query("DELETE FROM profile_pictures WHERE profile_id = ?")
-            .bind(profile_id)
-            .execute(&mut *tx)
-            .await?;
+        for sql in [
+            "DELETE FROM profile_pictures WHERE profile_id = ?",
+            "DELETE FROM answer_votes WHERE profile_id = ?",
+            "DELETE FROM tool_outcomes WHERE profile_id = ?",
+        ] {
+            sqlx::query(sql).bind(profile_id).execute(&mut *tx).await?;
+        }
         sqlx::query("DELETE FROM profiles WHERE id = ?")
             .bind(profile_id)
             .execute(&mut *tx)

@@ -8,7 +8,7 @@ import { api } from "../../api/PondApiClient";
 import { ApiError } from "../../api/types";
 import { __resetViewerForTests, useViewer, viewerMayHaveChanged } from "../../hooks/useViewer";
 import type { ChatEvent, VisionStatus } from "../../api/types";
-import { __resetChatRunForTests, openSession } from "../../state/chatRunStore";
+import { __resetChatRunForTests, getChatRun, openSession, patchMessage } from "../../state/chatRunStore";
 import { assistantRow, keptToolRow, userRow } from "../../test-support/keptRows";
 import { ATTACH_BLOCKED_COPY, NOT_DECLARED_COPY } from "../../components/imageSupportCopy";
 import { prepareImage } from "../../lib/imageAttach";
@@ -40,6 +40,7 @@ vi.mock("../../api/PondApiClient", () => ({
     getSessionAttachment: vi.fn(),
     chatStream: vi.fn(),
     setToken: vi.fn(),
+    setMessageFeedback: vi.fn(),
   },
 }));
 
@@ -462,5 +463,58 @@ describe("ChatHubView: waiting for the pond", () => {
     release();
     await screen.findByText("Here you go.");
     expect(screen.queryByTestId("waiting-line")).toBeNull();
+  });
+});
+
+describe("ChatHubView: rating an answer", () => {
+  it("offers both thumbs once the answer is finished, and one press saves the vote", async () => {
+    vi.mocked(api.setMessageFeedback).mockResolvedValue(undefined);
+    vi.mocked(api.getSessionMessages).mockResolvedValue([]);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    vi.mocked(api.chatStream).mockReturnValue(
+      (async function* () {
+        yield { type: "text", content: "Here you go." } as ChatEvent;
+        await gate;
+        yield { type: "done", done: true, session_id: "s1", assistant_message_id: "answer-1" } as ChatEvent;
+      })(),
+    );
+    render(<ChatHubView />);
+    fireEvent.change(screen.getByLabelText("Message input"), { target: { value: "hi" } });
+    fireEvent.click(screen.getByLabelText("Send message"));
+    await screen.findByText("Here you go.");
+    expect(screen.queryByRole("button", { name: "Good answer" })).toBeNull();
+
+    release();
+    const bad = await screen.findByRole("button", { name: "Bad answer" });
+    expect(screen.getByRole("button", { name: "Good answer" })).toBeTruthy();
+    await act(async () => { fireEvent.click(bad); });
+    expect(api.setMessageFeedback).toHaveBeenCalledWith("s1", "answer-1", false);
+    expect(bad.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("shows the vote already given, and none on the sample conversation", async () => {
+    const { unmount } = render(<ChatHubView />);
+    expect(screen.queryByRole("button", { name: "Good answer" })).toBeNull();
+    unmount();
+
+    vi.mocked(api.getSessionMessages).mockResolvedValue([
+      userRow({ session_id: "sess-hub" }), assistantRow({ session_id: "sess-hub", liked: true }),
+    ]);
+    await openSession("sess-hub");
+    render(<ChatHubView />);
+    const good = await screen.findByRole("button", { name: "Good answer" });
+    expect(good.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it.each([["an error", { error: true }], ["a blank bubble", { text: " " }]])("offers no thumbs under %s", async (_, patch) => {
+    vi.mocked(api.getSessionMessages).mockResolvedValue([
+      userRow({ session_id: "sess-hub" }), assistantRow({ session_id: "sess-hub", liked: null }),
+    ]);
+    await openSession("sess-hub");
+    render(<ChatHubView />);
+    await screen.findByRole("button", { name: "Good answer" });
+    act(() => patchMessage(getChatRun().messages[1].id, patch));
+    expect(screen.queryByRole("button", { name: "Good answer" })).toBeNull();
   });
 });

@@ -176,6 +176,7 @@ reattach, replays the handle's frame ring and then tails its broadcast.
 | `pond_system.db` `sessions` | Row created; `updated_at` bumped; usage counters (`increment_usage`); a derived title from the first user message if untitled | Every turn |
 | `pond_system.db` `session_messages`, `message_attachments` | User row (with images) | Before inference |
 | `pond_system.db` `session_messages` | One tool-result row per tool call, then the assistant row with its tool calls and token counts | After the stream |
+| `pond_system.db` `tool_outcomes` | Each tool call's name and whether it worked | After a finished answer, in a member's conversation |
 | `pond_system.db` `session_thinking` | Reasoning text | Only when `persist_thinking` is on |
 | `pond_system.db` `engine_session_map` | GIAP session to Goose session id | First turn of a session |
 | `pond_logs.db` `events` | `agent.turn`, `inference.completion`, one `tool.call` per tool | When an event log is wired |

@@ -455,10 +455,10 @@ impl Agent for MistralRsAgent {
                     });
 
                     pond_core::shared::services::egress::set_current_tool(&call.name);
-                    let (content, keep) = match disp.dispatch(&call.name, args, &profile_scope).await {
-                        Ok(r) => (r.content, r.keep),
+                    let (content, keep, failed) = match disp.dispatch(&call.name, args, &profile_scope).await {
+                        Ok(r) => (r.content, r.keep, !r.success),
                         // A failed tool is a result the model can react to, not a dead turn.
-                        Err(e) => (format!("Tool '{}' failed: {}", call.name, e), None),
+                        Err(e) => (format!("Tool '{}' failed: {}", call.name, e), None, true),
                     };
                     pond_core::shared::services::egress::set_current_tool("");
 
@@ -469,6 +469,7 @@ impl Agent for MistralRsAgent {
                         card: None,
                         keep,
                         outcome: None,
+                        failed,
                     });
                     messages.push(ChatMessage::tool_result(content, call.id.clone()));
                 }

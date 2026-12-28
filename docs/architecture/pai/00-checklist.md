@@ -4526,3 +4526,29 @@ and decisions: [my-goose-hub.md, part 1c](../my-goose-hub.md).
   needs a decision. One set before this cannot be told apart; the rest is in the section's own list.
 - **Checked on the Mac 2026-12-28**: the test suites of the crates it touches, the dashboard's, and
   `scripts/live-test.sh` (530 checks). **NOT VERIFIED on the Orin** or with a real voice.
+
+**2026-12-28 — votes on answers are each member's own (touches PAI-1 and PAI-2, not a PAI milestone).**
+
+- **What was wrong.** `session_messages.liked` held one vote per message. A conversation that is nobody's
+  is read by every member, so one member saw and changed another's vote.
+- **What is built.** Migration 0128 moves votes to `answer_votes`, one per member and answer, and adds
+  `tool_outcomes`: for each tool call behind a finished answer in a member's conversation, its name and
+  whether it worked. An old vote goes to its conversation's member; one in nobody's conversation is
+  dropped. Wire format in `docs/api.md`, "Sessions".
+- **PAI-1.** `member_access.rs :: voter` says whose a vote is, after the conversation's own access check. A
+  caller who is no member gets `409 not_linked`. The rows go with the member, the conversation and a
+  factory reset.
+- **PAI-2.** Collected only, by the owner's decision: nothing trains on it. The words of a call or its
+  result are not kept, and no log line says which way a vote went. `giap::trace` has `answer_vote_saved`,
+  `answer_vote_not_saved`, `answer_feedback_refused`, `answer_feedback_erased`, `tool_outcomes_kept` and
+  `tool_outcomes_not_kept`. `feedback_stays_out_of_prompts.rs` holds who may read the votes,
+  and which files may have SQL on either table.
+- **PAI-3, PAI-4, PAI-5, PAI-6, PAI-7, PAI-8.** Unchanged: no prompt, tool description or schedule reads it.
+- **Open.** `POST /chat` keeps no tool outcomes: its engine call returns only the text. A typed turn that
+  was stopped, timed out or failed part way saves what it had said with no mark on the row, so it
+  can be voted on like a finished one; its tool outcomes are not kept. A tool that reports a failure in
+  plain words, without marking the result as an error, counts as having worked.
+- **Rolling back.** An older build reads `session_messages.liked`, which 0128 drops: put back the database
+  copy taken before the upgrade together with the binary.
+- **Checked on the Mac 2026-12-28**: the test suites of the crates it touches, the dashboard's, and
+  `scripts/live-test.sh` (556 checks). **NOT VERIFIED on the Orin.**

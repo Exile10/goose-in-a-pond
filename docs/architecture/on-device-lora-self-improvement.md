@@ -5,6 +5,13 @@
 **Target Engine:** `llama.cpp` GGUF backend (`goose-local-inference` / `GiapProviderShim`)  
 **Core Invariant:** Sovereign local learning without cloud API costs or privacy leakage.
 
+**Decided 2026-12-28: collect feedback only.** The pond keeps each member's votes on answers and whether
+each tool call worked (`answer_votes` and `tool_outcomes`, migration 0128), for that member alone and
+theirs to erase (`GET` and `DELETE /me/feedback`). Nothing trains on them: there is no miner, no training
+code and no setting for one. Everything below is still a proposal. The `training_interactions` table of
+Phase 1 was not built, and building it, or reading the votes for training, needs its own decision and
+each member's consent.
+
 ---
 
 ## 1. Motivation & Context

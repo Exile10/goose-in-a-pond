@@ -95,7 +95,6 @@ mod tests {
             prompt_tokens: None,
             completion_tokens: None,
             reasoning_tokens: None,
-            liked: None,
             note: None,
         }
     }
@@ -193,7 +192,6 @@ mod tests {
             prompt_tokens: None,
             completion_tokens: None,
             reasoning_tokens: None,
-            liked: None,
             note: None,
         };
         let tool_result = SessionMessage {
@@ -204,7 +202,6 @@ mod tests {
             prompt_tokens: None,
             completion_tokens: None,
             reasoning_tokens: None,
-            liked: None,
             note: None,
         };
 

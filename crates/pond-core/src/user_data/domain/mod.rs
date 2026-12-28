@@ -1,4 +1,5 @@
 pub mod anchor;
+pub mod answer_feedback;
 pub mod capture;
 pub mod card;
 pub mod check_in;

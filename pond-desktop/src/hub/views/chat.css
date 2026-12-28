@@ -367,7 +367,7 @@
   margin: 0;
 }
 
-/* Message actions — copy/edit/refresh (user) and like/dislike (agent) */
+/* Message actions — copy/edit (user), copy/refresh/rate (agent) */
 .ch-bubble__actions {
   display: flex;
   gap: 4px;
@@ -416,6 +416,20 @@
 
 .ch-bubble__action--disliked:hover:not(:disabled) {
   background: var(--color-destructive-soft);
+  color: var(--color-destructive);
+}
+
+/* The thumbs under an answer, and why a rating was not saved. */
+.ch-vote {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ch-vote__problem {
+  font-size: 12.5px;
+  line-height: 1.45;
   color: var(--color-destructive);
 }
 
@@ -1336,6 +1350,13 @@
 }
 
 .ch-row--goose .ch-bubble__actions { left: 0; }
+
+/* A refused rating has to be read without hovering, and takes room of its own to be read in. */
+.ch-row--goose .ch-bubble__actions:has(.ch-vote__problem) {
+  position: static;
+  margin-top: 4px;
+  opacity: 1;
+}
 
 /* The meta sits after the four action buttons rather than under them. */
 .ch-row--goose .bubble__meta {

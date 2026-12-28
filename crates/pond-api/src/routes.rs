@@ -36,6 +36,7 @@ use pond_core::security::ports::handshake::{
 use pond_core::shared::domain::session_activity::SessionOrigin;
 use pond_core::shared::ports::event_bus::BusEvent;
 use pond_core::shared::services::chat::ChatService;
+use pond_core::user_data::domain::answer_feedback::ToolOutcome;
 use pond_core::user_data::domain::config_change::{ConfigChange, ConfigChangeKind};
 use pond_core::user_data::domain::onboarding::OnboardingStep;
 use pond_core::user_data::domain::profile::{CreateProfileRequest, Role};
@@ -314,7 +315,7 @@ pub fn api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/sessions/{session_id}/messages/{message_id}",
             delete(delete_messages_from_handler),
         )
-        // Like/dislike training-feedback on one message.
+        // A member's own vote on one answer.
         .route(
             "/sessions/{session_id}/messages/{message_id}/feedback",
             put(set_message_feedback_handler),
@@ -3752,6 +3753,10 @@ struct TurnAccumulator {
     tool_results: Vec<String>,
     /// What the turn's tools set or failed to set, kept with the reply.
     receipts: Vec<pond_core::user_data::domain::message_note::Receipt>,
+    /// Whether each of the turn's tool calls worked, kept with a finished reply.
+    tool_outcomes: Vec<ToolOutcome>,
+    /// The engine gave up part way, so what was said is kept but is no finished answer.
+    failed: bool,
     /// Tool-call id -> arguments, kept from `ToolCall` because `ToolResult` doesn't repeat them.
     tool_call_inputs: std::collections::HashMap<String, String>,
     /// First visible token time; fallback TTFT for engines that report none.
@@ -3770,6 +3775,8 @@ impl TurnAccumulator {
             full_text: String::new(),
             tool_results: Vec::new(),
             receipts: Vec::new(),
+            tool_outcomes: Vec::new(),
+            failed: false,
             tool_call_inputs: std::collections::HashMap::new(),
             ttft: None,
             tool_call_start: None,
@@ -3791,10 +3798,18 @@ impl TurnAccumulator {
         }
     }
 
-    /// Records timing for a Harmony-markup tool call, which emits no `AgentStreamEvent::ToolCall`.
-    fn note_fallback_tool(&mut self, name: &str, latency: std::time::Duration) {
+    /// Records a Harmony-markup tool call, which emits no `AgentStreamEvent`.
+    fn note_fallback_tool(
+        &mut self,
+        id: &str,
+        name: &str,
+        failed: bool,
+        latency: std::time::Duration,
+    ) {
         self.last_tool_name = Some(name.to_string());
         self.last_tool_latency_ms = Some(latency.as_millis() as u64);
+        self.tool_outcomes
+            .push(ToolOutcome::of(id, name, failed, None));
     }
 
     /// Folds one engine event into the turn and says what the stream should emit.
@@ -3852,7 +3867,10 @@ impl TurnAccumulator {
                 card,
                 keep,
                 outcome,
+                failed,
             } => {
+                self.tool_outcomes
+                    .push(ToolOutcome::of(&id, &tool, failed, outcome.as_ref()));
                 if let Some(start) = self.tool_call_start.take() {
                     self.last_tool_latency_ms = Some(start.elapsed().as_millis() as u64);
                 }
@@ -3930,6 +3948,7 @@ impl TurnAccumulator {
             ),
             AgentStreamEvent::Done { usage, stats, .. } => StreamStep::TurnComplete { usage, stats },
             AgentStreamEvent::Error { content } => {
+                self.failed = true;
                 StreamStep::Frame(json!({"error": content}).to_string())
             }
         }
@@ -4689,7 +4708,12 @@ async fn drive_turn(
                                 let call_start = std::time::Instant::now();
                                 let call_result =
                                     state.agent.call_tool(&session_id, &name, &args).await;
-                                turn.note_fallback_tool(&name, call_start.elapsed());
+                                turn.note_fallback_tool(
+                                    &call_id,
+                                    &name,
+                                    call_result.is_err(),
+                                    call_start.elapsed(),
+                                );
                                 match call_result {
                                     Ok(result_text) => {
                                         let (clean, ui_hint) = extract_ui_hint(&result_text);
@@ -4808,19 +4832,34 @@ async fn drive_turn(
     let said_nothing = turn.full_text.trim().is_empty() && turn.tool_results.is_empty();
     // Whether the words of a voice note are in its row's note, for a client that shows them.
     let mut hearing = false;
+    let mut saved_answer = None;
     if cancelled && said_nothing {
         drop_orphaned_message(state, run, &session_id, &user_message_id).await;
     } else {
         turn.keep_not_set_lines();
         chat_service.note_turn_receipts(std::mem::take(&mut turn.receipts));
-        let _ = chat_service
+        // An unfinished turn's answer is not one to judge its tools by.
+        if !(cancelled || timed_out || turn.failed) {
+            chat_service.note_tool_outcomes(std::mem::take(&mut turn.tool_outcomes));
+        }
+        match chat_service
             .persist_assistant_turn(
                 std::mem::take(&mut turn.tool_results),
                 &turn.full_text,
                 Some((usage_prompt_tokens, usage_completion_tokens)),
                 Some(&model_name_for_done),
             )
-            .await;
+            .await
+        {
+            Ok(id) => saved_answer = Some(id),
+            Err(e) => tracing::warn!(
+                target: "giap::trace",
+                kind = "answer_not_saved",
+                session_id = %session_id,
+                error = %e,
+                "an answer was shown but could not be saved"
+            ),
+        }
         if let Some(note) = pond_core::models::domain::audio_input::unworded_note(&req.audio) {
             hearing = chat_service
                 .keep_words_used_for(note, &user_message_id)
@@ -4985,7 +5024,7 @@ async fn drive_turn(
         run.finish(crate::runs::RunState::Failed);
     }
 
-    let data = json!({
+    let mut data = json!({
         "done": true,
         "interrupted": cancelled || timed_out,
         "run_id": run.run_id,
@@ -4998,9 +5037,12 @@ async fn drive_turn(
             "prompt_tokens": usage_prompt_tokens,
             "completion_tokens": usage_completion_tokens,
         }
-    })
-    .to_string();
-    run.push(data, true);
+    });
+    // Named only when the turn was saved: an app has nothing to vote on otherwise.
+    if let Some(id) = saved_answer {
+        data["assistant_message_id"] = json!(id);
+    }
+    run.push(data.to_string(), true);
 }
 
 /// Removes the message of a turn stopped before Goose said anything. Its own row alone: another
@@ -5899,12 +5941,12 @@ async fn delete_messages_from_handler(
 
 #[derive(Deserialize)]
 struct MessageFeedbackRequest {
-    /// `true` = liked (training data), `false` = disliked (excluded), `null` = clear the vote.
+    /// `null` clears the vote.
     #[serde(default)]
     liked: Option<bool>,
 }
 
-/// Set or clear the like/dislike training-feedback flag on one message.
+/// Set or clear a member's own vote on one finished answer. Collected only: nothing trains on it.
 async fn set_message_feedback_handler(
     State(state): State<Arc<AppState>>,
     caller: crate::member_access::Caller,
@@ -5920,9 +5962,13 @@ async fn set_message_feedback_handler(
         )
     })?;
 
+    let Some(voter) = crate::member_access::voter(&state, &caller, &session_id).await? else {
+        return Err(crate::answer_feedback::not_linked(&caller));
+    };
+
     state
         .session_storage
-        .set_message_feedback(&session_id, &message_id, req.liked)
+        .set_message_feedback(&session_id, &message_id, &voter, req.liked)
         .await
         .map_err(|e| {
             let status = match &e {
@@ -5930,8 +5976,23 @@ async fn set_message_feedback_handler(
                 | SessionStorageError::MessageNotFound(_) => StatusCode::NOT_FOUND,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
+            tracing::warn!(
+                target: "giap::trace",
+                kind = "answer_vote_not_saved",
+                session_id = %session_id,
+                message_id = %message_id,
+                error = %e,
+                "a member's vote on an answer was not saved"
+            );
             (status, Json(json!({"error": format!("{}", e)})))
         })?;
+    tracing::info!(
+        target: "giap::trace",
+        // Not which answer or whose: the owner can read the log, and a vote is the member's own.
+        kind = "answer_vote_saved",
+        cleared = req.liked.is_none(),
+        "a member's vote on an answer was saved"
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -6007,6 +6068,19 @@ async fn get_session_messages(
         .await
         .unwrap_or_default();
 
+    // The reader's own votes: another member's is not theirs to see.
+    let votes = match crate::member_access::voter(&state, &caller, &session_id).await? {
+        Some(voter) => state
+            .session_storage
+            .votes_by(&session_id, &voter)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, session_id = %session_id, "history is shown without its votes");
+                std::collections::HashMap::new()
+            }),
+        None => std::collections::HashMap::new(),
+    };
+
     let list: Vec<Value> = messages
         .iter()
         .map(|m| {
@@ -6026,7 +6100,8 @@ async fn get_session_messages(
                 "role": role,
                 "content": content,
                 "created_at": m.created_at.to_rfc3339(),
-                "liked": m.liked,
+                // Always sent: a missing key tells an app that this Pond keeps no votes.
+                "liked": votes.get(&m.id),
             });
             if let Some(tc_id) = &m.message.tool_call_id {
                 obj["tool_call_id"] = json!(tc_id);
@@ -15984,7 +16059,7 @@ async fn agent_chat_stream(
                             ));
                             let call_start = std::time::Instant::now();
                             let call_result = state.agent.call_tool(&session_id, &name, &args).await;
-                            turn.note_fallback_tool(&name, call_start.elapsed());
+                            turn.note_fallback_tool(&call_id, &name, call_result.is_err(), call_start.elapsed());
                             match call_result {
                                 Ok(result_text) => {
                                     let (clean, ui_hint) = extract_ui_hint(&result_text);
@@ -16025,12 +16100,24 @@ async fn agent_chat_stream(
         // No extraction wiring: the batch engine reads every persisted turn.
         turn.keep_not_set_lines();
         chat_service.note_turn_receipts(std::mem::take(&mut turn.receipts));
-        let _ = chat_service.persist_assistant_turn(
+        // An unfinished turn's answer is not one to judge its tools by.
+        if !turn.failed {
+            chat_service.note_tool_outcomes(std::mem::take(&mut turn.tool_outcomes));
+        }
+        if let Err(e) = chat_service.persist_assistant_turn(
             std::mem::take(&mut turn.tool_results),
             &turn.full_text,
             None,
             None,
-        ).await;
+        ).await {
+            tracing::warn!(
+                target: "giap::trace",
+                kind = "answer_not_saved",
+                session_id = %session_id,
+                error = %e,
+                "an answer was shown but could not be saved"
+            );
+        }
     };
 
     Sse::new(stream)
@@ -26102,6 +26189,7 @@ mod tests {
             card: None,
             keep: None,
             outcome: None,
+            failed: false,
         }));
         assert_eq!(
             result,
@@ -26144,6 +26232,55 @@ mod tests {
         );
     }
 
+    /// A call that says so itself, one whose receipt says so, and one written as text markup.
+    #[test]
+    fn a_turn_notes_whether_each_call_worked_and_shows_nobody() {
+        use pond_core::user_data::domain::message_note::Receipt;
+        let mut turn = accumulator();
+        let not_set = Receipt::not_set("timer", "Beans", "The length was not clear.");
+        for (id, failed, outcome) in [
+            ("ok", false, None),
+            ("failed", true, None),
+            ("not-set", false, Some(not_set)),
+        ] {
+            let frame = frame_of(turn.absorb(AgentStreamEvent::ToolResult {
+                tool: "giap-schedule__set_timer".to_string(),
+                id: id.to_string(),
+                content: "words".to_string(),
+                card: None,
+                keep: None,
+                outcome,
+                failed,
+            }));
+            assert!(frame.get("failed").is_none(), "{frame}");
+        }
+        turn.note_fallback_tool(
+            "markup",
+            "giap-weather__get_weather",
+            true,
+            std::time::Duration::ZERO,
+        );
+
+        let noted: Vec<(&str, bool)> = turn
+            .tool_outcomes
+            .iter()
+            .map(|o| (o.call_id.as_str(), o.worked))
+            .collect();
+        assert_eq!(
+            noted,
+            [
+                ("ok", true),
+                ("failed", false),
+                ("not-set", false),
+                ("markup", false),
+            ]
+        );
+        for row in &turn.tool_results {
+            let row: Value = serde_json::from_str(row).unwrap();
+            assert!(row.get("failed").is_none(), "it is replayed to the model");
+        }
+    }
+
     #[test]
     fn a_ui_hint_rides_the_frame_and_stays_out_of_the_transcript() {
         let mut turn = accumulator();
@@ -26154,6 +26291,7 @@ mod tests {
             card: None,
             keep: None,
             outcome: None,
+            failed: false,
         }));
 
         assert_eq!(
@@ -26188,6 +26326,7 @@ mod tests {
             card: Some("[[[mcp-ui:search:{\"query\":\"q\",\"results\":[]}]]]".to_string()),
             keep: None,
             outcome: None,
+            failed: false,
         }));
         assert_eq!(frame["content"], "Web results for: q\nPassage.");
         assert_eq!(
@@ -26212,6 +26351,7 @@ mod tests {
             card: Some("[[[mcp-ui:search:{\"query\":\"q\",\"results\":[]}]]]".to_string()),
             keep: Some(stub.to_string()),
             outcome: None,
+            failed: false,
         }));
         assert_eq!(
             frame["content"],

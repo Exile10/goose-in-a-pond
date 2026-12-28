@@ -147,7 +147,7 @@ parameters the main model passed. With no tool model, handlers use the main mode
 | `context_warning` | Context monitor | Utilisation and turns remaining |
 | `cancelled` | Run cancel | `run_id`, `at_seq` |
 | `reattached`, `replay_gap`, `run_evicted` | Detached runs | Reattach bookkeeping |
-| (no type) `done: true` | End of turn | `session_id`, `user_message_id`, `hearing`, `model_name`, `usage`, `interrupted` |
+| (no type) `done: true` | End of turn | `session_id`, `user_message_id`, `assistant_message_id` (`/chat/stream` only, when the answer was saved), `hearing`, `model_name`, `usage`, `interrupted` |
 | (no type) `error` | Any stage | Error message; ends the stream |
 
 **Working notes.** Text the model writes before a tool call is the model at work, not the answer.

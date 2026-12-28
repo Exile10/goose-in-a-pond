@@ -3,6 +3,7 @@
 mod about_me;
 mod agent_notes;
 mod anchors;
+mod answer_feedback;
 mod audience;
 pub mod audio_devices;
 pub mod bluetooth_keeper;

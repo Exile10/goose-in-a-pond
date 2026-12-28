@@ -3226,6 +3226,84 @@ def section_sent_once_after_restart():
     _check_sent_once("the same message after a restart", token)
 
 
+_VOTED_SESSION = "live-voted"
+_VOTED_ANSWER = "live-voted-answer"
+_VOTE = "/api/v1/sessions/%s/messages/%s/feedback" % (_VOTED_SESSION, _VOTED_ANSWER)
+
+
+def _check_vote(label, token, want):
+    """The `liked` this reader is shown; a row without the key is a Pond that keeps no votes."""
+    code, body = call("GET", "/api/v1/sessions/%s/messages" % _VOTED_SESSION, token=token)
+    expect(
+        label, code, 200, body,
+        ("one answer", lambda b: len(b["messages"]) == 1),
+        ("as cast", lambda b: "liked" in b["messages"][0] and b["messages"][0]["liked"] is want),
+    )
+
+
+def _check_feedback(label, method, token, votes, outcomes):
+    code, body = call(method, "/api/v1/me/feedback", token=token)
+    expect(label, code, 200, body,
+           ("counted", lambda b: b == {"votes": votes, "tool_outcomes": outcomes}))
+
+
+def section_answer_votes(jerry, liz_token):
+    """A member's votes on answers are their own to read and erase. Leaves the owner's for the
+    restart pass.
+
+    This pond has no model, so no turn ends with a saved answer: the answer and one tool outcome are
+    put in the database by hand. That a turn keeps its own outcomes, and names its answer in the
+    `done` frame, is `crates/pond-api/tests/answer_feedback_routes.rs`'s to show."""
+    print("\n=== votes on answers ===")
+    if not check("two members' phones are paired", bool(jerry and liz_token and OWNER_TOKEN)):
+        return
+    seed_session(_VOTED_SESSION)
+    con = db()
+    con.execute(
+        "INSERT INTO session_messages (id, session_id, role, content, created_at) "
+        "VALUES (?, ?, 'assistant', 'The gate is shut.', datetime('now'))",
+        (_VOTED_ANSWER, _VOTED_SESSION),
+    )
+    con.execute(
+        "INSERT INTO tool_outcomes (message_id, call_id, profile_id, tool, worked) "
+        "VALUES (?, 'live-call', ?, 'giap-weather__get_current_weather', 1)",
+        (_VOTED_ANSWER, jerry),
+    )
+    con.commit()
+    con.close()
+
+    _check_vote("nobody has voted yet", OWNER_TOKEN, None)
+    code, body = call("PUT", _VOTE, {"liked": True}, token=OWNER_TOKEN)
+    expect("the owner likes an answer", code, 204, body)
+    _check_vote("the owner reads it back", OWNER_TOKEN, True)
+    _check_vote("the other member is shown no vote", liz_token, None)
+    code, body = call("PUT", _VOTE, {"liked": False}, token=liz_token)
+    expect("the other member dislikes the same answer", code, 204, body)
+    _check_vote("the owner's vote stands", OWNER_TOKEN, True)
+    gone = _VOTE.replace(_VOTED_ANSWER, "never-said")
+    code, body = call("PUT", gone, {"liked": True}, token=OWNER_TOKEN)
+    expect("an answer that is not there takes no vote", code, 404, body)
+
+    _check_feedback("the owner's feedback", "GET", OWNER_TOKEN, 1, 1)
+    _check_feedback("the other member erases theirs", "DELETE", liz_token, 1, 0)
+    _check_feedback("and has none", "GET", liz_token, 0, 0)
+    _check_vote("their vote is off the answer, which stays", liz_token, None)
+    _check_feedback("the owner's is untouched", "GET", OWNER_TOKEN, 1, 1)
+
+
+def section_answer_votes_after_restart():
+    print("\n=== votes on answers, after a restart ===")
+    if not check("the first pass kept the owner's token", os.path.exists(_SENT_TOKEN_FILE)):
+        return
+    with open(_SENT_TOKEN_FILE) as fh:
+        token = fh.read()
+    _check_vote("the vote survived the restart", token, True)
+    _check_feedback("and so did the tool outcome", "GET", token, 1, 1)
+    _check_feedback("the owner erases both", "DELETE", token, 1, 1)
+    _check_feedback("and has none", "GET", token, 0, 0)
+    _check_vote("the answer is still there", token, None)
+
+
 def section_check_ins():
     """Health check-ins are served, and only to a member's own phone.
 
@@ -3281,12 +3359,14 @@ def main():
         section_notification_history("the notice history after a restart", after_pairing=True)
         section_delivery_after_restart()
         section_sent_once_after_restart()
+        section_answer_votes_after_restart()
     else:
         section_schema()
         jerry, liz = section_identity()
         section_dashboard_linking(jerry, liz)
         liz_token = section_schedule_owners(jerry, liz)
         section_whose_conversation(liz, liz_token)
+        section_answer_votes(jerry, liz_token)
         section_what_each_phone_may_do(liz_token)
         section_deletion(jerry, liz)
         section_profile_pictures(jerry)

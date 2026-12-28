@@ -78,7 +78,6 @@ fn goose_message_to_pond(msg: &GooseMessage, session_id: &str) -> SessionMessage
         created_at,
         prompt_tokens: None,
         completion_tokens: None,
-        liked: None,
     }
 }
 

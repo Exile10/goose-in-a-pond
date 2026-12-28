@@ -3,7 +3,7 @@ import { render, renderHook, screen, fireEvent, waitFor, cleanup, act } from "@t
 import { Chat } from "./Chat";
 import { api } from "../api/PondApiClient";
 import { __resetViewerForTests, useViewer, viewerMayHaveChanged } from "../hooks/useViewer";
-import { __resetChatRunForTests, openSession, resetConversation, setChatRunBridge } from "../state/chatRunStore";
+import { __resetChatRunForTests, getChatRun, openSession, patchMessage, resetConversation, setChatRunBridge } from "../state/chatRunStore";
 import { assistantRow, keptToolRow, userRow } from "../test-support/keptRows";
 import { ApiError } from "../api/types";
 import type { ChatEvent, VisionStatus } from "../api/types";
@@ -46,6 +46,7 @@ vi.mock("../api/PondApiClient", () => ({
     retitleSession: vi.fn(),
     renameSession: vi.fn(),
     deleteMessagesFrom: vi.fn(),
+    setMessageFeedback: vi.fn(),
   },
 }));
 
@@ -1239,7 +1240,7 @@ describe("Chat: asking a voice note again", () => {
   it("is not offered when the pond has no words for the note", async () => {
     await openWith({ content: "For Saturday\n[Voice note]" });
     expect(screen.queryByTitle("Regenerate response")).toBeNull();
-    expect(screen.getByTitle("Good response — use for training")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Good answer" })).toBeTruthy();
   });
 });
 
@@ -1267,5 +1268,65 @@ describe("Chat: waiting for the pond", () => {
     release();
     await screen.findByText("Here you go.");
     expect(screen.queryByTestId("waiting-line")).toBeNull();
+  });
+});
+
+describe("Chat: rating an answer", () => {
+  async function openWith(liked: boolean | null | undefined) {
+    vi.mocked(api.getSessionMessages).mockResolvedValue([userRow(), assistantRow({ liked })]);
+    await openSession("sess-1");
+    appState.sessionId = "sess-1";
+    render(<Chat />);
+    await screen.findByText("Power should be back by 6 pm.");
+  }
+  const good = () => screen.getByRole("button", { name: "Good answer" });
+  const bad = () => screen.getByRole("button", { name: "Bad answer" });
+
+  it("saves a vote, and clears it on a second press", async () => {
+    vi.mocked(api.setMessageFeedback).mockResolvedValue(undefined);
+    await openWith(null);
+    await act(async () => { fireEvent.click(good()); });
+    expect(api.setMessageFeedback).toHaveBeenLastCalledWith("sess-1", "asst-1", true);
+    expect(good().getAttribute("aria-pressed")).toBe("true");
+    await act(async () => { fireEvent.click(good()); });
+    expect(api.setMessageFeedback).toHaveBeenLastCalledWith("sess-1", "asst-1", null);
+    expect(good().getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("puts a refused vote back as it was, and says why", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(api.setMessageFeedback).mockRejectedValueOnce(
+      new ApiError(409, "no member", undefined, { error: "no member", reason: "not_linked" }),
+    );
+    await openWith(true);
+    await act(async () => { fireEvent.click(bad()); });
+    expect(good().getAttribute("aria-pressed")).toBe("true");
+    expect(bad().getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole("alert").textContent).toContain("not linked to a member");
+
+    vi.mocked(api.setMessageFeedback).mockRejectedValueOnce(new ApiError(500, "down"));
+    await act(async () => { fireEvent.click(bad()); });
+    expect(good().getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("alert").textContent).toBe("Your rating was not saved. Try again in a moment.");
+  });
+
+  it("says nothing of training", async () => {
+    await openWith(null);
+    for (const button of [good(), bad()]) {
+      expect(`${button.title} ${button.getAttribute("aria-label")}`).not.toMatch(/train/i);
+    }
+  });
+
+  it("offers no thumbs when the pond is older than votes", async () => {
+    await openWith(undefined);
+    expect(screen.queryByRole("button", { name: "Good answer" })).toBeNull();
+  });
+
+  it.each([["an error", { error: true }], ["a blank bubble", { text: " " }]])("offers no thumbs under %s", async (_, patch) => {
+    await openWith(null);
+    expect(good()).toBeTruthy();
+    act(() => patchMessage(getChatRun().messages[1].id, patch));
+    expect(screen.queryByRole("button", { name: "Good answer" })).toBeNull();
   });
 });

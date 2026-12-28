@@ -43,8 +43,10 @@ FK = enforced foreign key. Key columns, not full column lists; read the migratio
 | Table | Purpose | Key columns |
 |---|---|---|
 | `sessions` | One row per conversation | `title`, `title_source`, `title_through_message_id`; `profile_id` (FK `profiles`), `identification_source`, `identification_confidence`; `surface` (where it began: `phone`, `desktop`, `cli`, `pond`, `room`, `schedule`, `goose`; first write wins), `surface_device_id`; `input_mode`; `total_prompt_tokens`, `total_completion_tokens`, `model_name`; `rolling_summary`, `rolling_summary_through_id`, `rolling_summary_updated_at`; batch-extraction cursor `extracted_through_id`, `extracted_at`, `extraction_attempts` |
-| `session_messages` | Messages in a session | `session_id` (FK, cascade), `role` (`user`/`assistant`/`system`/`tool`), `content`, `tool_call_id`, `tool_calls_json`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `liked`, `embedding`, `note_json` (a `MessageNote`: what produced the message, the turn's receipts, an offer, whether the turn was interrupted, the words heard in a voice note) |
+| `session_messages` | Messages in a session | `session_id` (FK, cascade), `role` (`user`/`assistant`/`system`/`tool`), `content`, `tool_call_id`, `tool_calls_json`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `embedding`, `note_json` (a `MessageNote`: what produced the message, the turn's receipts, an offer, whether the turn was interrupted, the words heard in a voice note) |
 | `session_thinking` | Reasoning text kept beside its message when `persist_thinking` is on | `message_id`, `session_id` (both FK, cascade), `block_index`, `content` |
+| `answer_votes` | What each member thought of an answer (migration 0128). Collected only: nothing trains on it | `message_id` (FK `session_messages`, cascade), `profile_id` (FK `profiles`, cascade), together the PK; `liked` (0 or 1) |
+| `tool_outcomes` | Whether each tool call behind a finished answer worked (migration 0128). None in a conversation that is nobody's | `message_id` (FK, cascade), `call_id`, together the PK; `profile_id` (FK, cascade), `tool` (its name), `worked` (0 or 1) |
 | `message_attachments` | Metadata for chat image attachments; the bytes live under `<data_dir>/attachments/<session_id>/` | `message_id`, `session_id` (FK, cascade), `ordinal`, `mime_type`, `byte_size`, `file_path` |
 | `chat_sends` | One row per message a phone sent under its own id, so a repeat starts no second turn. No foreign keys: the record outlives its conversation and its device | `device_id`, `client_message_id` (together the PK), `session_id`, `message_id`, `run_id`, `batch_id`, `ended_at` (when its turn ended, for any reason; a turn without it was cut off by a restart) |
 | `engine_session_map` | GIAP session id to the Goose engine's own session id, so a restart resumes the same engine conversation | `session_id` (PK), `engine_session_id` |
@@ -151,7 +153,7 @@ Ports are traits in `crates/pond-core/src/`; adapters are in `crates/pond-infra/
 | Port (path under `pond-core/src/`) | Adapter | Tables |
 |---|---|---|
 | `OnboardingRepository` (`user_data/ports/onboarding.rs`) | `SqlxOnboardingRepository` (`onboarding.rs`) | `onboarding_state` |
-| `SessionStorage` (`user_data/ports/session_storage.rs`) | `SqliteSessionStorage` | `sessions`, `session_messages`, `session_thinking`, `message_attachments`, `chat_sends`, `engine_session_map`, `session_tool_groups` |
+| `SessionStorage` (`user_data/ports/session_storage.rs`) | `SqliteSessionStorage` | `sessions`, `session_messages`, `session_thinking`, `answer_votes`, `tool_outcomes`, `message_attachments`, `chat_sends`, `engine_session_map`, `session_tool_groups` |
 | `SettingsRepository` (`user_data/ports/settings.rs`) | `SqliteSettingsRepository` | `settings` |
 | `ProfileRepository` (`user_data/ports/profile.rs`) | `SqliteProfileRepository` | `profiles` |
 | `DeviceRegistry` (`user_data/ports/device_registry.rs`) | `SqliteDeviceRegistry` | `devices` |
@@ -198,6 +200,7 @@ Ports are traits in `crates/pond-core/src/`; adapters are in `crates/pond-infra/
 | `camera_events` | Delete **acknowledged** rows older than 14 days; unacknowledged rows are kept | none; fixed in `PruningConfig` |
 | `events` | Delete rows at `Sensitive` or above older than the cap, then each category past its retention; `0` keeps that category forever | `retention_sensitive_days` (7, `0` = no cap), `retention_events_days` (30), `retention_events_by_category` (per-category override) |
 | `session_messages` | Keep the newest N messages per session, delete the rest | `retention_session_messages_keep` (500) |
+| `answer_votes`, `tool_outcomes` | Go with their message, when `session_messages` is pruned | as `session_messages` |
 | `chat_sends` | Delete rows older than 90 days | none; fixed in `pruning.rs` |
 | `face_embeddings` | Delete rows whose profile no longer exists | none |
 

@@ -68,7 +68,7 @@ export interface Message extends StepsCarrier {
   backendId?: string;
   /** Where it came from, what the turn set up, an offer it makes. Receipts come only from stored or streamed data. */
   note?: MessageNote;
-  /** Agent messages only; mirrors the backend `liked` column, `null`/absent = no vote. */
+  /** Agent messages only: the reader's own vote, `null` for none. Absent when it cannot be rated. */
   liked?: boolean | null;
 }
 
@@ -119,6 +119,7 @@ function sessionMessagesToMessages(raw: readonly SessionMessage[]): {
     const keptResults = kept.length > 0 ? kept : undefined;
     kept = [];
     if (m.role === "assistant") {
+      const note = readNote(m.note);
       const hasContent = m.content.trim().length > 0;
       const hasToolCalls = (m.tool_calls?.length ?? 0) > 0;
       if (!hasContent && hasToolCalls) continue;
@@ -137,8 +138,9 @@ function sessionMessagesToMessages(raw: readonly SessionMessage[]): {
         longTaskIds: started.length > 0 ? started : undefined,
         thinkingBlocks,
         backendId: m.id,
-        liked: m.liked ?? null,
-        note: readNote(m.note),
+        // The pond takes no vote on a reply that was cut off.
+        liked: note?.interrupted ? undefined : m.liked,
+        note,
       });
       started = [];
     } else {
@@ -657,6 +659,16 @@ async function consume(
           ? { tokenUsage: ev.usage }
           : {}),
       }));
+      // Named by the turn itself, so the next answer cannot be mistaken for this one.
+      const namedId = ev.assistant_message_id;
+      if (namedId) {
+        mutate((prev) =>
+          prev.map((m) =>
+            // An error is shown in place of whatever was saved, so there is no answer to rate.
+            m.id === ctx.agentMsgId ? { ...m, backendId: namedId, liked: m.error ? undefined : null } : m,
+          ),
+        );
+      }
       if (ev.model_name && ev.model_role) {
         state.bridge?.onResponseMeta({
           modelName: ev.model_name,
@@ -664,8 +676,8 @@ async function consume(
           completionTokens: ev.usage?.completion_tokens ?? 0,
         });
       }
-      // The stream carries no persisted ids, which the message actions need: fetch the session tail
-      // and attach by local id, so a mid-fetch session switch can't misattribute them.
+      // The question's id, the stored note and an older pond's answer id come from the session tail.
+      // Attached by local id, so a mid-fetch session switch can't misattribute them.
       const doneSessionId = ev.session_id;
       const forUser = ctx.userMsgId;
       const forAgent = ctx.agentMsgId;
@@ -680,14 +692,24 @@ async function consume(
           const lastAgent = [...nonTool]
             .reverse()
             .find((m) => m.role === "assistant");
+          const answer = namedId ? nonTool.find((m) => m.id === namedId) : lastAgent;
+          const note = readNote(answer?.note);
+          // An unsaved answer leaves an earlier one newest, and a vote here must not land on that.
+          // Nor when the question itself was dropped, which leaves an earlier question newest too.
+          const ownQuestion = !ev.user_message_id || lastUser?.id === ev.user_message_id;
+          const rateable =
+            ownQuestion &&
+            !note?.interrupted &&
+            (!lastUser || !lastAgent || nonTool.indexOf(lastAgent) > nonTool.indexOf(lastUser));
           mutate((prev) =>
             prev.map((m) => {
-              if (m.id === forAgent && lastAgent)
+              if (m.id === forAgent && answer)
                 return {
                   ...m,
-                  backendId: lastAgent.id,
-                  liked: lastAgent.liked ?? null,
-                  note: mergeStoredNote(m.note, readNote(lastAgent.note)),
+                  backendId: answer.id,
+                  // A named answer may have been rated while this was being read.
+                  liked: m.error ? undefined : namedId ? m.liked : rateable ? answer.liked : undefined,
+                  note: mergeStoredNote(m.note, note),
                 };
               if (m.id === forUser && lastUser)
                 return { ...m, backendId: lastUser.id, note: mergeStoredNote(m.note, readNote(lastUser.note)) };
@@ -1148,6 +1170,11 @@ export function patchMessage(
   mutate((prev) =>
     prev.map((m) => (m.id === localMessageId ? { ...m, ...patch } : m)),
   );
+}
+
+/** Once the reader's votes are deleted. `undefined` stays: that answer still cannot be rated. */
+export function clearVotes(): void {
+  mutate((prev) => prev.map((m) => (m.liked == null ? m : { ...m, liked: null })));
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

@@ -1,4 +1,5 @@
-use crate::models::domain::message::ImageAttachment;
+use crate::models::domain::message::{ImageAttachment, Role};
+use crate::user_data::domain::answer_feedback::{FeedbackCounts, ToolOutcome};
 use crate::user_data::domain::message_note::MessageNote;
 use crate::user_data::domain::session::{
     ChatSend, ExtractionCursor, MessageAttachment, Session, SessionIdentity, SessionMessage,
@@ -28,6 +29,10 @@ pub struct InMemorySessionStorage {
     identities: Arc<RwLock<HashMap<String, SessionIdentity>>>,
     /// (device id, client message id) -> what became of that message.
     sends: Arc<RwLock<HashMap<(String, String), ChatSend>>>,
+    /// (message id, profile id) -> that member's vote.
+    votes: Arc<RwLock<HashMap<(String, String), bool>>>,
+    /// (profile id, message id, outcome), in the order kept.
+    tool_outcomes: Arc<RwLock<Vec<(String, String, ToolOutcome)>>>,
     locked: AtomicBool,
 }
 
@@ -43,6 +48,8 @@ impl InMemorySessionStorage {
             extraction_cursors: Arc::new(RwLock::new(HashMap::new())),
             identities: Arc::new(RwLock::new(HashMap::new())),
             sends: Arc::new(RwLock::new(HashMap::new())),
+            votes: Arc::new(RwLock::new(HashMap::new())),
+            tool_outcomes: Arc::new(RwLock::new(Vec::new())),
             locked: AtomicBool::new(false),
         }
     }
@@ -284,8 +291,113 @@ impl SessionStorage for InMemorySessionStorage {
 
     async fn delete_session(&self, session_id: &str) -> Result<(), SessionStorageError> {
         self.sessions.write().await.remove(session_id);
-        self.messages.write().await.remove(session_id);
+        let gone = self.messages.write().await.remove(session_id);
+        for message in gone.unwrap_or_default() {
+            self.votes
+                .write()
+                .await
+                .retain(|(id, _), _| *id != message.id);
+            self.tool_outcomes
+                .write()
+                .await
+                .retain(|(_, id, _)| *id != message.id);
+        }
         Ok(())
+    }
+
+    async fn set_message_feedback(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        profile_id: &str,
+        liked: Option<bool>,
+    ) -> Result<(), SessionStorageError> {
+        if !self.is_finished_answer(session_id, message_id).await {
+            return Err(SessionStorageError::MessageNotFound(message_id.to_string()));
+        }
+        let key = (message_id.to_string(), profile_id.to_string());
+        let mut votes = self.votes.write().await;
+        match liked {
+            Some(liked) => votes.insert(key, liked),
+            None => votes.remove(&key),
+        };
+        Ok(())
+    }
+
+    async fn votes_by(
+        &self,
+        session_id: &str,
+        profile_id: &str,
+    ) -> Result<HashMap<String, bool>, SessionStorageError> {
+        let messages = self.messages.read().await;
+        let votes = self.votes.read().await;
+        Ok(messages
+            .get(session_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let vote = votes.get(&(m.id.clone(), profile_id.to_string()))?;
+                Some((m.id.clone(), *vote))
+            })
+            .collect())
+    }
+
+    async fn add_tool_outcomes(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        outcomes: &[ToolOutcome],
+    ) -> Result<u64, SessionStorageError> {
+        self.writable()?;
+        let member = self.get_session_identity(session_id).await?.profile_id;
+        let Some(member) = member else {
+            return Ok(0);
+        };
+        if !self.is_finished_answer(session_id, message_id).await {
+            return Ok(0);
+        }
+        let mut kept = self.tool_outcomes.write().await;
+        let before = kept.len();
+        for outcome in outcomes {
+            let known = kept
+                .iter()
+                .any(|(_, id, o)| id == message_id && o.call_id == outcome.call_id);
+            if !known {
+                kept.push((member.clone(), message_id.to_string(), outcome.clone()));
+            }
+        }
+        Ok((kept.len() - before) as u64)
+    }
+
+    async fn feedback_counts(
+        &self,
+        profile_id: &str,
+    ) -> Result<FeedbackCounts, SessionStorageError> {
+        let votes = self.votes.read().await;
+        let outcomes = self.tool_outcomes.read().await;
+        Ok(FeedbackCounts {
+            votes: votes.keys().filter(|(_, who)| who == profile_id).count() as u64,
+            tool_outcomes: outcomes
+                .iter()
+                .filter(|(who, ..)| who == profile_id)
+                .count() as u64,
+        })
+    }
+
+    async fn forget_feedback(
+        &self,
+        profile_id: &str,
+    ) -> Result<FeedbackCounts, SessionStorageError> {
+        let had = self.feedback_counts(profile_id).await?;
+        self.votes
+            .write()
+            .await
+            .retain(|(_, who), _| who != profile_id);
+        self.tool_outcomes
+            .write()
+            .await
+            .retain(|(who, ..)| who != profile_id);
+        Ok(had)
     }
 
     async fn list_sessions(&self) -> Result<Vec<Session>, SessionStorageError> {
@@ -565,6 +677,26 @@ impl SessionStorage for InMemorySessionStorage {
 }
 
 impl InMemorySessionStorage {
+    /// The tool outcomes kept under one answer.
+    pub async fn tool_outcomes_under(&self, message_id: &str) -> Vec<ToolOutcome> {
+        self.tool_outcomes
+            .read()
+            .await
+            .iter()
+            .filter(|(_, id, _)| id == message_id)
+            .map(|(_, _, outcome)| outcome.clone())
+            .collect()
+    }
+
+    async fn is_finished_answer(&self, session_id: &str, message_id: &str) -> bool {
+        let messages = self.messages.read().await;
+        messages.get(session_id).into_iter().flatten().any(|m| {
+            m.id == message_id
+                && m.message.role == Role::Assistant
+                && !m.note.as_ref().is_some_and(|n| n.interrupted)
+        })
+    }
+
     async fn _get_session(&self, session_id: &str) -> Result<(), SessionStorageError> {
         self.sessions
             .read()
@@ -578,7 +710,7 @@ impl InMemorySessionStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::domain::message::{ChatMessage, Role};
+    use crate::models::domain::message::ChatMessage;
 
     #[tokio::test]
     async fn test_create_session() {

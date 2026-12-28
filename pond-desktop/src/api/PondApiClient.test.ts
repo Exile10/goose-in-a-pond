@@ -412,6 +412,19 @@ describe("getSessionMessages()", () => {
   });
 });
 
+describe("answer feedback", () => {
+  it("reads and erases the caller's own counts on one route", async () => {
+    fetchMock.mockResolvedValueOnce(okJson({ votes: 2, tool_outcomes: 5 }));
+    expect(await client().answerFeedback()).toEqual({ votes: 2, tool_outcomes: 5 });
+    fetchMock.mockResolvedValueOnce(okJson({ votes: 2, tool_outcomes: 5 }));
+    expect(await client().deleteAnswerFeedback()).toEqual({ votes: 2, tool_outcomes: 5 });
+    expect(fetchMock.mock.calls.map(([url, init]) => [new URL(url as string).pathname, (init as RequestInit).method])).toEqual([
+      ["/api/v1/me/feedback", "GET"],
+      ["/api/v1/me/feedback", "DELETE"],
+    ]);
+  });
+});
+
 describe("getSessionAttachment()", () => {
   const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
   const png = () =>

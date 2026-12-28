@@ -485,6 +485,30 @@ pub(crate) async fn require_session_owner(
     Err(missing_session(caller, session_id))
 }
 
+/// Whose vote on a conversation's answers this caller casts and reads: the conversation's own
+/// member, which a shared screen that recognised them acts for too, else the caller. `None` when
+/// that is nobody. Asked after [`require_session`] or [`caller_may_read_session`], never instead.
+pub(crate) async fn voter(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    session_id: &str,
+) -> Result<Option<String>, Refusal> {
+    match stored_session(state, session_id).await? {
+        Some(session) if session.profile_id.is_some() => {
+            // Asked again of this row: a member may have taken the conversation since the check.
+            if session_reader(state, caller).await?.reads(&session)
+                || identified_here(state, caller, session_id).await?.is_some()
+            {
+                Ok(session.profile_id)
+            } else {
+                Err(missing_session(caller, session_id))
+            }
+        }
+        Some(_) => Ok(member_of(state, caller).await),
+        None => Err(missing_session(caller, session_id)),
+    }
+}
+
 /// The pond could not read whose conversation it is, or who is asking. Not a refusal: asked again it
 /// may well answer.
 pub(crate) fn cannot_tell() -> Refusal {
@@ -505,4 +529,59 @@ fn missing_session(caller: &Caller, session_id: &str) -> Refusal {
         StatusCode::NOT_FOUND,
         Json(json!({"error": format!("Session not found: {session_id}")})),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Grace was let into a conversation that was nobody's, and Ada's phone took it before her vote
+    /// was looked up. She must not act as Ada.
+    #[tokio::test]
+    async fn a_conversation_taken_since_the_check_gives_no_one_else_its_members_vote() {
+        let pond = crate::test_support::app_state().await;
+        let state = Arc::new(pond.state);
+        for who in ["ada", "grace"] {
+            for insert in [
+                "INSERT INTO profiles (id, display_name, avatar_emoji, role) \
+                 VALUES (?1, ?1, '', 'member')",
+                "INSERT INTO devices (id, name, device_type, profile_id) \
+                 VALUES (?1, ?1, 'gotg', ?1)",
+            ] {
+                sqlx::query(insert)
+                    .bind(who)
+                    .execute(&state.db.system)
+                    .await
+                    .unwrap();
+            }
+        }
+        let phone_of = |who: &str| Caller {
+            principal: Some(Extension(Principal::token(who).with_device(who))),
+            on_host: false,
+        };
+        let (ada, grace) = (phone_of("ada"), phone_of("grace"));
+        let storage = &state.session_storage;
+        storage.create_session("open".into()).await.unwrap();
+        assert!(caller_may_read_session(&state, &grace, "open")
+            .await
+            .unwrap());
+        assert_eq!(
+            voter(&state, &grace, "open").await.unwrap().as_deref(),
+            Some("grace")
+        );
+
+        let adas = SessionIdentity {
+            profile_id: Some("ada".into()),
+            source: IdentificationSource::PairedDevice,
+            confidence: None,
+        };
+        storage.set_session_identity("open", &adas).await.unwrap();
+
+        let (status, _) = voter(&state, &grace, "open").await.unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            voter(&state, &ada, "open").await.unwrap().as_deref(),
+            Some("ada")
+        );
+    }
 }

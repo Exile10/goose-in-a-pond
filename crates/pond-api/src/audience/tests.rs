@@ -151,6 +151,8 @@ const CALLER_CHECKED: &[&str] = &[
     "POST /me/facts/rebuild",
     "DELETE /me/facts/{id}",
     "PATCH /me/facts/{id}",
+    "DELETE /me/feedback",
+    "GET /me/feedback",
     "GET /me/goose/activity",
     "POST /me/goose/activity/seen",
     "POST /me/goose/activity/{id}/undo",

@@ -28,6 +28,7 @@ import {
   type DeviceSelf,
   type DiskUsage,
   type DownloadControlResult,
+  type FeedbackCounts,
   type DownloadEntry,
   type DownloadStarted,
   type Extension,
@@ -1873,7 +1874,7 @@ export class PondApiClient {
     );
   }
 
-  /** Like (`true`), dislike (`false`) or clear (`null`) a message's training feedback. */
+  /** Rates an answer good (`true`) or bad (`false`), or clears the vote (`null`). 409 `not_linked` when no member can own it. */
   setMessageFeedback(
     sessionId: string,
     messageId: string,
@@ -1884,6 +1885,11 @@ export class PondApiClient {
       { liked },
     );
   }
+
+  /** The caller's own counts. 404 from an older pond; 409 `not_linked` when the caller is no member. */
+  answerFeedback(): Promise<FeedbackCounts> { return this.get("/api/v1/me/feedback"); }
+  /** Erases the caller's ratings and tool results, and answers how many there were. */
+  deleteAnswerFeedback(): Promise<FeedbackCounts> { return this.del("/api/v1/me/feedback"); }
 
   // ── Prompts ───────────────────────────────────────────────
 

@@ -29,7 +29,8 @@ async fn lizs_chat(home: &Household, source: IdentificationSource, device: Optio
             SessionMessage::new(
                 "m1".into(),
                 "liz-chat".into(),
-                ChatMessage::user("my biopsy results"),
+                // An answer, since only one can be voted on.
+                ChatMessage::assistant("your biopsy results are in"),
             ),
         )
         .await
@@ -126,6 +127,12 @@ async fn a_shared_screen_keeps_its_own_conversation_and_cannot_release_it() {
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    let votes = home
+        .state
+        .session_storage
+        .votes_by("liz-chat", &home.liz)
+        .await;
+    assert!(votes.unwrap()["m1"], "the screen votes as whom it knows");
 
     for (method, body) in [
         (Method::DELETE, None),

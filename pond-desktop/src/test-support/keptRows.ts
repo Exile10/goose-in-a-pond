@@ -32,6 +32,7 @@ export function assistantRow(over: Partial<SessionMessage> = {}): SessionMessage
     content: "Power should be back by 6 pm.",
     created_at: "",
     tool_calls: [{ id: "call-1", name: SEARCH_TOOL, arguments: '{"question":"q"}' }],
+    liked: null,
     ...over,
   };
 }

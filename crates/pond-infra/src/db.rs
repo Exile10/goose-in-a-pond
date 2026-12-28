@@ -50,6 +50,7 @@ impl Database {
         "agent_suggestion_dismissals",
         "anchor_shares",
         "anchors",
+        "answer_votes",
         "captures",
         "cards",
         "cart_items",
@@ -143,6 +144,7 @@ impl Database {
         "suggestion_queue",
         "todo_hooks",
         "todos",
+        "tool_outcomes",
         "user_skills",
         // Biometric, same as `face_embeddings`/`face_profile_thresholds` above.
         "voice_prints",
@@ -537,6 +539,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn the_wipe_forgets_what_members_thought_of_answers() {
+        let tmp = tempdir().unwrap();
+        let db = Database::init(tmp.path()).await.unwrap();
+        for sql in [
+            "INSERT INTO profiles (id, display_name, avatar_emoji, preferences) \
+             VALUES ('ada', 'Ada', 'duck', '{}')",
+            "INSERT INTO sessions (id, title, profile_id, created_at, updated_at) \
+             VALUES ('s', 'The beans', 'ada', datetime('now'), datetime('now'))",
+            "INSERT INTO session_messages (id, session_id, role, content, created_at) \
+             VALUES ('a1', 's', 'assistant', 'It is dry.', datetime('now'))",
+            "INSERT INTO answer_votes (message_id, profile_id, liked) VALUES ('a1', 'ada', 1)",
+            "INSERT INTO tool_outcomes (message_id, call_id, profile_id, tool, worked) \
+             VALUES ('a1', 'c1', 'ada', 'giap-weather__get_current_weather', 1)",
+        ] {
+            sqlx::query(sql).execute(&db.system).await.unwrap();
+        }
+
+        db.wipe_personal_data().await.unwrap();
+
+        for table in ["answer_votes", "tool_outcomes"] {
+            let left: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&db.system)
+                .await
+                .unwrap();
+            assert_eq!(left, 0, "{table}");
+        }
     }
 
     #[tokio::test]

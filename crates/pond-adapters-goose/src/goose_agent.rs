@@ -27,6 +27,7 @@ use pond_core::models::services::prompt_builder::build_prompt_partition;
 use pond_core::prompts::PromptState;
 use pond_core::shared::domain::turn_failure::TurnFailure;
 use pond_core::user_data::domain::memory::{cosine_similarity, MemoryFragment};
+use pond_core::user_data::domain::message_note::ReceiptOutcome;
 use pond_core::user_data::domain::prompt_extra::render_extension_notes;
 use pond_core::user_data::ports::memory_repository::MemoryRepository;
 use pond_core::user_data::ports::prompt_extra::PromptExtraRepository;
@@ -4596,6 +4597,7 @@ impl GooseAdapter {
                                                 card,
                                                 keep,
                                                 outcome,
+                                                failed,
                                             });
                                         }
                                         _ => {}
@@ -5564,6 +5566,10 @@ impl AgentPort for GooseAdapter {
                     Ok(call_result) => {
                         // One string here, so the card leads it: a card is only read at the start.
                         let (text, card) = split_tool_result(&call_result.content);
+                        // Only words are returned here, so a call that did not work must be an error.
+                        if did_not_work(&call_result) {
+                            return Err(anyhow!("{text}"));
+                        }
                         Ok(match card {
                             Some(card) => format!("{card}\n{text}"),
                             None => text,
@@ -6421,6 +6427,17 @@ impl pond_core::mcp::ports::tools::tool_selection_control::ToolSelectionControl 
 
         Ok(groups)
     }
+}
+
+/// Whether a tool that returned a result says in it that the call failed, or that the thing asked
+/// for was not set.
+fn did_not_work(result: &rmcp::model::CallToolResult) -> bool {
+    let not_set = result
+        .meta
+        .as_ref()
+        .and_then(|meta| receipt_from_meta(&meta.0))
+        .is_some_and(|receipt| receipt.outcome == ReceiptOutcome::NotSet);
+    result.is_error == Some(true) || not_set
 }
 
 /// A tool result's text for the model, and apart from it the text of its blocks annotated for the
@@ -10198,6 +10215,30 @@ mod tests {
         assert_ne!(sig("local", 4096), sig("local", 8192));
         assert_ne!(sig("local", 4096), sig("ollama", 4096));
         // No hybrid-compaction axis: it governs no knob.
+    }
+
+    /// `call_tool` returns words alone, so this is all that tells its caller a timer was not set.
+    #[test]
+    fn a_result_that_says_nothing_was_set_did_not_work() {
+        use pond_core::user_data::domain::message_note::Receipt;
+        use pond_mcp_server::format::with_receipt;
+        use rmcp::model::{CallToolResult, ContentBlock};
+        let set = Receipt::set("timer", "Beans", None);
+        let not_set = Receipt::not_set("timer", "Beans", "The length was not clear.");
+        for (result, expected) in [
+            (with_receipt("No timer was set.", not_set), true),
+            (with_receipt("The timer is set.", set), false),
+            (
+                CallToolResult::error(vec![ContentBlock::text("no such lamp")]),
+                true,
+            ),
+            (
+                CallToolResult::success(vec![ContentBlock::text("dry")]),
+                false,
+            ),
+        ] {
+            assert_eq!(did_not_work(&result), expected, "{result:?}");
+        }
     }
 
     fn tool_response_message(id: &str, body: &str) -> goose::conversation::message::Message {

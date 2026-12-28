@@ -19,6 +19,7 @@ use crate::shared::domain::agent::{
 use crate::shared::services::print_output::PrintOutput;
 use crate::shared::services::stdin_input::StdinInput;
 use crate::shared::services::voice_control::{StopReason, VoiceControl};
+use crate::user_data::domain::answer_feedback::ToolOutcome;
 use crate::user_data::domain::message_note::{MessageNote, Receipt};
 use crate::user_data::domain::session::{ChatSend, SessionMessage, SessionSurface};
 use crate::user_data::ports::session_storage::SessionStorage;
@@ -416,6 +417,8 @@ pub struct ChatService {
     surface: Option<SessionSurface>,
     /// What this turn's tools set or failed to set, kept with the reply when it is stored.
     turn_receipts: Arc<std::sync::Mutex<Vec<Receipt>>>,
+    /// Whether each tool call of this turn worked, drained by `persist_assistant_turn`.
+    turn_tool_outcomes: Arc<std::sync::Mutex<Vec<ToolOutcome>>>,
     /// Voice Match names the speaker: their context, and their own session.
     voice_identity: Option<SpeakerContext>,
     /// Who woke the loop for the turn under way; `None` when nobody was recognised.
@@ -471,6 +474,9 @@ struct TurnOutcome {
     total_latency_ms: u64,
     /// The model called a tool, so it made something of what it was asked.
     used_tool: bool,
+    /// Whether each tool call worked. Kept only with a reply that was heard out: these go with a
+    /// reply that is cut or thrown away.
+    tool_outcomes: Vec<ToolOutcome>,
     /// Set when the user spoke over the reply, which ended it unfinished.
     barged_in: Option<BargedIn>,
 }
@@ -591,6 +597,7 @@ impl ChatService {
             session_made: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             surface: None,
             turn_receipts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            turn_tool_outcomes: Arc::new(std::sync::Mutex::new(Vec::new())),
             voice_identity: None,
             waker: Arc::new(std::sync::Mutex::new(None)),
             unrecognised_scope: None,
@@ -986,6 +993,15 @@ impl ChatService {
             .extend(receipts);
     }
 
+    /// Hands over whether each of the turn's tool calls worked, for the finished answer
+    /// [`Self::persist_assistant_turn`] is about to store. A turn that was cut short hands none.
+    pub fn note_tool_outcomes(&self, outcomes: Vec<ToolOutcome>) {
+        self.turn_tool_outcomes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(outcomes);
+    }
+
     /// Takes the turn's receipts as the note for its reply; nothing is left for the next turn.
     fn take_turn_note(&self) -> MessageNote {
         MessageNote {
@@ -1315,7 +1331,7 @@ impl ChatService {
         )
     }
 
-    /// Persist the assistant side of a turn, after the agent stream drains.
+    /// Persist the assistant side of a turn, after the agent stream drains. Returns the answer's id.
     /// `tool_results` is one JSON string per call, in order; `usage` is `(prompt, completion)`.
     /// A row carrying `keep` is stored as that stub, never its content (`kept_tool_row`).
     pub async fn persist_assistant_turn(
@@ -1324,7 +1340,14 @@ impl ChatService {
         assistant_text: &str,
         usage: Option<(u32, u32)>,
         model_name: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<String> {
+        // Taken even when nothing is saved, or the next answer would claim them.
+        let outcomes = std::mem::take(
+            &mut *self
+                .turn_tool_outcomes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         // Entries carry `tool`, `tool_call_id`, `arguments`; an unparseable one still persists.
         let parsed: Vec<Option<serde_json::Value>> = tool_results
             .iter()
@@ -1384,6 +1407,7 @@ impl ChatService {
         // After the assistant row commits: `session_thinking` has a foreign key onto it.
         // Best-effort; a failure here must not cost the committed turn.
         self.persist_thinking_blocks(&assistant_id).await;
+        self.persist_tool_outcomes(&assistant_id, &outcomes).await;
 
         if let Some((prompt, completion)) = usage {
             if prompt > 0 || completion > 0 {
@@ -1400,7 +1424,7 @@ impl ChatService {
         self.record_turn_activity(&tool_names, usage, model_name)
             .await;
 
-        Ok(())
+        Ok(assistant_id)
     }
 
     /// Drain the turn's reasoning into storage, keyed to its assistant row.
@@ -1426,6 +1450,44 @@ impl ChatService {
                 session_id = %self.session_id(),
                 "failed to persist reasoning text (turn itself is saved): {e}"
             );
+        }
+    }
+
+    /// Keep whether the tool calls behind a stored, finished answer worked. Best-effort: a failure
+    /// here must not cost the answer. A call the engine could not read ran no tool and has no name,
+    /// so it is left out.
+    async fn persist_tool_outcomes(&self, assistant_message_id: &str, outcomes: &[ToolOutcome]) {
+        if outcomes.is_empty() {
+            return;
+        }
+        let named: Vec<ToolOutcome> = outcomes
+            .iter()
+            .filter(|outcome| !outcome.tool.is_empty())
+            .cloned()
+            .collect();
+        let unnamed = outcomes.len() - named.len();
+        match self
+            .session_storage
+            .add_tool_outcomes(&self.session_id(), assistant_message_id, &named)
+            .await
+        {
+            Ok(kept) => tracing::info!(
+                target: "giap::trace",
+                kind = "tool_outcomes_kept",
+                session_id = %self.session_id(),
+                calls = outcomes.len(),
+                unnamed,
+                kept,
+                "kept whether an answer's tool calls worked; none in a conversation that is nobody's"
+            ),
+            Err(e) => tracing::warn!(
+                target: "giap::trace",
+                kind = "tool_outcomes_not_kept",
+                session_id = %self.session_id(),
+                calls = outcomes.len(),
+                error = %e,
+                "could not keep whether an answer's tool calls worked; the answer itself is saved"
+            ),
         }
     }
 
@@ -1556,6 +1618,7 @@ impl ChatService {
             &outcome.text,
             outcome.usage.as_ref(),
             self.take_turn_note(),
+            &outcome.tool_outcomes,
         )
         .await?;
         self.maybe_generate_title(&message, &outcome.text).await;
@@ -1656,6 +1719,7 @@ impl ChatService {
         let mut turn_stats: Option<crate::shared::domain::turn_stats::TurnStats> = None;
         let mut full_text = String::new();
         let mut used_tool = false;
+        let mut tool_outcomes: Vec<ToolOutcome> = Vec::new();
         let mut splitter = ReplySplitter::new();
         let mut spoken_first = false;
         let mut barge_in: Option<BargeInWatch> = None;
@@ -1755,8 +1819,10 @@ impl ChatService {
                     tool,
                     content,
                     outcome,
+                    failed,
                     ..
                 } => {
+                    tool_outcomes.push(ToolOutcome::of(&id, &tool, failed, outcome.as_ref()));
                     self.note_turn_receipts(outcome.into_iter().collect());
                     // Not spoken; truncated so a huge payload cannot bloat one NDJSON line.
                     let content = truncate_tool_result(content);
@@ -1851,6 +1917,7 @@ impl ChatService {
             stats: turn_stats,
             total_latency_ms: fired_at.elapsed().as_millis() as u64,
             used_tool,
+            tool_outcomes,
             barged_in,
         })
     }
@@ -1984,6 +2051,7 @@ impl ChatService {
         full_text: &str,
         usage: Option<&crate::models::ports::provider::UsageStats>,
         note: MessageNote,
+        tool_outcomes: &[ToolOutcome],
     ) -> Result<()> {
         let assistant_msg = ChatMessage::assistant(full_text.to_string());
         let assistant_id = Uuid::new_v4().to_string();
@@ -2001,6 +2069,8 @@ impl ChatService {
             .await?;
         // Must drain: the voice loop reuses one service, so leftovers would reach the next turn.
         self.persist_thinking_blocks(&assistant_id).await;
+        self.persist_tool_outcomes(&assistant_id, tool_outcomes)
+            .await;
         Ok(())
     }
 
@@ -2120,6 +2190,7 @@ impl ChatService {
         request: &mut KeptRequest,
         response_text: &str,
         usage: Option<&crate::models::ports::provider::UsageStats>,
+        tool_outcomes: &[ToolOutcome],
     ) -> Result<()> {
         // Taken even when nothing is saved, or the next reply would claim it.
         let note = self.take_turn_note();
@@ -2127,7 +2198,7 @@ impl ChatService {
         self.member_turn_saved().await;
         self.keep_request_words(request).await;
 
-        self.persist_assistant_response(response_text, usage, note)
+        self.persist_assistant_response(response_text, usage, note, tool_outcomes)
             .await?;
         // LLM title when a provider exists; else the derived fallback, which no-ops once titled.
         self.maybe_generate_title(&request.text, response_text)
@@ -2159,7 +2230,8 @@ impl ChatService {
             self.keep_request_words(&request).await;
             if replied {
                 let usage = outcome.as_ref().and_then(|o| o.usage.as_ref());
-                self.persist_assistant_response(text, usage, note).await
+                self.persist_assistant_response(text, usage, note, &[])
+                    .await
             } else {
                 // Nothing said, so its reasoning has no reply to sit under and must not reach the next.
                 self.thinking_blocks
@@ -2622,6 +2694,7 @@ impl ChatService {
                     stats,
                     total_latency_ms,
                     used_tool,
+                    tool_outcomes: _,
                 }))) => {
                     diag!("\n  interrupted");
                     self.voice_output.stop_thinking_tone();
@@ -2635,6 +2708,7 @@ impl ChatService {
                         stats,
                         total_latency_ms,
                         used_tool,
+                        tool_outcomes: Vec::new(),
                         barged_in: None,
                     };
                     self.keep_cut_turn(request, Some(outcome), None).await;
@@ -2770,7 +2844,12 @@ impl ChatService {
             Ok(Ok(outcome)) => {
                 let response_text = outcome.text.clone();
                 if let Err(e) = self
-                    .persist_confirmed_turn(request, &response_text, outcome.usage.as_ref())
+                    .persist_confirmed_turn(
+                        request,
+                        &response_text,
+                        outcome.usage.as_ref(),
+                        &outcome.tool_outcomes,
+                    )
                     .await
                 {
                     // E.g. SQLITE_BUSY: serve and the child both write the WAL.
@@ -2816,7 +2895,7 @@ impl ChatService {
         }
         self.keep_request_words(request).await;
         if !note.receipts.is_empty() {
-            if let Err(e) = self.persist_assistant_response("", None, note).await {
+            if let Err(e) = self.persist_assistant_response("", None, note, &[]).await {
                 tracing::warn!(error = %e, "voice: could not save what a failed turn had set");
             }
         }
@@ -3579,7 +3658,7 @@ mod tests {
         // Confirmed transcript differs — commit the CONFIRMED one.
         let mut request = service.keep_request("what's the weather", None).await;
         service
-            .persist_confirmed_turn(&mut request, &response.text, response.usage.as_ref())
+            .persist_confirmed_turn(&mut request, &response.text, response.usage.as_ref(), &[])
             .await
             .unwrap();
 
@@ -4936,6 +5015,7 @@ mod tests {
                     stats: None,
                     total_latency_ms: 0,
                     used_tool: false,
+                    tool_outcomes: Vec::new(),
                     barged_in: None,
                 })),
                 &mut svc.keep_request("what is the answer", None).await,
@@ -6136,6 +6216,7 @@ mod tests {
                         card: None,
                         keep: None,
                         outcome: Some(Receipt::set("reminder", "Get glue", Some("r1".to_string()))),
+                        failed: false,
                     });
                 }
                 yield Ok(AgentStreamEvent::Text {
@@ -6236,6 +6317,55 @@ mod tests {
             Some("how far is it")
         );
         assert_eq!(turn_completes(&collector.events.lock().unwrap()), 0);
+    }
+
+    /// The first reply set a reminder and was cut; neither its own row nor the next answer may
+    /// carry what its tools did.
+    #[tokio::test]
+    async fn a_cut_reply_leaves_no_tool_outcome_under_itself_or_the_next_answer() {
+        use crate::user_data::domain::session::{IdentificationSource, SessionIdentity};
+        let storage = Arc::new(InMemorySessionStorage::new());
+        let session_id = "cut-outcomes".to_string();
+        storage.create_session(session_id.clone()).await.unwrap();
+        storage
+            .set_session_identity(
+                &session_id,
+                &SessionIdentity {
+                    profile_id: Some("grace".to_string()),
+                    source: IdentificationSource::Voice,
+                    confidence: None,
+                },
+            )
+            .await
+            .unwrap();
+        let svc = ChatService::new(
+            Arc::new(SetsAReminderFirst::default()),
+            session_id.clone(),
+            storage.clone(),
+        );
+
+        let cut = svc
+            .stream_response_inner("how far is it".to_string(), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(cut.tool_outcomes.len(), 1, "the call was seen to work");
+        let request = svc.keep_request("how far is it", None).await;
+        svc.keep_cut_turn(request, Some(cut), None).await;
+
+        let next = svc
+            .stream_response_inner("and by bus".to_string(), Instant::now())
+            .await
+            .unwrap();
+        let mut request = svc.keep_request("and by bus", None).await;
+        svc.persist_confirmed_turn(&mut request, &next.text, None, &next.tool_outcomes)
+            .await
+            .unwrap();
+
+        let rows = storage.get_messages(&session_id).await.unwrap();
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            assert!(storage.tool_outcomes_under(&row.id).await.is_empty());
+        }
     }
 
     /// Its model never comes, so there is nothing to hand back and it is cancelled.

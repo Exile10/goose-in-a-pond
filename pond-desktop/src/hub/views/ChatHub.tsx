@@ -24,6 +24,7 @@ import { LongTaskCards, LongTaskStrays } from "../../longtasks/LongTaskCards";
 import { useLongTasks } from "../../longtasks/useLongTasks";
 import { KeptResultNote } from "../../components/KeptResultNote";
 import { HeardLine, InterruptedLine, NoteFromLine, ReceiptChips, SuggestionOffer, VoiceNoteText } from "../../components/MessageNoteView";
+import { AnswerVote } from "../../components/AnswerVote";
 import { typedWithVoiceNote } from "../../state/messageNote";
 import type { KeptResult } from "../../state/keptResults";
 import type { SubagentRun } from "../../components/subagentRuns";
@@ -77,6 +78,8 @@ interface Row {
   note?: MessageNote;
   localId?: number;
   backendId?: string;
+  liked?: boolean | null;
+  error?: boolean;
 }
 
 // ── Constants ─────────────────────────────────────────────────
@@ -129,6 +132,8 @@ function toRow(m: Message): Row {
     note: m.note,
     localId: m.id,
     backendId: m.backendId,
+    liked: m.liked,
+    error: m.error,
   };
 }
 
@@ -498,6 +503,11 @@ export function ChatHubView() {
               )}
               {m.who === "goose" && !m.streaming && showTurnStats && m.turnStats && (
                 <TurnStatsFooter stats={m.turnStats} />
+              )}
+              {m.who === "goose" && !m.streaming && m.localId !== undefined && !m.error && m.text.trim() !== "" && (
+                <div className="ch-bubble__actions">
+                  <AnswerVote localId={m.localId} messageId={m.backendId} sessionId={run.sessionId} liked={m.liked} />
+                </div>
               )}
             </div>
           </div>

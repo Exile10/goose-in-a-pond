@@ -87,6 +87,9 @@ async function setupRoutes(
   await page.route("**/api/v1/devices", (r) =>
     r.fulfill({ json: devices }),
   );
+  await page.route("**/api/v1/me/feedback", (r) =>
+    r.fulfill({ json: { votes: 2, tool_outcomes: 5 } }),
+  );
   await page.route("**/api/v1/memories", (r) => r.fulfill({ json: [] }));
   await page.route("**/api/v1/skills", (r) => r.fulfill({ json: [] }));
   await page.route("**/api/v1/schedules", (r) => r.fulfill({ json: [] }));
@@ -182,6 +185,8 @@ test.describe("Hub — Privacy sub-screen wiring", () => {
     const clearBtn = page.getByRole("button", { name: /clear all conversation history/i });
     await expect(clearBtn).toBeVisible({ timeout: 3_000 });
     await expect(clearBtn).toBeEnabled();
+
+    await expect(page.getByText(/2 ratings · 5 tool results/)).toBeVisible({ timeout: 5_000 });
   });
 
   test("toggling a switch calls updateSettings with correct field", async ({ page }) => {

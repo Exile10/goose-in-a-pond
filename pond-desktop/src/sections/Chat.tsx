@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { WarmupBanner } from "../components/WarmupBanner";
-import { ArrowLeft, ArrowUp, Check, Copy, Loader2, Pencil, PenSquare, PlayCircle, RefreshCw, ThumbsDown, ThumbsUp, Wand2, Wrench, X } from "lucide-react";
+import { ArrowLeft, ArrowUp, Check, Copy, Loader2, Pencil, PenSquare, PlayCircle, RefreshCw, Wand2, Wrench, X } from "lucide-react";
 import { api } from "../api/PondApiClient";
 import { useAppState, useAppDispatch } from "../state/useAppContext";
 import { useViewerRestarts, useViewerTurn, viewerTurn } from "../hooks/useViewer";
@@ -15,9 +15,9 @@ import {
   followExternalSession,
   resetConversation,
   truncateFrom,
-  patchMessage,
 } from "../state/chatRunStore";
 import type { Message } from "../state/chatRunStore";
+import { AnswerVote } from "../components/AnswerVote";
 import { ToolCallChip } from "../components/ToolCallChip";
 import { AskQuestionsCard } from "../components/AskQuestionsCard";
 import { ASK_TOOL } from "../mygoose/questionShape";
@@ -580,20 +580,6 @@ export function Chat() {
     return !asked || askAgainText(asked.text, asked.note) !== null;
   };
 
-  // Clicking the active thumb clears the vote (`null`). Optimistic; reverted if the PUT fails.
-  const setFeedback = useCallback((msg: Message, liked: boolean) => {
-    const sessionId = getChatRun().sessionId;
-    if (!msg.backendId || !sessionId) return;
-    const backendId = msg.backendId;
-    const prevLiked = msg.liked ?? null;
-    const next = prevLiked === liked ? null : liked;
-    patchMessage(msg.id, { liked: next });
-    api.setMessageFeedback(sessionId, backendId, next).catch((e) => {
-      console.error("Failed to save feedback:", e);
-      patchMessage(msg.id, { liked: prevLiked });
-    });
-  }, []);
-
   // State, so the greeting is picked once per conversation, not reshuffled on every render.
   const [quipSeed, setQuipSeed] = useState(() => Date.now());
   const greetingLine = useMemo(() => greeting(userName, quipSeed), [userName, quipSeed]);
@@ -926,7 +912,7 @@ export function Chat() {
                     </button>
                   </div>
                 )}
-                {/* Copy / regenerate / like / dislike — agent messages only; like/dislike feeds (or excludes from) training data */}
+                {/* Copy / regenerate / rate: agent messages only */}
                 {msg.role === "agent" && !msg.streaming && (
                   <div className="ch-bubble__actions" role="group" aria-label="Message actions">
                     <button type="button" className="ch-bubble__action" title="Copy" onClick={() => copyMessageText(msg.text)}>
@@ -943,24 +929,9 @@ export function Chat() {
                         <RefreshCw size={13} aria-hidden />
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className={`ch-bubble__action${msg.liked === true ? " ch-bubble__action--liked" : ""}`}
-                      title="Good response — use for training"
-                      disabled={!msg.backendId}
-                      onClick={() => setFeedback(msg, true)}
-                    >
-                      <ThumbsUp size={13} aria-hidden />
-                    </button>
-                    <button
-                      type="button"
-                      className={`ch-bubble__action${msg.liked === false ? " ch-bubble__action--disliked" : ""}`}
-                      title="Bad response — exclude from training"
-                      disabled={!msg.backendId}
-                      onClick={() => setFeedback(msg, false)}
-                    >
-                      <ThumbsDown size={13} aria-hidden />
-                    </button>
+                    {!msg.error && msg.text.trim() !== "" && (
+                      <AnswerVote localId={msg.id} messageId={msg.backendId} sessionId={run.sessionId} liked={msg.liked} />
+                    )}
                   </div>
                 )}
                 {/* Model role + token meta */}

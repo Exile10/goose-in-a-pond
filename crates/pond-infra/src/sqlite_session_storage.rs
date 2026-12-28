@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use pond_core::models::domain::image_limits::extension_for_mime;
 use pond_core::models::domain::message::{ChatMessage, ImageAttachment, Role, ToolCallRecord};
+use pond_core::user_data::domain::answer_feedback::{FeedbackCounts, ToolOutcome};
 use pond_core::user_data::domain::message_note::MessageNote;
 use pond_core::user_data::domain::session::{
     ChatSend, CutSend, CutTurn, ExtractionCursor, IdentificationSource, MessageAttachment, Session,
@@ -13,6 +14,12 @@ use pond_core::user_data::ports::session_storage::{SessionStorage, SessionStorag
 use sqlx::{Pool, Row, Sqlite, SqliteConnection};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// Row `m` is an answer that was finished: the only thing a member judges, and the only thing its
+/// tool calls are kept for. A cut reply's note says so.
+const FINISHED_ANSWER: &str = "m.role = 'assistant' \
+     AND (CASE WHEN json_valid(m.note_json) \
+          THEN json_extract(m.note_json, '$.interrupted') END) IS NOT 1";
 
 // ── Raw DB row types ──────────────────────────────────────────────────────────
 
@@ -42,7 +49,6 @@ struct MessageRow {
     prompt_tokens: Option<i64>,
     completion_tokens: Option<i64>,
     reasoning_tokens: Option<i64>,
-    liked: Option<i64>,
     note_json: Option<String>,
 }
 
@@ -128,7 +134,6 @@ impl TryFrom<MessageRow> for SessionMessage {
             prompt_tokens: r.prompt_tokens.map(|v| v as u32),
             completion_tokens: r.completion_tokens.map(|v| v as u32),
             reasoning_tokens: r.reasoning_tokens.map(|v| v as u32),
-            liked: r.liked.map(|v| v != 0),
             note: MessageNote::from_stored(r.note_json.as_deref()),
         })
     }
@@ -989,7 +994,7 @@ impl SessionStorage for SqliteSessionStorage {
 
         let rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_call_id, tool_calls_json, created_at, \
-             prompt_tokens, completion_tokens, reasoning_tokens, liked, note_json \
+             prompt_tokens, completion_tokens, reasoning_tokens, note_json \
              FROM session_messages \
              WHERE session_id = ? \
              ORDER BY created_at ASC, rowid ASC",
@@ -1215,7 +1220,7 @@ impl SessionStorage for SqliteSessionStorage {
 
         let rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_call_id, tool_calls_json, created_at, \
-             prompt_tokens, completion_tokens, reasoning_tokens, liked, note_json \
+             prompt_tokens, completion_tokens, reasoning_tokens, note_json \
              FROM session_messages \
              WHERE session_id = ? \
              ORDER BY created_at ASC, rowid ASC \
@@ -1241,7 +1246,7 @@ impl SessionStorage for SqliteSessionStorage {
         // Fetch newest-first, then reverse to return chronological order.
         let rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_call_id, tool_calls_json, created_at, \
-             prompt_tokens, completion_tokens, reasoning_tokens, liked, note_json \
+             prompt_tokens, completion_tokens, reasoning_tokens, note_json \
              FROM session_messages \
              WHERE session_id = ? \
              ORDER BY created_at DESC, rowid DESC \
@@ -1499,21 +1504,131 @@ impl SessionStorage for SqliteSessionStorage {
         &self,
         session_id: &str,
         message_id: &str,
+        profile_id: &str,
         liked: Option<bool>,
     ) -> Result<(), SessionStorageError> {
-        let result =
-            sqlx::query("UPDATE session_messages SET liked = ? WHERE id = ? AND session_id = ?")
-                .bind(liked.map(|v| v as i64))
-                .bind(message_id)
-                .bind(session_id)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| SessionStorageError::StorageError(e.to_string()))?;
-
-        if result.rows_affected() == 0 {
+        // Asked first, so clearing a vote never cast is told apart from an answer not there.
+        let answer: Option<i64> = sqlx::query_scalar(&format!(
+            "SELECT 1 FROM session_messages m \
+             WHERE m.id = ? AND m.session_id = ? AND {FINISHED_ANSWER}"
+        ))
+        .bind(message_id)
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        if answer.is_none() {
             return Err(SessionStorageError::MessageNotFound(message_id.to_string()));
         }
+        let write = match liked {
+            Some(liked) => sqlx::query(
+                "INSERT INTO answer_votes (message_id, profile_id, liked) VALUES (?, ?, ?) \
+                 ON CONFLICT (message_id, profile_id) \
+                 DO UPDATE SET liked = excluded.liked, created_at = excluded.created_at",
+            )
+            .bind(message_id)
+            .bind(profile_id)
+            .bind(i64::from(liked)),
+            None => sqlx::query("DELETE FROM answer_votes WHERE message_id = ? AND profile_id = ?")
+                .bind(message_id)
+                .bind(profile_id),
+        };
+        write.execute(&self.pool).await.map_err(storage_error)?;
         Ok(())
+    }
+
+    async fn votes_by(
+        &self,
+        session_id: &str,
+        profile_id: &str,
+    ) -> Result<HashMap<String, bool>, SessionStorageError> {
+        let votes: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT v.message_id, v.liked FROM answer_votes v \
+             JOIN session_messages m ON m.id = v.message_id \
+             WHERE m.session_id = ? AND v.profile_id = ?",
+        )
+        .bind(session_id)
+        .bind(profile_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(votes.into_iter().collect())
+    }
+
+    async fn add_tool_outcomes(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        outcomes: &[ToolOutcome],
+    ) -> Result<u64, SessionStorageError> {
+        // Whose they are is read in the insert itself, so a conversation bound to somebody during
+        // the turn keeps them for that member.
+        let insert = format!(
+            "INSERT INTO tool_outcomes (message_id, call_id, profile_id, tool, worked) \
+             SELECT m.id, ?, s.profile_id, ?, ? \
+               FROM session_messages m JOIN sessions s ON s.id = m.session_id \
+              WHERE m.id = ? AND m.session_id = ? AND s.profile_id IS NOT NULL \
+                AND {FINISHED_ANSWER} \
+             ON CONFLICT (message_id, call_id) DO NOTHING"
+        );
+        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+        let mut kept = 0;
+        for outcome in outcomes {
+            kept += sqlx::query(&insert)
+                .bind(&outcome.call_id)
+                .bind(&outcome.tool)
+                .bind(i64::from(outcome.worked))
+                .bind(message_id)
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_error)?
+                .rows_affected();
+        }
+        tx.commit().await.map_err(storage_error)?;
+        Ok(kept)
+    }
+
+    async fn feedback_counts(
+        &self,
+        profile_id: &str,
+    ) -> Result<FeedbackCounts, SessionStorageError> {
+        let (votes, tool_outcomes): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM answer_votes WHERE profile_id = ?1), \
+                    (SELECT COUNT(*) FROM tool_outcomes WHERE profile_id = ?1)",
+        )
+        .bind(profile_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(FeedbackCounts {
+            votes: votes as u64,
+            tool_outcomes: tool_outcomes as u64,
+        })
+    }
+
+    async fn forget_feedback(
+        &self,
+        profile_id: &str,
+    ) -> Result<FeedbackCounts, SessionStorageError> {
+        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+        let votes = sqlx::query("DELETE FROM answer_votes WHERE profile_id = ?")
+            .bind(profile_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?
+            .rows_affected();
+        let tool_outcomes = sqlx::query("DELETE FROM tool_outcomes WHERE profile_id = ?")
+            .bind(profile_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?
+            .rows_affected();
+        tx.commit().await.map_err(storage_error)?;
+        Ok(FeedbackCounts {
+            votes,
+            tool_outcomes,
+        })
     }
 
     async fn get_thinking_for_session(
@@ -1785,65 +1900,191 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn new_messages_default_to_no_feedback() {
-        let (s, _tmp) = make_storage().await;
-        s.create_session("sess-1".to_string()).await.unwrap();
-        s.add_message(
-            "sess-1".to_string(),
-            SessionMessage::new(
-                "m1".to_string(),
-                "sess-1".to_string(),
-                ChatMessage::assistant("Hi"),
-            ),
+    // -- Votes and tool outcomes ---------------------------------------------------------------
+
+    /// Ada and Grace, Ada's conversation `hers` and nobody's `open`, each with one answer.
+    async fn two_members() -> (SqliteSessionStorage, tempfile::TempDir) {
+        let (s, tmp) = make_storage().await;
+        insert_profile(&s, "ada").await;
+        insert_profile(&s, "grace").await;
+        for (session, answer) in [("hers", "a1"), ("open", "a2")] {
+            s.create_session(session.to_string()).await.unwrap();
+            seed_assistant_row(&s, session, answer).await;
+        }
+        s.set_session_identity("hers", &who("ada", IdentificationSource::PairedDevice))
+            .await
+            .unwrap();
+        (s, tmp)
+    }
+
+    fn outcome(call: &str, worked: bool) -> ToolOutcome {
+        ToolOutcome::of(call, "giap-weather__get_current_weather", !worked, None)
+    }
+
+    async fn feedback_rows(s: &SqliteSessionStorage) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM answer_votes), (SELECT COUNT(*) FROM tool_outcomes)",
         )
+        .fetch_one(&s.pool)
         .await
-        .unwrap();
-        let msgs = s.get_messages("sess-1").await.unwrap();
-        assert_eq!(msgs[0].liked, None);
+        .unwrap()
     }
 
     #[tokio::test]
-    async fn feedback_round_trips_like_dislike_and_clear() {
-        let (s, _tmp) = make_storage().await;
-        s.create_session("sess-1".to_string()).await.unwrap();
+    async fn two_members_vote_on_one_answer_and_each_reads_only_their_own() {
+        let (s, _tmp) = two_members().await;
+        s.set_message_feedback("open", "a2", "ada", Some(true))
+            .await
+            .unwrap();
+        assert!(s.votes_by("open", "grace").await.unwrap().is_empty());
+
+        s.set_message_feedback("open", "a2", "grace", Some(false))
+            .await
+            .unwrap();
+        assert!(s.votes_by("open", "ada").await.unwrap()["a2"]);
+        assert!(!s.votes_by("open", "grace").await.unwrap()["a2"]);
+        assert!(s.votes_by("hers", "ada").await.unwrap().is_empty());
+
+        // Changed, not added to; then cleared, and clearing twice is no error.
+        s.set_message_feedback("open", "a2", "ada", Some(false))
+            .await
+            .unwrap();
+        assert_eq!(feedback_rows(&s).await.0, 2);
+        for _ in 0..2 {
+            s.set_message_feedback("open", "a2", "ada", None)
+                .await
+                .unwrap();
+        }
+        assert!(s.votes_by("open", "ada").await.unwrap().is_empty());
+        assert!(!s.votes_by("open", "grace").await.unwrap()["a2"]);
+    }
+
+    /// A question, a reply that was cut, another conversation's answer and no message at all.
+    #[tokio::test]
+    async fn only_a_finished_answer_of_that_conversation_takes_a_vote_or_an_outcome() {
+        let (s, _tmp) = two_members().await;
         s.add_message(
-            "sess-1".to_string(),
+            "hers".to_string(),
             SessionMessage::new(
-                "m1".to_string(),
-                "sess-1".to_string(),
-                ChatMessage::assistant("Hi"),
+                "q1".to_string(),
+                "hers".to_string(),
+                ChatMessage::user("Will it rain?"),
             ),
         )
         .await
         .unwrap();
+        seed_assistant_row(&s, "hers", "cut").await;
+        let note = MessageNote {
+            interrupted: true,
+            ..Default::default()
+        };
+        s.set_message_note("hers", "cut", &note).await.unwrap();
 
-        s.set_message_feedback("sess-1", "m1", Some(true))
-            .await
-            .unwrap();
-        assert_eq!(s.get_messages("sess-1").await.unwrap()[0].liked, Some(true));
+        for id in ["q1", "cut", "a2", "missing"] {
+            for vote in [Some(true), None] {
+                assert!(
+                    matches!(
+                        s.set_message_feedback("hers", id, "ada", vote).await,
+                        Err(SessionStorageError::MessageNotFound(_))
+                    ),
+                    "{id} took {vote:?}"
+                );
+            }
+            let kept = s
+                .add_tool_outcomes("hers", id, &[outcome("c1", true)])
+                .await
+                .unwrap();
+            assert_eq!(kept, 0, "{id}");
+        }
+        assert_eq!(feedback_rows(&s).await, (0, 0));
+    }
 
-        s.set_message_feedback("sess-1", "m1", Some(false))
-            .await
-            .unwrap();
+    #[tokio::test]
+    async fn tool_outcomes_are_kept_once_and_for_the_conversations_member() {
+        let (s, _tmp) = two_members().await;
+        let calls = [outcome("c1", true), outcome("c2", false)];
+        assert_eq!(s.add_tool_outcomes("hers", "a1", &calls).await.unwrap(), 2);
         assert_eq!(
-            s.get_messages("sess-1").await.unwrap()[0].liked,
-            Some(false)
+            s.add_tool_outcomes("hers", "a1", &calls).await.unwrap(),
+            0,
+            "handed over again, nothing is kept twice"
         );
-
-        s.set_message_feedback("sess-1", "m1", None).await.unwrap();
-        assert_eq!(s.get_messages("sess-1").await.unwrap()[0].liked, None);
+        assert_eq!(
+            s.add_tool_outcomes("open", "a2", &calls).await.unwrap(),
+            0,
+            "nobody could find or delete one kept for nobody"
+        );
+        let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+            "SELECT call_id, profile_id, tool, worked FROM tool_outcomes ORDER BY call_id",
+        )
+        .fetch_all(&s.pool)
+        .await
+        .unwrap();
+        let tool = "giap-weather__get_current_weather".to_string();
+        assert_eq!(
+            rows,
+            [
+                ("c1".to_string(), "ada".to_string(), tool.clone(), true),
+                ("c2".to_string(), "ada".to_string(), tool, false),
+            ]
+        );
     }
 
     #[tokio::test]
-    async fn feedback_on_missing_message_errors() {
-        let (s, _tmp) = make_storage().await;
-        s.create_session("sess-1".to_string()).await.unwrap();
-        assert!(matches!(
-            s.set_message_feedback("sess-1", "missing", Some(true))
-                .await,
-            Err(SessionStorageError::MessageNotFound(_))
-        ));
+    async fn forgetting_takes_one_members_feedback_and_leaves_everything_else() {
+        let (s, _tmp) = two_members().await;
+        for member in ["ada", "grace"] {
+            s.set_message_feedback("open", "a2", member, Some(true))
+                .await
+                .unwrap();
+        }
+        s.add_tool_outcomes("hers", "a1", &[outcome("c1", true)])
+            .await
+            .unwrap();
+        let had = FeedbackCounts {
+            votes: 1,
+            tool_outcomes: 1,
+        };
+        assert_eq!(s.feedback_counts("ada").await.unwrap(), had);
+        assert_eq!(s.forget_feedback("ada").await.unwrap(), had);
+        assert_eq!(
+            s.feedback_counts("ada").await.unwrap(),
+            FeedbackCounts::default()
+        );
+        assert_eq!(s.feedback_counts("grace").await.unwrap().votes, 1);
+        for session in ["hers", "open"] {
+            assert_eq!(s.get_messages(session).await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn feedback_goes_with_its_message_its_conversation_and_its_member() {
+        for gone in ["message", "conversation", "member"] {
+            let (s, _tmp) = two_members().await;
+            s.set_message_feedback("hers", "a1", "ada", Some(true))
+                .await
+                .unwrap();
+            s.add_tool_outcomes("hers", "a1", &[outcome("c1", true)])
+                .await
+                .unwrap();
+            assert_eq!(feedback_rows(&s).await, (1, 1));
+            match gone {
+                "message" => {
+                    s.delete_messages_from("hers", "a1").await.unwrap();
+                }
+                "conversation" => s.delete_session("hers").await.unwrap(),
+                _ => {
+                    // The conversation is let go first, as removing a member does.
+                    for sql in [
+                        "UPDATE sessions SET profile_id = NULL",
+                        "DELETE FROM profiles WHERE id = 'ada'",
+                    ] {
+                        sqlx::query(sql).execute(&s.pool).await.unwrap();
+                    }
+                }
+            }
+            assert_eq!(feedback_rows(&s).await, (0, 0), "{gone}");
+        }
     }
 
     #[tokio::test]
@@ -3762,6 +4003,11 @@ mod tests {
     /// Migration 0121 is a no-op on the empty database `make_storage` builds, so the test lays
     /// down what a Pond had before it and runs the migration's own text over that.
     async fn fold_household_thread(s: &SqliteSessionStorage) {
+        // 0128 took this column away, and 0121 copies it.
+        sqlx::query("ALTER TABLE session_messages ADD COLUMN liked INTEGER")
+            .execute(&s.pool)
+            .await
+            .unwrap();
         sqlx::raw_sql(include_str!(
             "../migrations/system/0121_one_goose_thread.sql"
         ))

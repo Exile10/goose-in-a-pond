@@ -169,6 +169,9 @@ pub enum AgentStreamEvent {
         /// What a tool asked to set something for later really did, from its outcome marker.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<Receipt>,
+        /// The call failed. `content` then says so in words, which no reader should have to parse.
+        #[serde(default)]
+        failed: bool,
     },
     Text {
         content: String,
@@ -540,6 +543,19 @@ mod ndjson_golden_tests {
             ev.to_ndjson().unwrap(),
             r#"{"event":"tool_call","tool":"giap__get_weather","id":"call-1"}"#
         );
+    }
+
+    /// An event from before `failed` existed is a call that did not fail.
+    #[test]
+    fn a_tool_result_without_failed_reads_back_as_one_that_worked() {
+        let event: AgentStreamEvent = serde_json::from_str(
+            r#"{"type":"tool_result","id":"c1","tool":"giap-weather__get","content":"dry"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            event,
+            AgentStreamEvent::ToolResult { failed: false, .. }
+        ));
     }
 
     #[test]
