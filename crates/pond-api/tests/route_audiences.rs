@@ -187,8 +187,8 @@ async fn a_guests_phone_at_home_does_not_move_the_household() {
         settings.weather_location_name
     };
     let before = place().await;
-    let fix = json!({"latitude": -1.193, "longitude": 36.744, "accuracy_m": 14.0,
-                     "name": "Ndenderu", "replace": true});
+    let fix = json!({"latitude": -0.717, "longitude": 36.431, "accuracy_m": 14.0,
+                     "name": "Naivasha", "replace": true});
     for (token, moved) in [(ADA, false), (TABLET, false), (LIZ, true)] {
         let mut request = Request::put("/api/v1/location/device")
             .header("Authorization", format!("Bearer {token}"))
@@ -200,7 +200,7 @@ async fn a_guests_phone_at_home_does_not_move_the_household() {
         let (status, answer) = answered(&home, request).await;
         if moved {
             assert_eq!(status, StatusCode::OK, "{token}: {answer}");
-            assert_eq!(place().await, "Ndenderu");
+            assert_eq!(place().await, "Naivasha");
         } else {
             assert_eq!(status, StatusCode::FORBIDDEN, "{token}: {answer}");
             assert_eq!(answer["owners"], json!(["Jerry"]), "{answer}");
