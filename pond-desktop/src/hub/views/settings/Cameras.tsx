@@ -43,7 +43,7 @@ function deviceHue(id: string): number {
 }
 
 // ─── Relative time helper ──────────────────────────────────────
-function relativeTime(iso: string | undefined): string {
+function relativeTime(iso: string | null | undefined): string {
   if (!iso) return "unknown";
   const diffMs = Date.now() - new Date(iso).getTime();
   const diffMins = Math.floor(diffMs / 60_000);

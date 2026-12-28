@@ -153,13 +153,20 @@ async fn sync_device(
                 capabilities: device.capabilities.clone(),
                 room_id: None,
             };
-            match registry.register(request).await {
+            // Met while unreachable, it has not been seen yet: its first contact is still to come.
+            let registered = if device.is_online {
+                registry.register(request).await
+            } else {
+                registry.register_unseen(request).await
+            };
+            match registered {
                 Ok(_) => {
                     tracing::info!(
                         target: "giap::trace",
                         kind = "matter_node_added",
                         device = %device.id,
                         device_type = %device.device_type,
+                        online = device.is_online,
                         "matter: device registered"
                     );
                     notifier

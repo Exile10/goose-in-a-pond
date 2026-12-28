@@ -379,7 +379,9 @@ export interface Device {
   /** The room this device is placed in; `null`/absent shows under "Unassigned". */
   room_id?: string | null;
   is_online: boolean;
-  last_seen?: string;
+  /** When it was last heard from; `null` when it never was since it was added. */
+  last_seen?: string | null;
+  registered_at?: string;
   /** `set_device_state` verbs it accepts (`power`, `brightness`, …); a contact sensor has none. */
   capabilities?: string[];
   /** The address the server knows, when it knows one. */

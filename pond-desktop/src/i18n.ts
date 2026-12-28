@@ -194,6 +194,8 @@ void i18n.use(initReactI18next).init({
     listLine: 'Your profile and home',
   }, devices: {
     open: 'Open', notOpen: 'Not open',
+    lastSeen: 'Last seen {{when}}', lastOpen: 'Last open {{when}}', justNow: 'just now',
+    neverSeen: 'Never seen since {{date}}',
   } } } },
 });
 export default i18n;

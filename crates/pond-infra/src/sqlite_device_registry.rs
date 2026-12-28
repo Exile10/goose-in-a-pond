@@ -1,20 +1,34 @@
 //! SQLite-backed implementation of `DeviceRegistry` over the `devices` table.
 //!
 //! Timestamps are written as RFC 3339 and read leniently: older rows hold naive UTC.
-//! Online means `last_seen` within the threshold; the stored `is_online` column is never read,
-//! so every device source must refresh `last_seen` periodically, not only on events.
+//! Online means heard from within the threshold and not marked offline since (`is_online`), so
+//! every device source must refresh `last_seen` periodically, not only on events.
+//!
+//! A phone's app sends its heartbeat only while it is open, so its last contact is also read from
+//! the use of its session token, as phone retirement does. Other clients keep their row's time: the
+//! retirement of old dashboards goes by when each was last open.
 
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use pond_core::user_data::ports::device_registry::{
-    Device, DeviceRegistry, RegisterDeviceRequest, UpdateDeviceRequest,
+    Device, DeviceRegistry, RegisterDeviceRequest, UpdateDeviceRequest, PHONE_DEVICE_TYPE,
 };
 use serde_json;
 use sqlx::{Pool, Sqlite};
 use uuid::Uuid;
 
+/// Well above how rarely a source reports: a phone's token use is recorded at each request, and the
+/// app and the Matter bridge send a heartbeat every one to two minutes.
 const ONLINE_THRESHOLD_SECS: i64 = 300;
+
+/// Reads [`DeviceRow`]s; its one parameter is [`PHONE_DEVICE_TYPE`].
+const SELECT_DEVICES: &str =
+    "SELECT d.id, d.name, d.hostname, d.device_type, d.ip_address, d.capabilities, d.created_at, \
+     d.last_seen, d.is_online, d.room_id, \
+     (SELECT MAX(t.last_seen_at) FROM session_tokens t \
+      WHERE d.device_type = ? AND t.device_id = d.id AND t.revoked_at IS NULL) AS token_seen \
+     FROM devices d";
 
 pub struct SqliteDeviceRegistry {
     pool: Pool<Sqlite>,
@@ -23,6 +37,45 @@ pub struct SqliteDeviceRegistry {
 impl SqliteDeviceRegistry {
     pub fn new(pool: Pool<Sqlite>) -> Self {
         Self { pool }
+    }
+
+    /// Writes a new row, seen now or never.
+    async fn insert(&self, request: RegisterDeviceRequest, seen: bool) -> Result<Device> {
+        let id = request.id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let caps_json = serde_json::to_string(&request.capabilities)?;
+        let now_str = Utc::now().to_rfc3339();
+        let last_seen = seen.then(|| now_str.clone());
+
+        sqlx::query(
+            "INSERT INTO devices (id, name, hostname, device_type, ip_address, capabilities, \
+             is_online, created_at, updated_at, last_seen, room_id) \
+             VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&request.name)
+        .bind(&request.hostname)
+        .bind(&request.device_type)
+        .bind(&caps_json)
+        .bind(seen)
+        .bind(&now_str)
+        .bind(&now_str)
+        .bind(&last_seen)
+        .bind(&request.room_id)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(Device {
+            id,
+            name: request.name,
+            device_type: request.device_type,
+            hostname: request.hostname,
+            ip_address: None,
+            capabilities: request.capabilities,
+            registered_at: now_str,
+            last_seen,
+            is_online: seen,
+            room_id: request.room_id,
+        })
     }
 }
 
@@ -39,6 +92,9 @@ struct DeviceRow {
     created_at: String,
     last_seen: Option<String>,
     room_id: Option<String>,
+    is_online: bool,
+    /// When a phone last used a live session token; never set for another kind of device.
+    token_seen: Option<String>,
 }
 
 /// Parses RFC 3339 or legacy naive UTC; an unparseable `last_seen` would pin a device offline.
@@ -60,13 +116,13 @@ fn as_instant(value: &str) -> String {
 fn row_to_device(row: DeviceRow) -> Device {
     let capabilities: Vec<String> = serde_json::from_str(&row.capabilities).unwrap_or_default();
 
+    // The later of the two, compared as times: old rows hold another text format.
+    let stored = row.last_seen.as_deref().and_then(parse_stored);
+    let contact = row.token_seen.as_deref().and_then(parse_stored);
+    let seen = stored.max(contact);
     // An absent or corrupt timestamp reads as offline.
-    let is_online = row
-        .last_seen
-        .as_deref()
-        .and_then(parse_stored)
-        .map(|last| Utc::now() - last < Duration::seconds(ONLINE_THRESHOLD_SECS))
-        .unwrap_or(false);
+    let is_online = row.is_online
+        && seen.is_some_and(|last| Utc::now() - last < Duration::seconds(ONLINE_THRESHOLD_SECS));
 
     Device {
         id: row.id,
@@ -76,7 +132,8 @@ fn row_to_device(row: DeviceRow) -> Device {
         ip_address: row.ip_address,
         capabilities,
         registered_at: as_instant(&row.created_at),
-        last_seen: row.last_seen.as_deref().map(as_instant),
+        // An unreadable time is passed on as it is stored.
+        last_seen: seen.map(|at| at.to_rfc3339()).or(row.last_seen),
         is_online,
         room_id: row.room_id,
     }
@@ -85,62 +142,29 @@ fn row_to_device(row: DeviceRow) -> Device {
 #[async_trait]
 impl DeviceRegistry for SqliteDeviceRegistry {
     async fn register(&self, request: RegisterDeviceRequest) -> Result<Device> {
-        let id = request
-            .id
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let caps_json = serde_json::to_string(&request.capabilities)?;
-        let now_str = Utc::now().to_rfc3339();
+        self.insert(request, true).await
+    }
 
-        sqlx::query(
-            "INSERT INTO devices (id, name, hostname, device_type, ip_address, capabilities, \
-             is_online, created_at, updated_at, last_seen, room_id) \
-             VALUES (?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?)",
-        )
-        .bind(&id)
-        .bind(&request.name)
-        .bind(&request.hostname)
-        .bind(&request.device_type)
-        .bind(&caps_json)
-        .bind(&now_str)
-        .bind(&now_str)
-        .bind(&now_str)
-        .bind(&request.room_id)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(Device {
-            id,
-            name: request.name,
-            device_type: request.device_type,
-            hostname: request.hostname,
-            ip_address: None,
-            capabilities: request.capabilities,
-            registered_at: now_str.clone(),
-            last_seen: Some(now_str),
-            is_online: true,
-            room_id: request.room_id,
-        })
+    async fn register_unseen(&self, request: RegisterDeviceRequest) -> Result<Device> {
+        self.insert(request, false).await
     }
 
     async fn list_devices(&self) -> Result<Vec<Device>> {
-        let rows: Vec<DeviceRow> = sqlx::query_as(
-            "SELECT id, name, hostname, device_type, ip_address, capabilities, created_at, last_seen, room_id \
-             FROM devices ORDER BY created_at ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let sql = format!("{SELECT_DEVICES} ORDER BY d.created_at ASC");
+        let rows: Vec<DeviceRow> = sqlx::query_as(&sql)
+            .bind(PHONE_DEVICE_TYPE)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows.into_iter().map(row_to_device).collect())
     }
 
     async fn get_device(&self, device_id: &str) -> Result<Option<Device>> {
-        let row: Option<DeviceRow> = sqlx::query_as(
-            "SELECT id, name, hostname, device_type, ip_address, capabilities, created_at, last_seen, room_id \
-             FROM devices WHERE id = ?",
-        )
-        .bind(device_id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let sql = format!("{SELECT_DEVICES} WHERE d.id = ?");
+        let row: Option<DeviceRow> = sqlx::query_as(&sql)
+            .bind(PHONE_DEVICE_TYPE)
+            .bind(device_id)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row.map(row_to_device))
     }
 
@@ -175,11 +199,9 @@ impl DeviceRegistry for SqliteDeviceRegistry {
     }
 
     async fn set_offline(&self, device_id: &str) -> Result<()> {
-        // Online derives from `last_seen`, so going offline backdates it past the threshold.
-        let stale = (Utc::now() - Duration::seconds(ONLINE_THRESHOLD_SECS + 60)).to_rfc3339();
-        sqlx::query("UPDATE devices SET last_seen = ?, is_online = 0, updated_at = ? WHERE id = ?")
-            .bind(&stale)
-            .bind(&stale)
+        // Only the flag: `last_seen` stays when the device was really heard from.
+        sqlx::query("UPDATE devices SET is_online = 0, updated_at = ? WHERE id = ?")
+            .bind(Utc::now().to_rfc3339())
             .bind(device_id)
             .execute(&self.pool)
             .await?;
@@ -389,6 +411,133 @@ mod tests {
 
         reg.heartbeat(&dev.id).await.unwrap();
         assert!(reg.get_device(&dev.id).await.unwrap().unwrap().is_online);
+    }
+
+    fn at(value: &str) -> chrono::DateTime<Utc> {
+        parse_stored(value).expect("a time")
+    }
+
+    async fn row_last_seen(pool: &Pool<Sqlite>, id: &str, value: Option<&str>) {
+        sqlx::query("UPDATE devices SET last_seen = ? WHERE id = ?")
+            .bind(value)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// A session of `device`'s whose token was last used `minutes_ago`.
+    async fn token_used(pool: &Pool<Sqlite>, device: &str, minutes_ago: i64, revoked: bool) {
+        let used = (Utc::now() - Duration::minutes(minutes_ago)).to_rfc3339();
+        let token = format!("{device}-{minutes_ago}");
+        sqlx::query(
+            "INSERT INTO session_tokens (token_hash, refresh_hash, device_id, client_id, \
+             client_type, created_at, expires_at, refresh_expires_at, last_seen_at, revoked_at) \
+             VALUES (?, ?, ?, ?, 'gotg', '', '', '', ?, ?)",
+        )
+        .bind(&token)
+        .bind(format!("refresh-{token}"))
+        .bind(device)
+        .bind(device)
+        .bind(&used)
+        .bind(revoked.then_some(&used))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn minutes_since_seen(reg: &SqliteDeviceRegistry, id: &str) -> i64 {
+        let device = reg.get_device(id).await.unwrap().unwrap();
+        (Utc::now() - at(&device.last_seen.expect("a last seen time"))).num_minutes()
+    }
+
+    #[tokio::test]
+    async fn marking_a_device_offline_keeps_when_it_was_last_seen() {
+        let (reg, _pool, _tmp) = make_registry().await;
+        let dev = reg.register(req("Phone")).await.unwrap();
+        reg.heartbeat(&dev.id).await.unwrap();
+        let before = reg.get_device(&dev.id).await.unwrap().unwrap();
+
+        reg.set_offline(&dev.id).await.unwrap();
+        let after = reg.get_device(&dev.id).await.unwrap().unwrap();
+        assert!(!after.is_online);
+        assert_eq!(after.last_seen, before.last_seen);
+    }
+
+    #[tokio::test]
+    async fn a_phones_last_contact_counts_when_its_app_was_closed() {
+        let (reg, pool, _tmp) = make_registry().await;
+        let phone = reg.register(req("Phone")).await.unwrap().id;
+        let hours_ago = (Utc::now() - Duration::hours(3)).to_rfc3339();
+        row_last_seen(&pool, &phone, Some(&hours_ago)).await;
+        assert_eq!(minutes_since_seen(&reg, &phone).await, 180, "no token yet");
+
+        token_used(&pool, &phone, 1, true).await;
+        assert_eq!(minutes_since_seen(&reg, &phone).await, 180, "signed out");
+
+        token_used(&pool, &phone, 10, false).await;
+        assert_eq!(minutes_since_seen(&reg, &phone).await, 10);
+        assert!(!reg.list_devices().await.unwrap()[0].is_online);
+
+        token_used(&pool, &phone, 2, false).await;
+        assert!(reg.list_devices().await.unwrap()[0].is_online);
+
+        // Marked offline, it stays so until its app is opened again.
+        reg.set_offline(&phone).await.unwrap();
+        assert!(!reg.list_devices().await.unwrap()[0].is_online);
+        assert_eq!(minutes_since_seen(&reg, &phone).await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_old_rows_time_is_compared_as_a_time_and_not_as_text() {
+        let (reg, pool, _tmp) = make_registry().await;
+        let phone = reg.register(req("Phone")).await.unwrap().id;
+        // As text the space sorts before the token's "T", so the older time would win.
+        let naive = |minutes: i64| {
+            (Utc::now() - Duration::minutes(minutes))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        };
+        token_used(&pool, &phone, 30, false).await;
+        row_last_seen(&pool, &phone, Some(&naive(20))).await;
+        assert_eq!(minutes_since_seen(&reg, &phone).await, 20);
+        row_last_seen(&pool, &phone, Some(&naive(40))).await;
+        assert_eq!(minutes_since_seen(&reg, &phone).await, 30);
+    }
+
+    #[tokio::test]
+    async fn a_dashboard_keeps_its_rows_time() {
+        let (reg, pool, _tmp) = make_registry().await;
+        let dashboard = RegisterDeviceRequest {
+            device_type: "desktop".to_string(),
+            ..req("Dashboard")
+        };
+        let id = reg.register(dashboard).await.unwrap().id;
+        let hours_ago = (Utc::now() - Duration::hours(3)).to_rfc3339();
+        row_last_seen(&pool, &id, Some(&hours_ago)).await;
+        token_used(&pool, &id, 1, false).await;
+        assert_eq!(minutes_since_seen(&reg, &id).await, 180);
+        assert!(!reg.get_device(&id).await.unwrap().unwrap().is_online);
+    }
+
+    #[tokio::test]
+    async fn a_device_registered_unseen_is_offline_until_its_first_heartbeat() {
+        let (reg, _pool, _tmp) = make_registry().await;
+        let lock = RegisterDeviceRequest {
+            device_type: "lock".to_string(),
+            ..req("Front door")
+        };
+        let returned = reg.register_unseen(lock).await.unwrap();
+        let stored = reg.get_device(&returned.id).await.unwrap().unwrap();
+        for device in [&returned, &stored] {
+            assert_eq!(device.last_seen, None);
+            assert!(!device.is_online);
+        }
+        assert_eq!(stored.registered_at, returned.registered_at);
+
+        reg.heartbeat(&returned.id).await.unwrap();
+        let heard = reg.get_device(&returned.id).await.unwrap().unwrap();
+        assert!(heard.is_online && heard.last_seen.is_some());
     }
 
     #[tokio::test]

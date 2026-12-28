@@ -69,6 +69,11 @@ const livingRoom: Room = {
   guest_accessible: false,
 };
 
+/** The local time as the screen writes it. */
+function exactly(iso: string): string {
+  return new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
 /** `get_device_state`'s answer, in the shape `state_line` writes it. */
 function stateSaying(deviceId: string, power: "on" | "off") {
   return { tool: "get_device_state", success: true, content: `${deviceId} is:\n    power: ${power}` };
@@ -332,7 +337,27 @@ describe("Devices section — Configure modal", () => {
 
     await waitFor(() => expect(screen.getByText("Living Room Light")).toBeTruthy());
     expect(screen.getByText("now")).toBeTruthy();
-    expect(screen.getByText("3h ago")).toBeTruthy();
+    const seen = screen.getByText("Last seen 3h ago");
+    expect(seen.getAttribute("title")).toBe(exactly(quiet));
+
+    fireEvent.click(within(seen.closest(".device-card") as HTMLElement).getByText("Configure"));
+    expect(await screen.findByText(`offline · Last seen 3h ago (${exactly(quiet)})`)).toBeTruthy();
+  });
+
+  it("says a device was never seen only when the pond says so, and nothing when it does not know", async () => {
+    const added = "2026-12-01T12:00:00Z";
+    const lock = { ...matterLock, is_online: false, registered_at: added };
+    mocked(api.listDevices).mockResolvedValue([
+      { ...lock, last_seen: null },
+      { ...lock, id: "matter-10", name: "Side Door" },
+    ]);
+
+    renderDevices();
+
+    const date = new Date(added).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+    expect(await screen.findByText(`Never seen since ${date}`)).toBeTruthy();
+    const side = screen.getByText("Side Door").closest(".device-card") as HTMLElement;
+    expect(Array.from(side.querySelectorAll(".device-card__chip"), (c) => c.textContent)).toEqual(["offline", "lock"]);
   });
 });
 
@@ -350,6 +375,7 @@ describe("Devices section — the dashboard and the desktop app", () => {
     const notOpen = await screen.findByText("Not open");
     expect(notOpen.className).toBe("device-card__chip");
     expect(screen.getByText("Open").className).toBe("device-card__chip");
+    expect(screen.getByText("Last open 1h ago")).toBeTruthy();
     // Only the phone reads as offline; neither client does.
     expect(screen.getAllByText("offline")).toHaveLength(1);
     expect(screen.queryByText("online")).toBeNull();

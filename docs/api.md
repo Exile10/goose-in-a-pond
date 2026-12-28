@@ -395,12 +395,12 @@ coordinates (`kind=location_from_phone`, `kind=weather_place`).
 | POST | /notifications/{id}/opened | token | paired device | Record that the person opened one of the caller's notifications |
 | GET | /notifications/history | token | paired device, a guest gets their own only | The household notices the caller may read, with its read state |
 | POST | /notifications/history/read | token | paired device | Mark history notices read for the caller |
-| GET | /devices | token +onb | | All registered devices |
+| GET | /devices | token +onb | a guest gets no phones or dashboards but their own | Registered devices |
 | POST | /devices | token +onb | not a guest | Register a device |
 | PUT | /devices/{id} | token +onb | own row or cred; not a guest, for a shared row | Rename, set hostname or room |
 | DELETE | /devices/{id} | token +onb | | Unregister; revokes remote access first |
-| POST | /devices/{id}/heartbeat | token +onb | | Refresh `last_seen` |
-| POST | /devices/{id}/offline | token +onb | | Mark a device off |
+| POST | /devices/{id}/heartbeat | token +onb | not a guest, for another's phone or dashboard | Refresh `last_seen` |
+| POST | /devices/{id}/offline | token +onb | not a guest, for another's phone or dashboard | Mark a device off; keeps `last_seen` |
 | GET | /devices/events | token | | Device state changes (SSE) |
 | POST | /devices/commission | token +onb | not a guest | Commission a Matter device |
 | GET | /matter/status | token +onb | | The Matter controller's state |
@@ -1350,15 +1350,27 @@ over a session a stronger one bound.
 ## Devices, Matter and notifications
 
 A device is `Device {id, name, device_type, hostname, ip_address, capabilities, registered_at, last_seen, is_online, room}`.
-`is_online` is derived when read, from `last_seen` within 300 s, so a client that registered
-itself must keep calling the heartbeat.
+`is_online` is derived when read: `last_seen` within 300 s, and not marked offline since. So a client
+that registered itself must keep calling the heartbeat.
+
+`last_seen` is when the Pond last heard from the device, RFC 3339, or null for one it never has, such
+as a Matter device first met while unreachable; `registered_at` is when it was added. For a phone it is
+the later of its heartbeat and the last use of its session token, so contact in the background counts.
+A dashboard's is its heartbeat's alone. `POST /devices/{id}/offline` leaves `last_seen` as it was.
+
+A guest, or a device linked to nobody in a home of several, is shown the home's devices and its own row
+in `GET /devices` and `GET /rooms/{id}/devices`; other phones and dashboards are left out, since their
+times tell when their owners are about. It may not report on them either: `/heartbeat` and `/offline`
+answer `403 device_not_yours` for such a row. A caller the pond cannot place gets a `503`, except for
+its own heartbeat, which looks nothing up.
 
 | Route | Request | Response |
 |---|---|---|
 | `GET /devices/self` | | `{device_id, profile: {id, display_name} \| null, role}`; `role` is what the permission checks go by: `owner`, `member`, `guest`, `developer`, or `null` for a device linked to nobody in a household of several (alone in one, it is the `owner`); `404` when the request did not come from a paired device, `503` when attribution could not be read |
 | `POST /devices/{id}/push-token` | `{token, platform: "fcm" \| "apns" \| "expo"}` | `{ok}` |
 | `DELETE /devices/{id}/push-token` | | `{ok}` |
-| `GET /devices` | | `{devices: [...]}` |
+| `GET /devices` | | `{devices: [...]}`, those the caller may be told of |
+| `GET /rooms/{id}/devices` | | `{devices: [...]}`, the same for one room; `404 room_not_found` |
 | `POST /devices` | `RegisterDeviceRequest {id?, name, device_type, hostname?, capabilities, room?}` | `201` with the device |
 | `PUT /devices/{id}` | `{name?, hostname?, room?}`; left out keeps, `null` clears | the device; `400 name_required`, `403 device_not_yours` for another phone's row, `403` naming the owner for a shared row and a guest, `404 device_not_found` |
 | `DELETE /devices/{id}` | | `204`; `409` with `hub_id` for an endpoint bridged by a Matter hub; `502` if the device could not leave the Matter fabric; `503 revocation_unavailable` |
@@ -1707,8 +1719,8 @@ Both run the tool as the caller its paired device proves, as a chat turn would: 
 as that member, an invited guest's phone as that guest, and a device that belongs to nobody, in a
 household of more than one, as an unidentified guest. `set_device_state` then holds a guest to the
 rooms open to guests or the devices they were given, and `list_registered_devices` and every reply
-name no others. A command for a device that does not exist answers `success: false`, as a refused
-one does.
+name no others; the list also leaves out phones and dashboards for a guest. A command for a device
+that does not exist answers `success: false`, as a refused one does.
 | `GET /mcp/resources` | `?uri=` | `{contents: [{uri, text, ...}]}` |
 | `GET /agent/extras` | | `[PromptExtra {key, instruction, active, sort_order}]`; `instruction` is `""`, which no stored extra is, for a guest or an unlinked phone |
 | `POST /agent/extras` | `UpsertExtraRequest {key, instruction, active? (true), sort_order? (0)}` | `{key, status: "ok"}` |

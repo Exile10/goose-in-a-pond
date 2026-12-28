@@ -6195,15 +6195,42 @@ fn device_json(device: &pond_core::user_data::ports::device_registry::Device) ->
     })
 }
 
-async fn list_devices(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+/// Whether `row` is another paired client's own: whether it is online, and when it last was, tells
+/// when its owner is about.
+fn is_anothers_client(
+    row: &pond_core::user_data::ports::device_registry::Device,
+    caller: &crate::member_access::Caller,
+) -> bool {
+    pond_core::user_data::services::device_edit::is_paired_client(&row.device_type)
+        && caller.device() != Some(row.id.as_str())
+}
+
+/// Every registered device the caller may be told of: all of them for a member, and for a visitor
+/// the home's devices and their own row, without the household's phones and dashboards.
+async fn devices_shown_to(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+) -> Result<Vec<pond_core::user_data::ports::device_registry::Device>, (StatusCode, Json<Value>)> {
+    let visitor = crate::member_access::is_a_visitor(state, caller).await?;
     let devices = state.device_registry.list_devices().await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
         )
     })?;
+    let (withheld, shown): (Vec<_>, Vec<_>) = devices
+        .into_iter()
+        .partition(|row| visitor && is_anothers_client(row, caller));
+    crate::member_access::log_withheld(caller, "paired devices", withheld.len());
+    Ok(shown)
+}
+
+/// `GET /api/v1/devices` -- the registered devices the caller may be told of (`devices_shown_to`).
+async fn list_devices(
+    State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let devices = devices_shown_to(&state, &caller).await?;
     let list: Vec<Value> = devices.iter().map(device_json).collect();
     Ok(Json(json!({ "devices": list })))
 }
@@ -6657,10 +6684,44 @@ async fn device_self(
     }
 }
 
+/// Refuses a visitor who says another paired client is, or is not, here. The caller's own row is let
+/// through before anything is looked up, so a phone's heartbeat never waits on its member's role.
+async fn require_presence_is_callers_to_report(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+    id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if caller.device() == Some(id) || !crate::member_access::is_a_visitor(state, caller).await? {
+        return Ok(());
+    }
+    let row = state.device_registry.get_device(id).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+    })?;
+    if !row.is_some_and(|row| is_anothers_client(&row, caller)) {
+        return Ok(());
+    }
+    tracing::warn!(
+        kind = "device_presence_denied",
+        device = %id,
+        caller = caller.device().unwrap_or("none"),
+        "refused a visitor who reported on another's phone or dashboard"
+    );
+    Err((
+        StatusCode::FORBIDDEN,
+        Json(json!({"error": "device_not_yours"})),
+    ))
+}
+
+/// `POST /api/v1/devices/{id}/heartbeat` -- the device is here now.
 async fn device_heartbeat(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    caller: crate::member_access::Caller,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_presence_is_callers_to_report(&state, &caller, &id).await?;
     state.device_registry.heartbeat(&id).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -6674,7 +6735,9 @@ async fn device_heartbeat(
 async fn device_offline(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    caller: crate::member_access::Caller,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_presence_is_callers_to_report(&state, &caller, &id).await?;
     state.device_registry.set_offline(&id).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -6901,10 +6964,11 @@ async fn get_room(
 }
 
 /// `GET /api/v1/rooms/{id}/devices` — the devices placed in this room, so a client doesn't have
-/// to fetch every device and filter client-side.
+/// to fetch every device and filter client-side. A visitor gets no household phone or dashboard.
 async fn get_room_devices(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    caller: crate::member_access::Caller,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     state
         .room_registry
@@ -6922,12 +6986,7 @@ async fn get_room_devices(
                 Json(json!({"error": "room_not_found"})),
             )
         })?;
-    let devices = state.device_registry.list_devices().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-    })?;
+    let devices = devices_shown_to(&state, &caller).await?;
     let list: Vec<Value> = devices
         .iter()
         .filter(|d| d.room_id.as_deref() == Some(id.as_str()))

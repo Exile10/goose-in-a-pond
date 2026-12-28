@@ -2,6 +2,7 @@ import { Monitor, Wifi, WifiOff, Router, Loader } from "lucide-react";
 import { Chip } from "@heroui/react";
 import { registerMcpCard, type McpCardProps } from "../registry";
 import { isOpenWhenUsed, openStateLabel } from "../../sections/clientPresence";
+import { lastHeard } from "../../sections/timeSince";
 
 interface Device {
   name: string;
@@ -9,6 +10,9 @@ interface Device {
   device_type?: string;
   room?: string;
   ip?: string;
+  /** Both absent from a card kept from before the pond sent them. */
+  last_seen?: string | null;
+  registered_at?: string;
 }
 
 function deviceTypeIcon(type?: string) {
@@ -66,7 +70,9 @@ export function DeviceCard({ data, variant }: McpCardProps) {
       </div>
 
       <div className="ui-device__list">
-        {visible.map((d, i) => (
+        {visible.map((d, i) => {
+          const heard = lastHeard(d);
+          return (
           <div key={i} className="ui-device__item">
             <span
               className={`ui-device__dot ${d.is_online ? "ui-device__dot--online" : "ui-device__dot--offline"}`}
@@ -78,6 +84,11 @@ export function DeviceCard({ data, variant }: McpCardProps) {
             <div className="ui-device__body">
               <span className="ui-device__name">{d.name}</span>
               {d.room && <span className="ui-device__room">{d.room}</span>}
+              {heard && (
+                <span title={heard.exact} style={{ display: "block", fontSize: 12, color: "#5F5F5F" }}>
+                  {heard.words}
+                </span>
+              )}
             </div>
             <div className="ui-device__right">
               {d.device_type && (
@@ -91,7 +102,8 @@ export function DeviceCard({ data, variant }: McpCardProps) {
               )}
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );
