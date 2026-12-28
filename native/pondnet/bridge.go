@@ -31,6 +31,15 @@ type MachineOf func(ctx context.Context, remoteAddr string) (string, error)
 
 type machineKey struct{}
 
+// bridgeIdleTimeout outlasts the 5 minutes Android's HTTP client keeps an idle connection. The
+// phone must be the side that closes first: it does not test a pooled connection before a GET,
+// so one the Pond had already closed fails a request while the Pond is healthy.
+const bridgeIdleTimeout = 6 * time.Minute
+
+func bridgeServer(handler http.Handler) *http.Server {
+	return &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: bridgeIdleTimeout, MaxHeaderBytes: 32768}
+}
+
 // LoadCertificate reads the existing Pond identity without creating or changing
 // a key. Reloading on each handshake preserves Rust's certificate-renewal policy.
 func LoadCertificate(path string) (*tls.Certificate, error) {
@@ -123,7 +132,7 @@ func ServePond(n *Node, port int, socket, identity string) (*http.Server, <-chan
 	}
 	config := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"},
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return LoadCertificate(identity) }}
-	server := &http.Server{Handler: BridgeHandler(socket, n.MachineOf), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768}
+	server := bridgeServer(BridgeHandler(socket, n.MachineOf))
 	finished := make(chan error, 1)
 	go func() {
 		finished <- server.Serve(tls.NewListener(netutil.LimitListener(listener, MaxConnections), config))

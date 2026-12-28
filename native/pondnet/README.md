@@ -33,7 +33,8 @@ connection after a 407, and refuses Tailscale's service addresses (`100.100.100.
 On the Pond, `ServePond` listens on the tailnet at the companion port with the Pond's
 tailnet certificate (re-read on every handshake) and `BridgeHandler` forwards to the
 Pond's private Unix socket. It forwards only `/api/v1/` paths in origin form, caps its
-listener at 64 sockets, closes idle connections after 60 s, and answers
+listener at 64 sockets, closes idle connections after 6 minutes (longer than the 5 a phone
+keeps one, so a phone never sends a request on a connection the Pond has closed), and answers
 `502 {"error":"embedded_bridge_unavailable"}` when the Pond sends no response headers
 within 30 s. Only this boundary supplies the real embedded peer address; public
 listeners ignore client-supplied forwarding identity, and LAN-only pairing, session

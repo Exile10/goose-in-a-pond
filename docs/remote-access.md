@@ -369,7 +369,13 @@ both again on arrival.
 | `embedded networking state changed` (INFO) | every state change, as before |
 | `kind=remote_access_not_running` (WARN) | once per outage, after 120 s short of `Running`, with `state`, `down_secs`, `reason` (the `health` lines) and `clock_synchronized` (`yes`, `no` or `unknown`) |
 | `kind=remote_access_running_again` (INFO) | when a reported outage ends, with `down_secs` |
+| `kind=remote_access_helper_exited` (ERROR) | the helper exited by itself, with `lasted_secs` |
+| `kind=remote_access_helper_restart_waiting`, `remote_access_helper_restarted`, `remote_access_helper_restart_dropped` (INFO), `remote_access_helper_restart_failed` (WARN) | each try at starting it again, with `attempt` |
 | `kind=network_helper_output` (WARN) | each line the helper writes to stderr, redacted and bounded, at most 20 a minute; past that one `network_helper_output_limited` line, and the next line logged carries the `dropped` count |
+
+A helper that exits by itself is started again (`embedded_network/restart.rs`) after 1 s, doubling
+to 60 s while it keeps exiting; one that ran for more than a minute starts the count over.
+Switching remote access off, or stopping the Pond, ends the tries.
 
 `Stopped` is never an outage. A helper restart continues the outage it interrupted. Outages
 are measured on the monotonic clock, so the hours-long wall-clock jump of a board with no

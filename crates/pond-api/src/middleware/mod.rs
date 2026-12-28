@@ -1,6 +1,7 @@
 //! Authentication, rate limiting, onboarding, and debug-logging middleware.
 
 pub mod onboarding_guard;
+pub mod slow_requests;
 
 use axum::{
     extract::{Request, State},
@@ -23,6 +24,8 @@ pub enum AuthError {
     MissingToken,
     InvalidFormat,
     InvalidToken,
+    /// The Pond could not check the token, so it is neither good nor bad; retrying may work.
+    TokenUnverifiable,
     /// Carries how long the client should wait, for `Retry-After`.
     RateLimitExceeded {
         retry_after_secs: u64,
@@ -46,6 +49,10 @@ impl IntoResponse for AuthError {
                 "Invalid Authorization header format. Use: Authorization: Bearer <token>",
             ),
             AuthError::InvalidToken => (StatusCode::UNAUTHORIZED, "Invalid or expired token"),
+            AuthError::TokenUnverifiable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Could not check this token; try again",
+            ),
             AuthError::RateLimitExceeded { .. } => {
                 (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded")
             }
@@ -726,7 +733,7 @@ pub async fn auth_middleware(
         .handshake
         .validate_token(&token)
         .await
-        .map_err(|_| AuthError::InvalidToken)?;
+        .map_err(|error| token_unverifiable("validate", &error))?;
 
     if !valid {
         return Err(AuthError::InvalidToken);
@@ -743,7 +750,9 @@ pub async fn auth_middleware(
                 on_lan,
             )
         }
-        _ => (Principal::token("unknown".to_string()), String::new()),
+        Ok(None) => (Principal::token("unknown".to_string()), String::new()),
+        // Never "unknown": a failed read would turn a member into a stranger.
+        Err(error) => return Err(token_unverifiable("caller", &error)),
     };
     if let Some(ci) = req
         .extensions()
@@ -785,6 +794,18 @@ pub async fn auth_middleware(
     let mut req = req;
     req.extensions_mut().insert(principal);
     Ok(next.run(req).await)
+}
+
+/// A failed look-up says nothing about the token. Answering 401 would make a paired phone renew
+/// or drop a good session because the database was busy.
+fn token_unverifiable(step: &'static str, error: &anyhow::Error) -> AuthError {
+    tracing::warn!(
+        kind = "token_check_failed",
+        step,
+        %error,
+        "could not check a request's token; answered 503"
+    );
+    AuthError::TokenUnverifiable
 }
 
 /// Whether `device` was on the household LAN recently enough to be reached over a tunnel.
@@ -1713,6 +1734,18 @@ mod tests {
             rest = &tail[seg_end..];
         }
         out
+    }
+
+    /// An entry for a route that was renamed or changed method would quietly stop excusing it.
+    #[test]
+    fn every_route_excused_from_the_slow_warning_exists() {
+        let routes = routes_in(ROUTES_RS);
+        for (method, path) in slow_requests::WAITS_BY_DESIGN {
+            assert!(
+                routes.iter().any(|(m, p)| m == method && p == path),
+                "{method} {path} is not in routes.rs"
+            );
+        }
     }
 
     fn protected_block() -> &'static str {

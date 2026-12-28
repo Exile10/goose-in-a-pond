@@ -317,13 +317,14 @@ no `Origin`, so CORS does not apply to them.
 
 | Bucket | Limit | Covers | Loopback |
 |---|---|---|---|
-| General | 600 / 60 s per IP | everything the pairing bucket does not cover | exempt |
+| General | 600 / 60 s per IP | everything the pairing bucket does not cover, except `GET /api/v1/health` | exempt |
 | Pairing | 30 / 60 s per IP | every `/api/v1/handshake*` route, `spoken-code` included, and `/devices/self/link/recover`, which takes the same recovery PIN | exempt |
 | Verify | 10 / 60 s per IP, shared by both verify routes | `/handshake/pake/verify`, `/handshake/verify` | **not exempt** |
 
 General and pairing are mutually exclusive (`lib.rs::rate_limit_with_limiter`, `uses_pairing_budget`)
 and answer through `AuthError::RateLimitExceeded` with a `Retry-After` header. Pairing has its own
-budget so a chatty client cannot lock a device out of `/handshake`, the recovery path. Verify is
+budget so a chatty client cannot lock a device out of `/handshake`, the recovery path. The health
+check is outside every bucket: it reads nothing, and a phone would take a 429 for a Pond that is gone. Verify is
 checked in the handler (`routes.rs::check_verify_limit`) and answers
 `429 {"error": "pairing_busy", "retry_after_secs": N}` with no header; a pairing client must read
 both shapes. The per-code failure budget bounds guessing absolutely (10 per code, about 0.001% of
