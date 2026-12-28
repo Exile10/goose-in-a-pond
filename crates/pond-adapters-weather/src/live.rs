@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
+use pond_core::user_data::domain::device_place::PlacePoint;
 use pond_core::user_data::ports::settings::SettingsRepository;
 use pond_core::user_data::services::location::resolve;
 
@@ -97,12 +98,20 @@ impl WeatherProvider for LiveWeather {
         self.adapter().await?.current_for(location).await
     }
 
+    async fn current_at(&self, point: PlacePoint, label: &str) -> Result<WeatherData> {
+        self.adapter().await?.current_at(point, label).await
+    }
+
     async fn forecast(&self, days: u8) -> Result<ForecastData> {
         self.adapter().await?.forecast(days).await
     }
 
     async fn forecast_for(&self, location: &str, days: u8) -> Result<ForecastData> {
         self.adapter().await?.forecast_for(location, days).await
+    }
+
+    async fn forecast_at(&self, point: PlacePoint, label: &str, days: u8) -> Result<ForecastData> {
+        self.adapter().await?.forecast_at(point, label, days).await
     }
 }
 
@@ -189,6 +198,12 @@ mod tests {
         ))));
         let (weather, _) = live(held.clone());
         let off = weather.current().await.unwrap_err();
+        assert_eq!(off.downcast_ref::<WeatherOff>(), Some(&WeatherOff));
+        // A phone's own place does not get round the household's switch.
+        let point = PlacePoint::rounded(-4.04, 39.66).unwrap();
+        let off = weather.current_at(point, "Mombasa").await.unwrap_err();
+        assert_eq!(off.downcast_ref::<WeatherOff>(), Some(&WeatherOff));
+        let off = weather.forecast_at(point, "Mombasa", 3).await.unwrap_err();
         assert_eq!(off.downcast_ref::<WeatherOff>(), Some(&WeatherOff));
 
         let mut nowhere = settings(true, 0.0, 0.0, "");

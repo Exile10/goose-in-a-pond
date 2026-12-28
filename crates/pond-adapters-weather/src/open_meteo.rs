@@ -6,6 +6,7 @@ use crate::{ForecastData, ForecastDay, WeatherData, WeatherProvider};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
+use pond_core::user_data::domain::device_place::PlacePoint;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -42,6 +43,7 @@ struct DailySunFields {
 #[derive(serde::Deserialize)]
 struct ForecastApiResponse {
     daily: ForecastDailyFields,
+    utc_offset_seconds: Option<i32>,
 }
 
 #[derive(serde::Deserialize)]
@@ -65,7 +67,9 @@ struct CacheEntry<T> {
     fetched: Instant,
 }
 
-/// Cache key: lowercase location name (or "__default__" for configured location).
+/// Cache key: lowercase location name, "__default__" for the configured location, or a rounded
+/// point ([`OpenMeteoWeatherAdapter::point_key`]). Expired entries go when one is added, so the
+/// places people ask from leave no trail.
 type CacheMap<T> = HashMap<String, CacheEntry<T>>;
 
 // ── Adapter ──────────────────────────────────────────────────────────────────
@@ -151,7 +155,7 @@ impl OpenMeteoWeatherAdapter {
             self.base_url, lat, lon,
         );
 
-        tracing::debug!("weather: fetching current for {name}");
+        tracing::debug!(kind = "weather_fetch", "fetching current weather");
 
         let resp = crate::traced_send(self.client.get(&url).timeout(Duration::from_secs(10)), &url)
             .await
@@ -216,7 +220,7 @@ impl OpenMeteoWeatherAdapter {
             self.base_url, lat, lon, days,
         );
 
-        tracing::debug!("weather: fetching {days}-day forecast for {name}");
+        tracing::debug!(kind = "forecast_fetch", days, "fetching a forecast");
 
         let resp = crate::traced_send(self.client.get(&url).timeout(Duration::from_secs(10)), &url)
             .await
@@ -256,6 +260,7 @@ impl OpenMeteoWeatherAdapter {
         Ok(ForecastData {
             location_name: name.to_string(),
             days: forecast_days,
+            utc_offset_seconds: api.utc_offset_seconds,
             fetched_at: Utc::now(),
         })
     }
@@ -266,6 +271,11 @@ impl OpenMeteoWeatherAdapter {
         location
             .map(|l| l.to_lowercase())
             .unwrap_or_else(|| "__default__".to_string())
+    }
+
+    /// The cache key of a rounded point; no place name starts with `@`.
+    fn point_key(point: PlacePoint) -> String {
+        format!("@{},{}", point.lat(), point.lon())
     }
 
     fn get_cached_current(&self, key: &str) -> Option<WeatherData> {
@@ -281,6 +291,7 @@ impl OpenMeteoWeatherAdapter {
 
     fn set_cached_current(&self, key: String, data: &WeatherData) {
         let mut guard = self.current_cache.lock().unwrap();
+        guard.retain(|_, entry| entry.fetched.elapsed() < self.cache_ttl);
         guard.insert(
             key,
             CacheEntry {
@@ -303,6 +314,7 @@ impl OpenMeteoWeatherAdapter {
 
     fn set_cached_forecast(&self, key: String, data: &ForecastData) {
         let mut guard = self.forecast_cache.lock().unwrap();
+        guard.retain(|_, entry| entry.fetched.elapsed() < self.cache_ttl);
         guard.insert(
             key,
             CacheEntry {
@@ -334,7 +346,7 @@ impl WeatherProvider for OpenMeteoWeatherAdapter {
     async fn current_for(&self, location: &str) -> Result<WeatherData> {
         let key = Self::cache_key(Some(location));
         if let Some(data) = self.get_cached_current(&key) {
-            tracing::debug!("weather: serving current from cache ({location})");
+            tracing::debug!(kind = "weather_cached", "serving a named place from cache");
             return Ok(data);
         }
 
@@ -344,6 +356,26 @@ impl WeatherProvider for OpenMeteoWeatherAdapter {
             .await?;
         self.set_cached_current(key, &data);
         Ok(data)
+    }
+
+    async fn current_at(&self, point: PlacePoint, label: &str) -> Result<WeatherData> {
+        let key = Self::point_key(point);
+        let found = match self.get_cached_current(&key) {
+            Some(data) => {
+                tracing::debug!(kind = "weather_cached", "serving a point from cache");
+                data
+            }
+            None => {
+                // Cached without a name: the next asker there calls the place something else.
+                let data = self.fetch_current(point.lat(), point.lon(), "").await?;
+                self.set_cached_current(key, &data);
+                data
+            }
+        };
+        Ok(WeatherData {
+            location_name: label.to_string(),
+            ..found
+        })
     }
 
     async fn forecast(&self, days: u8) -> Result<ForecastData> {
@@ -365,7 +397,7 @@ impl WeatherProvider for OpenMeteoWeatherAdapter {
     async fn forecast_for(&self, location: &str, days: u8) -> Result<ForecastData> {
         let key = format!("{}__{}d", Self::cache_key(Some(location)), days);
         if let Some(data) = self.get_cached_forecast(&key) {
-            tracing::debug!("weather: serving forecast from cache ({location})");
+            tracing::debug!(kind = "forecast_cached", "serving a named place from cache");
             return Ok(data);
         }
 
@@ -376,6 +408,27 @@ impl WeatherProvider for OpenMeteoWeatherAdapter {
         self.set_cached_forecast(key, &data);
         Ok(data)
     }
+
+    async fn forecast_at(&self, point: PlacePoint, label: &str, days: u8) -> Result<ForecastData> {
+        let key = format!("{}__{}d", Self::point_key(point), days);
+        let found = match self.get_cached_forecast(&key) {
+            Some(data) => {
+                tracing::debug!(kind = "forecast_cached", "serving a point from cache");
+                data
+            }
+            None => {
+                let data = self
+                    .fetch_forecast(point.lat(), point.lon(), "", days)
+                    .await?;
+                self.set_cached_forecast(key, &data);
+                data
+            }
+        };
+        Ok(ForecastData {
+            location_name: label.to_string(),
+            ..found
+        })
+    }
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -383,7 +436,7 @@ impl WeatherProvider for OpenMeteoWeatherAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn mock_current_response() -> serde_json::Value {
@@ -409,6 +462,7 @@ mod tests {
 
     fn mock_forecast_response() -> serde_json::Value {
         serde_json::json!({
+            "utc_offset_seconds": 10800,
             "daily": {
                 "time": ["2026-05-13", "2026-05-14", "2026-05-15"],
                 "weather_code": [2, 61, 0],
@@ -581,6 +635,7 @@ mod tests {
 
         assert_eq!(forecast.location_name, "Nairobi, KE");
         assert_eq!(forecast.days.len(), 3);
+        assert_eq!(forecast.utc_offset_seconds, Some(10_800));
 
         let day1 = &forecast.days[0];
         assert_eq!(day1.date, "2026-05-13");
@@ -694,6 +749,77 @@ mod tests {
 
         assert_eq!(forecast.location_name, "Kisumu, Kenya");
         assert_eq!(forecast.days.len(), 3);
+    }
+
+    /// Two people within the same kilometre share the request and each keep their own label.
+    #[tokio::test]
+    async fn a_point_is_asked_rounded_once_without_a_name_search() {
+        let server = MockServer::start().await;
+        for body in [mock_current_response(), mock_forecast_response()] {
+            let daily_only = body.get("current").is_none();
+            Mock::given(method("GET"))
+                .and(path("/v1/forecast"))
+                .and(query_param("latitude", "-1.27"))
+                .and(query_param("longitude", "36.81"))
+                .and(move |asked: &wiremock::Request| {
+                    asked.url.query_pairs().any(|(key, _)| key == "current") != daily_only
+                })
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let adapter = make_adapter(&server).await;
+        let ada = PlacePoint::rounded(-1.267_61, 36.810_84).unwrap();
+        let liz = PlacePoint::rounded(-1.271_2, 36.812_9).unwrap();
+
+        let now = adapter.current_at(ada, "Westlands").await.unwrap();
+        assert_eq!(now.location_name, "Westlands");
+        let now = adapter.current_at(liz, "The office").await.unwrap();
+        assert_eq!(now.location_name, "The office");
+        let days = adapter.forecast_at(ada, "Westlands", 3).await.unwrap();
+        assert_eq!(days.location_name, "Westlands");
+        let days = adapter.forecast_at(liz, "The office", 3).await.unwrap();
+        assert_eq!(days.location_name, "The office");
+
+        // Any other request, a name search included, would have got a 404 and failed above.
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_place_is_gone_once_another_is_asked_about() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/forecast"))
+            .and(|asked: &wiremock::Request| {
+                asked.url.query_pairs().any(|(key, _)| key == "current")
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_json(mock_current_response()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/forecast"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(mock_forecast_response()))
+            .mount(&server)
+            .await;
+        let mut adapter = make_adapter(&server).await;
+        adapter.cache_ttl = Duration::ZERO;
+        let here = PlacePoint::rounded(-1.27, 36.81).unwrap();
+        let there = PlacePoint::rounded(-4.04, 39.66).unwrap();
+        for point in [here, there] {
+            adapter.current_at(point, "x").await.unwrap();
+            adapter.forecast_at(point, "x", 3).await.unwrap();
+        }
+
+        let held: Vec<_> = adapter
+            .current_cache
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(held, [OpenMeteoWeatherAdapter::point_key(there)]);
+        assert_eq!(adapter.forecast_cache.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

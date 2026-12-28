@@ -58,7 +58,8 @@ sequenceDiagram
     H->>GA: Agent::chat_stream
     GA->>G: reply (tools include giap-weather when ext_weather_enabled)
     G->>W: get_weather_forecast {location?}
-    W->>A: forecast(days) or forecast_for(location, days)
+    W->>W: choose the place: named, home, or where the asking phone is
+    W->>A: forecast(days), forecast_for(location, days) or forecast_at(point, label, days)
     alt cached within 15 minutes
         A-->>W: ForecastData
     else

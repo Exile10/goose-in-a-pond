@@ -46,7 +46,7 @@ JSON Schema descriptions) are what the model reads. Changing either changes the 
 ```rust
 #[tool(description = "\
 Current weather. One call per place; for a trip, here and the destination. Omit \
-location for home rather than asking which city. Never guess weather.")]
+location for where they are, 'home' for home; never ask. Never guess.")]
 ```
 
 - A tool group's catalogue entry (`TOOL_GROUPS`) is embedded and scored against what the user says,

@@ -20,6 +20,7 @@ use crate::shared::domain::role_block::{
     self, default_activations, render_examples, Activation, ExtrasInput, References, RoleA2a,
     RoleExample, RoleExtras, RoleHooks,
 };
+use crate::user_data::domain::device_place::DevicePlace;
 use crate::user_data::domain::profile::ProfileScope;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -568,6 +569,8 @@ pub struct DelegationAuthority {
     from_visitor: bool,
     /// The phone that sent the turn was locked (`AgentRequest::device_locked`).
     device_locked: bool,
+    /// Where the phone that sent the turn is (`AgentRequest::device_place`).
+    device_place: Option<DevicePlace>,
 }
 
 impl DelegationAuthority {
@@ -587,6 +590,7 @@ impl DelegationAuthority {
             unattended: false,
             from_visitor: false,
             device_locked: false,
+            device_place: None,
         }
     }
 
@@ -623,6 +627,17 @@ impl DelegationAuthority {
     /// Whether the turn came from a locked phone, so nothing says who holds it.
     pub fn device_locked(&self) -> bool {
         self.device_locked
+    }
+
+    /// Carries where the asking phone is, for the weather tools.
+    pub fn with_device_place(mut self, device_place: Option<DevicePlace>) -> Self {
+        self.device_place = device_place;
+        self
+    }
+
+    /// Where the phone that sent the turn is, when its person shares it; no child inherits it.
+    pub fn device_place(&self) -> Option<&DevicePlace> {
+        self.device_place.as_ref()
     }
 
     /// Let children hold these read-only tools when their role asks for the tool's group. Only
@@ -995,6 +1010,7 @@ impl TaskSpec {
             unattended: false,
             from_visitor: self.from_visitor,
             device_locked: false,
+            device_place: None,
         }
     }
 }
@@ -1871,6 +1887,28 @@ mod tool_narrowing_tests {
             &groups(&["giap-weather", "giap-knowledge", "platform"])
         );
         assert!(!authority.tool_groups().contains("final_output"));
+    }
+
+    #[test]
+    fn a_helper_is_not_told_where_the_phone_is() {
+        let turn =
+            DelegationAuthority::root("s1", ProfileScope::Household, groups(&["giap-weather"]))
+                .with_device_place(DevicePlace::new(Some("Westlands"), None));
+        assert!(turn.device_place().is_some());
+        let role = AgentRole::new(
+            "r",
+            "go",
+            groups(&["giap-weather"]),
+            RolePersonalData::Deny,
+            3,
+            0.5,
+        )
+        .unwrap();
+        let child = turn
+            .delegate(&role, request())
+            .unwrap()
+            .child_authority("child");
+        assert!(child.device_place().is_none());
     }
 
     /// One tool per catalog group; the guest fixture filters it the way production does.

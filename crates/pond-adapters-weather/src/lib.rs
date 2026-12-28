@@ -10,6 +10,7 @@ pub use open_meteo::OpenMeteoWeatherAdapter;
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use pond_core::user_data::domain::device_place::PlacePoint;
 use serde::{Deserialize, Serialize};
 
 /// Egress-gated, egress-traced send; this crate's own client can't use `traced_get`. Its URLs hold
@@ -95,7 +96,11 @@ pub struct ForecastDay {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForecastData {
     pub location_name: String,
+    /// Dated on the place's own calendar.
     pub days: Vec<ForecastDay>,
+    /// How far the place's clock is ahead of UTC, when the service says; with it "today" there can
+    /// be told from the household's.
+    pub utc_offset_seconds: Option<i32>,
     pub fetched_at: DateTime<Utc>,
 }
 
@@ -107,7 +112,7 @@ impl ForecastData {
     }
 
     /// [`as_context_block`](Self::as_context_block), with today, tomorrow and the day after also
-    /// tagged by name, in English and Swahili, counted from `today` (the household's date). A
+    /// tagged by name, in English and Swahili, counted from `today` (the place's own date). A
     /// small model asked for "kesho kutwa" reads the tag on the matching line rather than having to
     /// know which date that is.
     pub fn as_context_block_from(&self, today: chrono::NaiveDate) -> String {
@@ -166,9 +171,15 @@ pub trait WeatherProvider: Send + Sync {
     /// Current weather for a named location (geocoded automatically).
     async fn current_for(&self, location: &str) -> Result<WeatherData>;
 
+    /// Current weather at a point, shown under `label`; no name is searched for.
+    async fn current_at(&self, point: PlacePoint, label: &str) -> Result<WeatherData>;
+
     /// Multi-day forecast for the configured default location.
     async fn forecast(&self, days: u8) -> Result<ForecastData>;
 
     /// Multi-day forecast for a named location (geocoded automatically).
     async fn forecast_for(&self, location: &str, days: u8) -> Result<ForecastData>;
+
+    /// Multi-day forecast at a point, shown under `label`; no name is searched for.
+    async fn forecast_at(&self, point: PlacePoint, label: &str, days: u8) -> Result<ForecastData>;
 }

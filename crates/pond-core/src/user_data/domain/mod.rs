@@ -6,6 +6,7 @@ pub mod config_change;
 pub mod daylight;
 pub mod device;
 pub mod device_link;
+pub mod device_place;
 pub mod dont_list;
 pub mod draft;
 pub mod engine_job;

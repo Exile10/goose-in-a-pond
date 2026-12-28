@@ -2329,9 +2329,13 @@ struct ChatRequest {
     #[serde(skip)]
     deep_research_for: Option<String>,
     /// Where the asking phone is now, as its app named it, only while the person has turned on
-    /// telling Goose where the phone is. A place name, never coordinates; rides this turn only.
+    /// telling Goose where the phone is. Serves this turn only ([`phone_place`]).
     #[serde(default)]
     device_place: Option<String>,
+    /// The same place as `{lat, lon}`, rounded to about 1 km by the app and again here. Kept as
+    /// raw JSON so a wrong value is dropped and the message still answered.
+    #[serde(default)]
+    device_place_at: Option<Value>,
     /// The asking phone is locked (the app's voice orb opened over the lock screen): this turn
     /// runs as an unidentified speaker's, with no personal data or tools, until it is unlocked.
     #[serde(default)]
@@ -4354,7 +4358,7 @@ async fn drive_turn(
         deep_research_task: deep_research_task.clone(),
         deep_research_clarify,
         interview: interview.map(|turn| turn.context),
-        device_place: req.device_place.clone(),
+        device_place: phone_place(&req),
         device_locked: req.device_locked,
         unattended: false,
         from_visitor,
@@ -6251,15 +6255,42 @@ fn device_json(device: &pond_core::user_data::ports::device_registry::Device) ->
     })
 }
 
-async fn list_devices(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+/// Whether `row` is another paired client's own: whether it is online, and when it last was, tells
+/// when its owner is about.
+fn is_anothers_client(
+    row: &pond_core::user_data::ports::device_registry::Device,
+    caller: &crate::member_access::Caller,
+) -> bool {
+    pond_core::user_data::services::device_edit::is_paired_client(&row.device_type)
+        && caller.device() != Some(row.id.as_str())
+}
+
+/// Every registered device the caller may be told of: all of them for a member, and for a visitor
+/// the home's devices and their own row, without the household's phones and dashboards.
+async fn devices_shown_to(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+) -> Result<Vec<pond_core::user_data::ports::device_registry::Device>, (StatusCode, Json<Value>)> {
+    let visitor = crate::member_access::is_a_visitor(state, caller).await?;
     let devices = state.device_registry.list_devices().await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
         )
     })?;
+    let (withheld, shown): (Vec<_>, Vec<_>) = devices
+        .into_iter()
+        .partition(|row| visitor && is_anothers_client(row, caller));
+    crate::member_access::log_withheld(caller, "paired devices", withheld.len());
+    Ok(shown)
+}
+
+/// `GET /api/v1/devices` -- the registered devices the caller may be told of (`devices_shown_to`).
+async fn list_devices(
+    State(state): State<Arc<AppState>>,
+    caller: crate::member_access::Caller,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let devices = devices_shown_to(&state, &caller).await?;
     let list: Vec<Value> = devices.iter().map(device_json).collect();
     Ok(Json(json!({ "devices": list })))
 }
@@ -6725,10 +6756,44 @@ async fn device_self(
     }
 }
 
+/// Refuses a visitor who says another paired client is, or is not, here. The caller's own row is let
+/// through before anything is looked up, so a phone's heartbeat never waits on its member's role.
+async fn require_presence_is_callers_to_report(
+    state: &Arc<AppState>,
+    caller: &crate::member_access::Caller,
+    id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if caller.device() == Some(id) || !crate::member_access::is_a_visitor(state, caller).await? {
+        return Ok(());
+    }
+    let row = state.device_registry.get_device(id).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+    })?;
+    if !row.is_some_and(|row| is_anothers_client(&row, caller)) {
+        return Ok(());
+    }
+    tracing::warn!(
+        kind = "device_presence_denied",
+        device = %id,
+        caller = caller.device().unwrap_or("none"),
+        "refused a visitor who reported on another's phone or dashboard"
+    );
+    Err((
+        StatusCode::FORBIDDEN,
+        Json(json!({"error": "device_not_yours"})),
+    ))
+}
+
+/// `POST /api/v1/devices/{id}/heartbeat` -- the device is here now.
 async fn device_heartbeat(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    caller: crate::member_access::Caller,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_presence_is_callers_to_report(&state, &caller, &id).await?;
     state.device_registry.heartbeat(&id).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -6742,7 +6807,9 @@ async fn device_heartbeat(
 async fn device_offline(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    caller: crate::member_access::Caller,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_presence_is_callers_to_report(&state, &caller, &id).await?;
     state.device_registry.set_offline(&id).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -6969,10 +7036,11 @@ async fn get_room(
 }
 
 /// `GET /api/v1/rooms/{id}/devices` — the devices placed in this room, so a client doesn't have
-/// to fetch every device and filter client-side.
+/// to fetch every device and filter client-side. A visitor gets no household phone or dashboard.
 async fn get_room_devices(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    caller: crate::member_access::Caller,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     state
         .room_registry
@@ -6990,12 +7058,7 @@ async fn get_room_devices(
                 Json(json!({"error": "room_not_found"})),
             )
         })?;
-    let devices = state.device_registry.list_devices().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-    })?;
+    let devices = devices_shown_to(&state, &caller).await?;
     let list: Vec<Value> = devices
         .iter()
         .filter(|d| d.room_id.as_deref() == Some(id.as_str()))
@@ -7599,6 +7662,8 @@ async fn settings_for(
         }
         withheld += settings.vision_extra_cameras.len();
         settings.vision_extra_cameras.clear();
+        withheld += settings.vision_removed_cameras.len();
+        settings.vision_removed_cameras.clear();
         withheld += usize::from(settings.custom_system_prompt.take().is_some());
         // The forecast is fetched by the pond itself, so no visitor's phone needs these.
         for degrees in [
@@ -7613,8 +7678,8 @@ async fn settings_for(
     Ok(serde_json::to_value(settings).unwrap_or(json!({})))
 }
 
-/// The trimmed name to geocode on save, if any. A coordinate edit is a value change, not key
-/// presence: the Settings page echoes every key on each save.
+/// The trimmed name to geocode on save (`Geocoder::geocode_exact`), if any. A coordinate edit is a
+/// value change, not key presence: the Settings page echoes every key on each save.
 #[allow(clippy::too_many_arguments)]
 fn geocode_target(
     merged_name: &str,
@@ -7876,6 +7941,7 @@ pub(crate) async fn update_settings(
         }
     }
 
+    let camera_list = crate::camera::lock_cameras_in(&patch).await;
     let current = state.settings_repo.get().await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -7960,6 +8026,9 @@ pub(crate) async fn update_settings(
         .map(|o| o.keys().cloned().collect())
         .unwrap_or_default();
     let mut write_keys = user_keys.clone();
+    if crate::camera::note_removed_cameras(&current, &mut merged) {
+        write_keys.insert("vision_removed_cameras".to_string());
+    }
 
     // Geocode best-effort: on failure the weather adapter resolves the name on demand anyway.
     let patch_lat = patch.get("weather_latitude").and_then(|v| v.as_f64());
@@ -7975,7 +8044,8 @@ pub(crate) async fn update_settings(
         current.weather_longitude,
     ) {
         let geocoder = pond_adapters_weather::Geocoder::new(state.http_client.clone());
-        match geocoder.geocode(&name).await {
+        // Exact: the name is kept as typed, so a wider place's centre would pass for this one.
+        match geocoder.geocode_exact(&name).await {
             // A new spelling of the place a phone or a person pinned keeps the pin: replacing it
             // with the town's centre is how a Find my location away from home undid a phone's fix.
             Ok(geo) if current.precise_location_is_near(geo.latitude, geo.longitude) => {
@@ -8052,6 +8122,7 @@ pub(crate) async fn update_settings(
                 Json(json!({"error": format!("Failed to save settings: {}", e)})),
             )
         })?;
+    drop(camera_list);
 
     // Must follow the write (marks existing rows); exempts these keys from DEFAULT_ADOPTIONS.
     if let Err(e) = state.settings_repo.mark_user_set(&user_keys).await {
@@ -21254,6 +21325,7 @@ async fn run_recipe(
         deep_research_clarified: false,
         deep_research_for: None,
         device_place: None,
+        device_place_at: None,
         device_locked: false,
         sent_by_member: crate::member_access::sent_by_member(&state, &caller).await,
     };
@@ -22976,6 +23048,35 @@ async fn decide_proposal(
         // Said out loud because the word "approved" invites the other reading.
         "executed": false,
     })))
+}
+
+/// Where the asking phone is, from the name and the point its app sent. A point that is not one on
+/// Earth is dropped. The log says only what came, never the place.
+fn phone_place(
+    req: &ChatRequest,
+) -> Option<pond_core::user_data::domain::device_place::DevicePlace> {
+    use pond_core::user_data::domain::device_place::{DevicePlace, PlacePoint};
+    let point = req
+        .device_place_at
+        .as_ref()
+        .and_then(|at| PlacePoint::rounded(at.get("lat")?.as_f64()?, at.get("lon")?.as_f64()?));
+    let place = DevicePlace::new(req.device_place.as_deref(), point);
+    if req.device_place_at.is_some() && point.is_none() {
+        tracing::warn!(
+            kind = "turn_phone_place_point_refused",
+            named = place.is_some(),
+            "a phone sent a position that is no point on Earth; it is not used"
+        );
+    }
+    if let Some(place) = &place {
+        tracing::info!(
+            kind = "turn_phone_place",
+            named = place.name().is_some(),
+            point = place.point().is_some(),
+            "a turn came with where the phone is"
+        );
+    }
+    place
 }
 
 /// A turn from a locked phone is an unidentified speaker's, whoever the phone belongs to: the
@@ -26444,5 +26545,56 @@ mod locked_turn_tests {
     #[test]
     fn a_locked_phone_asks_as_an_unidentified_speaker() {
         assert_eq!(locked_turn_scope("s"), ProfileScope::Guest);
+    }
+}
+
+#[cfg(test)]
+mod phone_place_tests {
+    use super::{phone_place, ChatRequest};
+    use serde_json::json;
+
+    fn asked(extra: serde_json::Value) -> ChatRequest {
+        let mut body = json!({"message": "what's the weather?"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(body).expect("the message must still be accepted")
+    }
+
+    #[test]
+    fn the_name_and_the_point_reach_the_turn_and_the_point_is_rounded_again() {
+        let place = phone_place(&asked(json!({
+            "device_place": "Westlands, Nairobi",
+            "device_place_at": {"lat": -1.267612, "lon": 36.810843},
+        })))
+        .unwrap();
+        assert_eq!(place.name(), Some("Westlands, Nairobi"));
+        let at = place.point().unwrap();
+        assert_eq!((at.lat(), at.lon()), (-1.27, 36.81));
+    }
+
+    #[test]
+    fn a_wrong_point_is_dropped_and_the_name_kept() {
+        for wrong in [
+            json!({"lat": 200, "lon": 36.8}),
+            json!({"lat": "north", "lon": 36.8}),
+            json!({"lat": -1.27}),
+            json!("Westlands"),
+            json!([]),
+        ] {
+            let place = phone_place(&asked(json!({
+                "device_place": "Westlands",
+                "device_place_at": wrong,
+            })))
+            .unwrap();
+            assert_eq!(place.point(), None);
+            assert_eq!(place.name(), Some("Westlands"));
+        }
+    }
+
+    #[test]
+    fn a_turn_without_a_place_has_none_and_an_unknown_field_is_accepted() {
+        assert!(phone_place(&asked(json!({"a_later_field": true}))).is_none());
+        assert!(phone_place(&asked(json!({"device_place_at": null}))).is_none());
     }
 }

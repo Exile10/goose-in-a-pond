@@ -98,25 +98,32 @@ pub fn stub_owed(result: &StoredResult<'_>) -> Option<String> {
     (!reduced).then_some(keep)
 }
 
-/// Where a turn stands when its engine's store could be swept of transient results.
+/// Where a turn stands when its engine's store could be swept of what only that turn may read: its
+/// transient results and the place its phone sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SweepPoint {
     /// Before the turn's first reply; catches what a crash or a missed sweep left.
     TurnStart,
-    /// The turn ended on its own.
-    TurnEnd { saw_transient: bool },
+    /// The turn ended on its own. `carried_place`: its message named where the phone is.
+    TurnEnd {
+        saw_transient: bool,
+        carried_place: bool,
+    },
     /// The turn was dropped unfinished: cancelled, or it returned early.
     TurnDropped { newer_turn_began: bool },
 }
 
-/// Whether the store is swept at `point`. A finished turn that saw no transient result has
-/// nothing to sweep, as its start cleared any earlier one. A dropped turn sweeps even so, as the
+/// Whether the store is swept at `point`. A finished turn that had neither has nothing to sweep,
+/// as its start cleared what an earlier one left. A dropped turn sweeps even so, as the
 /// engine may have stored a result the stream never yielded, unless a newer turn has the
 /// conversation: that turn sweeps at its start, and a rewrite under it would race its writes.
 pub fn sweep_due(point: SweepPoint) -> bool {
     match point {
         SweepPoint::TurnStart => true,
-        SweepPoint::TurnEnd { saw_transient } => saw_transient,
+        SweepPoint::TurnEnd {
+            saw_transient,
+            carried_place,
+        } => saw_transient || carried_place,
         SweepPoint::TurnDropped { newer_turn_began } => !newer_turn_began,
     }
 }
@@ -198,12 +205,17 @@ mod tests {
     #[test]
     fn sweeps_are_due_as_the_turn_ends() {
         assert!(sweep_due(SweepPoint::TurnStart));
-        assert!(sweep_due(SweepPoint::TurnEnd {
-            saw_transient: true
-        }));
-        assert!(!sweep_due(SweepPoint::TurnEnd {
-            saw_transient: false
-        }));
+        for (saw_transient, carried_place) in
+            [(true, false), (false, true), (true, true), (false, false)]
+        {
+            assert_eq!(
+                sweep_due(SweepPoint::TurnEnd {
+                    saw_transient,
+                    carried_place
+                }),
+                saw_transient || carried_place
+            );
+        }
         assert!(sweep_due(SweepPoint::TurnDropped {
             newer_turn_began: false
         }));

@@ -5,6 +5,7 @@ use pond_core::security::ports::draft_authority::DraftAuthority;
 use pond_core::shared::domain::orchestration::DelegationAuthority;
 use pond_core::shared::services::child_sessions::{process_child_sessions, ChildSessionRegistry};
 use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
+use pond_core::user_data::domain::device_place::DevicePlace;
 use pond_core::user_data::domain::profile::{ProfileScope, Role};
 use pond_core::user_data::ports::profile::ProfileRepository;
 use pond_core::user_data::services::identity_resolution::scope_without_evidence;
@@ -107,6 +108,23 @@ pub(crate) fn turn_is_from_a_locked_phone(
     turns: Option<Arc<TurnAuthorityRegistry>>,
 ) -> bool {
     live_authority(meta, turns).is_some_and(|turn| turn.device_locked())
+}
+
+/// Where the phone that sent the live turn behind this call is, when its person shares it. `None`
+/// for a helper, an ended turn, and any call with no phone behind it.
+pub(crate) fn turn_place(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> Option<DevicePlace> {
+    live_authority(meta, turns)?.device_place().cloned()
+}
+
+/// Whether a schedule or an automation started the live turn behind this call, so nobody asked it.
+pub(crate) fn turn_is_unattended(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> bool {
+    live_authority(meta, turns).is_some_and(|turn| turn.is_unattended())
 }
 
 /// The household run this call belongs to, by its pond session, when the scheduler started the turn:
@@ -298,6 +316,43 @@ mod tests {
             let _lease = turns.publish("engine-1", turn, Default::default());
             let read = turn_is_a_visitors(&fakes::meta(), Some(turns));
             assert_eq!(read, from_visitor, "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_phones_place_is_read_from_its_own_live_turn_only() {
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let turn = |place| {
+            DelegationAuthority::for_turn("s", ProfileScope::Guest, ["giap-weather__x"])
+                .with_device_place(place)
+        };
+        let place = DevicePlace::new(Some("Westlands, Nairobi"), None);
+        let lease = turns.publish("engine-1", turn(place.clone()), Default::default());
+        let _other = turns.publish("engine-2", turn(None), Default::default());
+
+        let read = |meta: &RequestMetaObject| turn_place(meta, Some(turns.clone()));
+        assert_eq!(read(&fakes::meta()), place);
+        for elsewhere in ["engine-2", "engine-1-helper"] {
+            assert_eq!(read(&meta_with(SESSION_ID_META_KEY, elsewhere)), None);
+        }
+        assert_eq!(read(&RequestMetaObject::new()), None);
+
+        drop(lease);
+        assert_eq!(read(&fakes::meta()), None, "an ended turn has no place");
+    }
+
+    #[test]
+    fn a_schedules_turn_is_known_as_nobodys_question() {
+        for unattended in [true, false] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn(
+                "s",
+                ProfileScope::Household,
+                ["giap-weather__get_current_weather"],
+            )
+            .started_unattended(unattended);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            assert_eq!(turn_is_unattended(&fakes::meta(), Some(turns)), unattended);
         }
     }
 

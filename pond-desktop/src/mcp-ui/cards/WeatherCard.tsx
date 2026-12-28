@@ -9,6 +9,7 @@ import {
   rangeEnd,
   readWeatherPayload,
   type CurrentWeather,
+  type PlaceKind,
   type WeatherForecast,
 } from "./weatherPayload";
 
@@ -165,12 +166,20 @@ const styles = {
 
 const spinKeyframes = `@keyframes weather-spin { to { transform: rotate(360deg); } }`;
 
+/** Whose place it is, in words; empty for a place asked for by name, or when that is already its name. */
+function placeWords(kind: PlaceKind | undefined, location: string): string {
+  if (!kind) return "";
+  const words = i18n.t(kind === "home" ? "weather.atHome" : "weather.atPhone");
+  return words.toLowerCase() === location.toLowerCase() ? "" : words;
+}
+
 const degrees = (v: number | null) => (v === null ? "" : `${Math.round(v)}°`);
 
 // ── Component ───────────────────────────────────────────────────────────────
 
 function CurrentWeatherCard({ weather, isCompact }: { weather: CurrentWeather; isCompact: boolean }) {
-  const { location, temperature, condition, humidity, wind, isDay } = weather;
+  const { location, placeKind, temperature, condition, humidity, wind, isDay } = weather;
+  const whose = placeWords(placeKind, location);
   // The same icons as the forecast's rows, so one card never draws a condition two ways.
   const Sky = conditionIcon(condition, isDay);
   const tempDisplay = temperature !== null ? String(Math.round(temperature)) : "--";
@@ -193,6 +202,7 @@ function CurrentWeatherCard({ weather, isCompact }: { weather: CurrentWeather; i
           {location && (
             <span style={styles.location}>{location}</span>
           )}
+          {whose && <span style={styles.location}>{whose}</span>}
         </div>
       </div>
 
@@ -227,11 +237,13 @@ function ForecastCard({ forecast }: { forecast: WeatherForecast }) {
       ? rangeEnd(first.date)
       : i18n.t("weather.range", { from: rangeEnd(first.date), to: rangeEnd(last.date) });
   const hidden = forecast.days.length - shown.length;
+  const whose = placeWords(forecast.placeKind, forecast.location);
 
   return (
     <div className="ui-forecast">
       <div className="ui-forecast__header">
         <span className="ui-forecast__place">{forecast.location || i18n.t("weather.forecast")}</span>
+        {whose && <span className="ui-forecast__range">{whose}</span>}
         <span className="ui-forecast__range">{range}</span>
       </div>
       <ol className="ui-forecast__days">

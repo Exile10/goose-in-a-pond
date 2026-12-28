@@ -66,11 +66,11 @@ pub struct AgentRequest {
     /// This turn runs the speaker's setup interview: where it stands, for the turn's context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interview: Option<String>,
-    /// Where the asking phone is now, as the person's app named it ("Westlands, Nairobi"), sent
-    /// only while they have turned on telling Goose where the phone is. A place name, never
-    /// coordinates; `None` from every other caller, and from the app with the switch off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_place: Option<String>,
+    /// Where the asking phone is now, sent only while the person has turned on telling Goose
+    /// where the phone is; `None` from every other caller, and from the app with the switch off.
+    /// It serves this turn alone, so it is never serialized.
+    #[serde(skip)]
+    pub device_place: Option<crate::user_data::domain::device_place::DevicePlace>,
     /// The asking phone is locked: the turn runs with no personal data or tools (the caller sets
     /// its scope to `Guest`), and the model is told why, so it can say to unlock the phone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -717,6 +717,18 @@ mod agent_request_scope_tests {
             let back: AgentRequest = serde_json::from_str(&json).unwrap();
             assert_eq!(back.profile_scope, scope);
         }
+    }
+
+    /// A phone's place serves its own turn, so no stored request holds it.
+    #[test]
+    fn a_phones_place_is_never_serialized() {
+        let mut asked = request(ProfileScope::Household);
+        asked.device_place =
+            crate::user_data::domain::device_place::DevicePlace::new(Some("Westlands"), None);
+        assert!(asked.device_place.is_some());
+        let json = serde_json::to_string(&asked).unwrap();
+        assert!(!json.contains("Westlands"), "{json}");
+        assert!(!format!("{asked:?}").contains("Westlands"));
     }
 
     /// It must land on household access, the behaviour from before the field existed.

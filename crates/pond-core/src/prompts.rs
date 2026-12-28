@@ -874,7 +874,7 @@ pub fn render_jinja_template(
     let user = sanitize_field(&settings.user_name, 50);
     let persona = sanitize_field(&settings.assistant_personality, 200);
     let tz = sanitize_field(&settings.timezone, 50);
-    // Deliberately empty: the weather tools already default to the configured home. Kept so a
+    // Deliberately empty: the weather tools choose between the phone's place and home. Kept so a
     // template referencing {{location}} still renders.
     let location = String::new();
 

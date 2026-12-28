@@ -328,13 +328,13 @@ fn _tool_param_schema_removed(tool_name: &str) -> serde_json::Value {
         "giap-weather__get_current_weather" => json!({
             "type": "object",
             "properties": {
-                "location": { "type": "string", "description": "City name (e.g. 'Nairobi', 'London'). Omit for home location." }
+                "location": { "type": "string", "description": "City name (e.g. 'Nairobi', 'London'), or 'home'. Omit for where the speaker is." }
             }
         }),
         "giap-weather__get_weather_forecast" => json!({
             "type": "object",
             "properties": {
-                "location": { "type": "string", "description": "City name. Omit for home location." },
+                "location": { "type": "string", "description": "City name, or 'home'. Omit for where the speaker is." },
                 "days": { "type": "integer", "description": "1-7 (omitted: 3)." },
                 "day": { "type": "integer", "description": "Days from today." },
                 "date": { "type": "string", "description": "YYYY-MM-DD." }

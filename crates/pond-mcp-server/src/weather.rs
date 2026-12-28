@@ -1,7 +1,9 @@
 //! Weather MCP server: current weather and forecasts.
 
-use chrono::{DateTime, Days, NaiveDate, Utc};
-use pond_adapters_weather::{ForecastData, WeatherOff, WeatherProvider};
+use crate::session_meta::{turn_is_unattended, turn_place};
+use chrono::{DateTime, Days, FixedOffset, NaiveDate, Utc};
+use pond_adapters_weather::{ForecastData, WeatherData, WeatherOff, WeatherProvider};
+use pond_core::user_data::domain::device_place::DevicePlace;
 use pond_core::user_data::ports::settings::SettingsRepository;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -20,7 +22,7 @@ use std::sync::Arc;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct WeatherParams {
-    /// The place asked about, e.g. where they are going. Omit for home.
+    /// The place asked about, or 'home'. Omit for where the speaker is.
     pub location: Option<String>,
     /// Catch-all for unexpected fields the model might send.
     #[serde(flatten)]
@@ -30,10 +32,10 @@ pub struct WeatherParams {
 
 /// Which days `get_weather_forecast` returns. One day is `day`, else `date`; with neither,
 /// `days` from today. `day` is first because it needs no calendar arithmetic from the model:
-/// the tool counts from the household's today (see `docs/developer/example_workflow_weather.md`).
+/// the tool counts from the place's own today (see `docs/developer/example_workflow_weather.md`).
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ForecastParams {
-    /// The place asked about, e.g. where they are going. Omit for home.
+    /// The place asked about, or 'home'. Omit for where the speaker is.
     pub location: Option<String>,
     /// 1-7 (omitted: 3).
     pub days: Option<u8>,
@@ -52,7 +54,7 @@ pub struct ForecastParams {
 #[derive(Clone)]
 pub struct WeatherMcpServer {
     weather: Option<Arc<dyn WeatherProvider>>,
-    /// Holds the household's timezone, which decides what "today" is when counting `day`.
+    /// Holds the household's timezone, which decides what "today" is at home.
     settings: Arc<dyn SettingsRepository>,
     #[allow(dead_code)] // accessed by rmcp's generated tool_handler code
     tool_router: ToolRouter<Self>,
@@ -65,8 +67,8 @@ impl WeatherMcpServer {
         Self::tool_router().list_all()
     }
 
-    /// A weather server over `weather` (None: unconfigured), counting days on `settings`'
-    /// household timezone.
+    /// A weather server over `weather` (None: unconfigured), counting home's days on `settings`'
+    /// timezone.
     pub fn new(
         weather: Option<Arc<dyn WeatherProvider>>,
         settings: Arc<dyn SettingsRepository>,
@@ -80,74 +82,19 @@ impl WeatherMcpServer {
 
     #[tool(description = "\
 Current weather. One call per place; for a trip, here and the destination. Omit \
-location for home rather than asking which city. Never guess weather.")]
+location for where they are, 'home' for home; never ask. Never guess.")]
     async fn get_current_weather(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<WeatherParams>,
     ) -> Result<CallToolResult, ErrorData> {
         crate::set_current_tool("get_current_weather");
-        let location = resolve_location(&params.0);
-        tracing::debug!(
-            "get_current_weather called, location={:?}, provider={}",
-            location,
-            if self.weather.is_some() {
-                "configured"
-            } else {
-                "NONE"
-            }
-        );
-
-        match &self.weather {
-            // An error, not a success: the prompt's anti-repeat rule only applies to failures.
-            None => Ok(CallToolResult::error(vec![ContentBlock::text(
-                "Weather is not configured on this pond: no location is set in settings. \
-                 No other tool, shell command or external request can supply it.",
-            )])),
-            Some(w) => {
-                let result = match &location {
-                    Some(loc) => w.current_for(loc).await,
-                    None => w.current().await,
-                };
-                match result {
-                    Ok(data) => {
-                        tracing::debug!("weather: fetched current for {}", data.location_name);
-                        let ui_data = serde_json::json!({
-                            "location": data.location_name,
-                            "temperature": data.temperature_c,
-                            "feels_like": data.feels_like_c,
-                            "condition": data.description,
-                            "humidity": data.humidity_pct,
-                            "wind_speed": data.wind_speed_kmh,
-                            "wind_gusts": data.wind_gusts_kmh,
-                            "cloud_cover": data.cloud_cover_pct,
-                            "precipitation": data.precipitation_mm,
-                            "is_day": data.is_day,
-                            "sunrise": data.sunrise,
-                            "sunset": data.sunset,
-                        });
-                        Ok(crate::format::with_card(
-                            data.as_context_block(),
-                            "weather",
-                            &ui_data,
-                        ))
-                    }
-                    // Switched off or no place set: the same answer as no provider at all.
-                    Err(e) if e.downcast_ref::<WeatherOff>().is_some() => {
-                        Ok(CallToolResult::error(vec![ContentBlock::text(
-                            "Weather is not configured on this pond: no location is set in settings. \
-                             No other tool, shell command or external request can supply it.",
-                        )]))
-                    }
-                    Err(e) => {
-                        tracing::warn!("weather: fetch failed: {e}");
-                        Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                            "Weather fetch failed: {e}"
-                        ))]))
-                    }
-                }
-            }
+        let mut params = params.0;
+        if resolve_location(&params).is_none() && turn_is_unattended(&ctx.meta, None) {
+            params.location = Some(HOME_WORDS[0].to_string());
         }
+        let phone = turn_place(&ctx.meta, None);
+        Ok(self.current_result(&params, phone).await)
     }
 
     #[tool(description = "\
@@ -155,27 +102,161 @@ Forecast. One day: day (0 today/leo, 1 tomorrow/kesho, 2 the day after/kesho kut
 (a weekday name or a date). Else days 1-7 from today, each labelled with its weekday (a week: \
 7). Highs/lows, rain chance, \
 UV, sun times. One call per place; for a trip, here and the destination. Omit location \
-for home. Never guess data.")]
+for here. Never guess data.")]
     async fn get_weather_forecast(
         &self,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
         params: Parameters<ForecastParams>,
     ) -> Result<CallToolResult, ErrorData> {
         crate::set_current_tool("get_weather_forecast");
-        Ok(self.forecast_result(&params.0, Utc::now()).await)
+        let mut params = params.0;
+        if resolve_forecast_location(&params).is_none() && turn_is_unattended(&ctx.meta, None) {
+            params.location = Some(HOME_WORDS[0].to_string());
+        }
+        let phone = turn_place(&ctx.meta, None);
+        Ok(self.forecast_result(&params, phone, Utc::now()).await)
     }
 }
 
 impl WeatherMcpServer {
-    /// The forecast tool's result for `params`, `now` being the present moment.
-    async fn forecast_result(&self, params: &ForecastParams, now: DateTime<Utc>) -> CallToolResult {
-        let location = resolve_forecast_location(params);
+    /// The current-weather tool's result for `params`, `phone` being where the asking phone is.
+    async fn current_result(
+        &self,
+        params: &WeatherParams,
+        phone: Option<DevicePlace>,
+    ) -> CallToolResult {
+        let place = AskedPlace::choose(resolve_location(params), phone);
+        tracing::debug!(
+            kind = "weather_call",
+            place = place.logged(),
+            configured = self.weather.is_some(),
+            "get_current_weather called"
+        );
+        let Some(w) = &self.weather else {
+            // An error, not a success: the prompt's anti-repeat rule only applies to failures.
+            return CallToolResult::error(vec![ContentBlock::text(
+                "Weather is not configured on this pond: no location is set in settings. \
+                 No other tool, shell command or external request can supply it.",
+            )]);
+        };
+        match place.current(w.as_ref()).await {
+            Ok(data) => {
+                tracing::debug!(
+                    kind = "weather_fetched",
+                    place = place.logged(),
+                    "current weather fetched"
+                );
+                let mut ui_data = serde_json::json!({
+                    "location": data.location_name,
+                    "temperature": data.temperature_c,
+                    "feels_like": data.feels_like_c,
+                    "condition": data.description,
+                    "humidity": data.humidity_pct,
+                    "wind_speed": data.wind_speed_kmh,
+                    "wind_gusts": data.wind_gusts_kmh,
+                    "cloud_cover": data.cloud_cover_pct,
+                    "precipitation": data.precipitation_mm,
+                    "is_day": data.is_day,
+                    "sunrise": data.sunrise,
+                    "sunset": data.sunset,
+                });
+                place.mark(&mut ui_data);
+                crate::format::with_card(
+                    format!(
+                        "{}{}",
+                        place.said(&data.location_name),
+                        data.as_context_block()
+                    ),
+                    "weather",
+                    &ui_data,
+                )
+            }
+            // Switched off or no place set: the same answer as no provider at all.
+            Err(e) if e.downcast_ref::<WeatherOff>().is_some() => {
+                CallToolResult::error(vec![ContentBlock::text(
+                    "Weather is not configured on this pond: no location is set in settings. \
+                     No other tool, shell command or external request can supply it.",
+                )])
+            }
+            Err(e) => {
+                tracing::warn!(
+                    kind = "weather_fetch_failed",
+                    place = place.logged(),
+                    error = %e,
+                    "weather: fetch failed"
+                );
+                CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Weather fetch failed{}: {e}",
+                    place.failed()
+                ))])
+            }
+        }
+    }
+
+    /// The forecast tool's result for `params`, `phone` being where the asking phone is and `now`
+    /// the present moment.
+    async fn forecast_result(
+        &self,
+        params: &ForecastParams,
+        phone: Option<DevicePlace>,
+        now: DateTime<Utc>,
+    ) -> CallToolResult {
+        let place = AskedPlace::choose(resolve_forecast_location(params), phone);
         let named = params
             .date
             .as_deref()
             .map(str::trim)
             .filter(|d| !d.is_empty());
-        let today = self.household_today(now).await;
+        // One day is matched against the forecast's own dates, so all seven are fetched.
+        let days = if params.day.is_some() || named.is_some() {
+            7
+        } else {
+            params.days.unwrap_or(3).clamp(1, 7)
+        };
+
+        tracing::debug!(
+            kind = "forecast_call",
+            place = place.logged(),
+            days,
+            day = ?params.day,
+            dated = named.is_some(),
+            configured = self.weather.is_some(),
+            "get_weather_forecast called"
+        );
+
+        let Some(w) = &self.weather else {
+            // A failure, reported as one (see the current-weather tool).
+            return CallToolResult::error(vec![ContentBlock::text(
+                "Weather is not configured on this pond: no location is set in settings. \
+                 No other tool, shell command or external request can supply a forecast.",
+            )]);
+        };
+        let mut data = match place.forecast(w.as_ref(), days).await {
+            Ok(data) => data,
+            Err(e) if e.downcast_ref::<WeatherOff>().is_some() => {
+                return CallToolResult::error(vec![ContentBlock::text(
+                    "Weather is not configured on this pond: no location is set in settings. \
+                     No other tool, shell command or external request can supply a forecast.",
+                )]);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    kind = "forecast_fetch_failed",
+                    place = place.logged(),
+                    error = %e,
+                    "weather: forecast fetch failed"
+                );
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Forecast fetch failed{}: {e}",
+                    place.failed()
+                ))]);
+            }
+        };
+        // Only now: the forecast says what the clock reads where it is for.
+        let today = match place.today_there(&data, now) {
+            Some(today) => today,
+            None => self.household_today(now).await,
+        };
         let named = match named {
             None => None,
             Some(d) => match pond_core::shared::domain::when_said::day_from_words(d, today) {
@@ -211,50 +292,6 @@ impl WeatherMcpServer {
             }
             None => named,
         };
-        // One day is matched against the forecast's own dates, so all seven are fetched.
-        let days = if asked.is_some() {
-            7
-        } else {
-            params.days.unwrap_or(3).clamp(1, 7)
-        };
-
-        tracing::debug!(
-            kind = "forecast_call",
-            location = ?location,
-            days,
-            day = ?params.day,
-            asked = ?asked,
-            today = %today,
-            configured = self.weather.is_some(),
-            "get_weather_forecast called"
-        );
-
-        let Some(w) = &self.weather else {
-            // A failure, reported as one (see the current-weather tool).
-            return CallToolResult::error(vec![ContentBlock::text(
-                "Weather is not configured on this pond: no location is set in settings. \
-                 No other tool, shell command or external request can supply a forecast.",
-            )]);
-        };
-        let result = match &location {
-            Some(loc) => w.forecast_for(loc, days).await,
-            None => w.forecast(days).await,
-        };
-        let mut data = match result {
-            Ok(data) => data,
-            Err(e) if e.downcast_ref::<WeatherOff>().is_some() => {
-                return CallToolResult::error(vec![ContentBlock::text(
-                    "Weather is not configured on this pond: no location is set in settings. \
-                     No other tool, shell command or external request can supply a forecast.",
-                )]);
-            }
-            Err(e) => {
-                tracing::warn!(kind = "forecast_fetch_failed", error = %e, "weather: forecast fetch failed");
-                return CallToolResult::error(vec![ContentBlock::text(format!(
-                    "Forecast fetch failed: {e}"
-                ))]);
-            }
-        };
         let header = match asked {
             None => String::new(),
             Some(day) => {
@@ -277,11 +314,13 @@ impl WeatherMcpServer {
         tracing::debug!(
             kind = "forecast_fetched",
             days = data.days.len(),
-            location = %data.location_name,
+            asked = ?asked,
+            today = %today,
+            place = place.logged(),
             "weather: forecast fetched"
         );
         // The screen's card, or the desktop has no data to render one.
-        let ui_data = serde_json::json!({
+        let mut ui_data = serde_json::json!({
             "location": data.location_name,
             "forecast": data.days.iter().map(|d| serde_json::json!({
                 "date": d.date,
@@ -296,8 +335,13 @@ impl WeatherMcpServer {
                 "sunset": d.sunset,
             })).collect::<Vec<_>>(),
         });
+        place.mark(&mut ui_data);
         crate::format::with_card(
-            format!("{header}{}", data.as_context_block_from(today)),
+            format!(
+                "{}{header}{}",
+                place.said(&data.location_name),
+                data.as_context_block_from(today)
+            ),
             "weather",
             &ui_data,
         )
@@ -332,11 +376,151 @@ impl ServerHandler for WeatherMcpServer {
                 "GIAP Weather MCP server — current conditions and multi-day forecasts.\n\n\
                  Tools:\n\
                  - get_current_weather: temperature, humidity, wind, cloud cover, sunrise/sunset. \
-                 Pass 'location' for any city or omit for the user's default.\n\
+                 Pass 'location' for any city, 'home' for home, or omit for where the user is.\n\
                  - get_weather_forecast: highs/lows, rain chance, UV index. One day by 'day' \
                  (days from today) or 'date', else 'days' (1-7) from today.\n\n\
                  If weather is not configured, instructs the user to set up a location in settings.",
             )
+    }
+}
+
+/// What people and models call where they are, English and Swahili.
+const HERE_WORDS: &[&str] = &[
+    "here",
+    "my location",
+    "my current location",
+    "current location",
+    "where i am",
+    "where they are",
+    "where the phone is",
+    "hapa",
+    "hapa nilipo",
+];
+
+/// What people and models call the household's own place, English and Swahili. A schedule's run that
+/// names no place means the first: nobody asked from a phone, so "here" is home with no more said.
+const HOME_WORDS: &[&str] = &["home", "at home", "my home", "my house", "nyumbani"];
+
+/// The place a call is about: the tool chooses it, so an answer never rests on the model having
+/// passed the phone's place on.
+enum AskedPlace {
+    /// The household's place, because it was asked for.
+    Home,
+    /// The household's place, because no phone place came to answer "here" with.
+    HomeForHere,
+    /// Where the asking phone is.
+    Phone(DevicePlace),
+    /// A place named in the call.
+    Named(String),
+}
+
+impl AskedPlace {
+    /// `said` is the call's location, `phone` where the asking phone is. Nothing said means where
+    /// the person is, and so does the phone's own place said by name, which a search could match
+    /// to a namesake.
+    fn choose(said: Option<String>, phone: Option<DevicePlace>) -> Self {
+        if let Some(said) = said {
+            let word = said
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            if HOME_WORDS.contains(&word.as_str()) {
+                return Self::Home;
+            }
+            let here = HERE_WORDS.contains(&word.as_str())
+                || phone.as_ref().is_some_and(|place| place.is_called(&said));
+            if !here {
+                return Self::Named(said);
+            }
+        }
+        phone.map_or(Self::HomeForHere, Self::Phone)
+    }
+
+    /// The card's `place_kind`; `None` for a place named in the call.
+    fn kind(&self) -> Option<&'static str> {
+        match self {
+            Self::Home | Self::HomeForHere => Some("home"),
+            Self::Phone(_) => Some("phone"),
+            Self::Named(_) => None,
+        }
+    }
+
+    /// The kind of place for the log, never which place.
+    fn logged(&self) -> &'static str {
+        match self {
+            Self::HomeForHere => "home_no_phone_place",
+            _ => self.kind().unwrap_or("named"),
+        }
+    }
+
+    /// Writes `place_kind` into the card's data, or leaves it out for a named place.
+    fn mark(&self, card: &mut serde_json::Value) {
+        if let Some(kind) = self.kind() {
+            card["place_kind"] = kind.into();
+        }
+    }
+
+    /// The line a result opens with, saying whose place `name` is; empty for a named place.
+    fn said(&self, name: &str) -> String {
+        match self {
+            Self::Home => format!("At home: {name}.\n"),
+            Self::HomeForHere => format!(
+                "At home: {name}. No phone place came with this message, so this is home's \
+                 weather; the app setting \"Tell Goose where this phone is\" sends one.\n"
+            ),
+            Self::Phone(_) => format!("Where the phone is: {name}.\n"),
+            Self::Named(_) => String::new(),
+        }
+    }
+
+    /// What a failure adds, so home's weather is never taken for the phone's.
+    fn failed(&self) -> &'static str {
+        match self {
+            Self::Phone(_) => " for where the phone is (home was not looked up instead)",
+            _ => "",
+        }
+    }
+
+    /// Today's date where a phone or a named place is, on `forecast`'s own clock. `None` for home,
+    /// whose days are the household's, and when the forecast does not say how its clock is set.
+    fn today_there(&self, forecast: &ForecastData, now: DateTime<Utc>) -> Option<NaiveDate> {
+        if matches!(self, Self::Home | Self::HomeForHere) {
+            return None;
+        }
+        let clock = forecast.utc_offset_seconds.and_then(FixedOffset::east_opt);
+        if clock.is_none() {
+            tracing::warn!(
+                kind = "forecast_clock_unknown",
+                place = self.logged(),
+                "the forecast gave no UTC offset; counting its days on the household's clock"
+            );
+        }
+        clock.map(|clock| now.with_timezone(&clock).date_naive())
+    }
+
+    async fn current(&self, weather: &dyn WeatherProvider) -> anyhow::Result<WeatherData> {
+        match self {
+            Self::Home | Self::HomeForHere => weather.current().await,
+            Self::Named(name) => weather.current_for(name).await,
+            Self::Phone(place) => match place.point() {
+                Some(point) => weather.current_at(point, place.label()).await,
+                None => weather.current_for(place.label()).await,
+            },
+        }
+    }
+
+    async fn forecast(
+        &self,
+        weather: &dyn WeatherProvider,
+        days: u8,
+    ) -> anyhow::Result<ForecastData> {
+        match self {
+            Self::Home | Self::HomeForHere => weather.forecast(days).await,
+            Self::Named(name) => weather.forecast_for(name, days).await,
+            Self::Phone(place) => match place.point() {
+                Some(point) => weather.forecast_at(point, place.label(), days).await,
+                None => weather.forecast_for(place.label(), days).await,
+            },
+        }
     }
 }
 
@@ -476,7 +660,8 @@ pub fn spawn_weather_server(reader: DuplexStream, writer: DuplexStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pond_adapters_weather::{ForecastDay, WeatherData};
+    use pond_adapters_weather::ForecastDay;
+    use pond_core::user_data::domain::device_place::PlacePoint;
     use pond_core::user_data::mocks::mock_settings::MockSettingsRepository;
 
     #[test]
@@ -540,6 +725,7 @@ mod tests {
                     sunset: "18:30".to_string(),
                 })
                 .collect(),
+            utc_offset_seconds: None,
             fetched_at: chrono::Utc::now(),
         }
     }
@@ -616,6 +802,7 @@ mod tests {
     /// Serves `days` consecutive dates from `first`, as Open-Meteo does from the place's today.
     struct WeekFrom {
         first: NaiveDate,
+        utc_offset_seconds: Option<i32>,
     }
 
     #[async_trait::async_trait]
@@ -631,21 +818,47 @@ mod tests {
                 .map(|i| days_after(self.first, i).format("%Y-%m-%d").to_string())
                 .collect();
             let refs: Vec<&str> = dates.iter().map(String::as_str).collect();
-            Ok(forecast(&refs))
+            Ok(ForecastData {
+                utc_offset_seconds: self.utc_offset_seconds,
+                ..forecast(&refs)
+            })
         }
         async fn forecast_for(&self, _location: &str, days: u8) -> anyhow::Result<ForecastData> {
+            self.forecast(days).await
+        }
+        async fn current_at(&self, _: PlacePoint, _: &str) -> anyhow::Result<WeatherData> {
+            anyhow::bail!("not used")
+        }
+        async fn forecast_at(
+            &self,
+            _: PlacePoint,
+            _: &str,
+            days: u8,
+        ) -> anyhow::Result<ForecastData> {
             self.forecast(days).await
         }
     }
 
     async fn server_on(timezone: &str, first: &str) -> WeatherMcpServer {
+        server_reading(timezone, first, None).await
+    }
+
+    /// A household on `timezone` asking about a place whose own today is `first`.
+    async fn server_reading(
+        timezone: &str,
+        first: &str,
+        utc_offset_seconds: Option<i32>,
+    ) -> WeatherMcpServer {
         let settings = MockSettingsRepository::new();
         settings
             .set_key("timezone", timezone.to_string())
             .await
             .unwrap();
         WeatherMcpServer::new(
-            Some(Arc::new(WeekFrom { first: ymd(first) })),
+            Some(Arc::new(WeekFrom {
+                first: ymd(first),
+                utc_offset_seconds,
+            })),
             Arc::new(settings),
         )
     }
@@ -671,7 +884,7 @@ mod tests {
     async fn the_day_after_tomorrow_is_resolved_by_the_tool() {
         let server = server_on("Europe/Moscow", "2026-11-03").await;
         let result = server
-            .forecast_result(&day_params(2), at("2026-11-03T09:00:00Z"))
+            .forecast_result(&day_params(2), None, at("2026-11-03T09:00:00Z"))
             .await;
         let text = text_of(&result);
         assert_ne!(result.is_error, Some(true), "{text}");
@@ -693,13 +906,95 @@ mod tests {
         // 22:30 UTC on the 3rd is the 4th in Nairobi, so tomorrow is the 5th.
         let server = server_on("Africa/Nairobi", "2026-11-04").await;
         let result = server
-            .forecast_result(&day_params(1), at("2026-11-03T22:30:00Z"))
+            .forecast_result(&day_params(1), None, at("2026-11-03T22:30:00Z"))
             .await;
         let text = text_of(&result);
         assert!(
             text.contains("Forecast for Thursday 5 November 2026"),
             "{text}"
         );
+    }
+
+    /// New York, 20:00 on the 10th, is 04:00 on the 11th in Nairobi; Tokyo, 02:00 on the 11th, is
+    /// 20:00 on the 10th. Both ways, today and tomorrow are the traveller's, not home's.
+    #[tokio::test]
+    async fn a_traveller_is_answered_on_the_calendar_where_they_are() {
+        for (place, offset, now, today, tomorrow) in [
+            (
+                "Brooklyn, New York",
+                -5 * 3600,
+                "2026-01-11T01:00:00Z",
+                ("2026-01-10", "Saturday 10 January 2026"),
+                "Sunday 11 January 2026",
+            ),
+            (
+                "Shibuya, Tokyo",
+                9 * 3600,
+                "2026-01-10T17:00:00Z",
+                ("2026-01-11", "Sunday 11 January 2026"),
+                "Monday 12 January 2026",
+            ),
+        ] {
+            let server = server_reading("Africa/Nairobi", today.0, Some(offset)).await;
+            let phone = DevicePlace::new(Some(place), PlacePoint::rounded(10.0, 10.0));
+            for (said, phone) in [(None, phone), (Some(place.to_string()), None)] {
+                let ask = |day: Option<u8>, date: Option<&str>| ForecastParams {
+                    location: said.clone(),
+                    day,
+                    date: date.map(str::to_string),
+                    ..Default::default()
+                };
+                for (params, wanted) in [
+                    (ask(Some(0), None), today.1),
+                    (ask(Some(1), None), tomorrow),
+                    (ask(None, Some("tomorrow")), tomorrow),
+                ] {
+                    let result = server
+                        .forecast_result(&params, phone.clone(), at(now))
+                        .await;
+                    let text = text_of(&result);
+                    let header = format!("Forecast for {wanted} (today is {}).", today.1);
+                    assert!(text.contains(&header), "{place}: {text}");
+                }
+                let week = server
+                    .forecast_result(&ask(None, None), phone.clone(), at(now))
+                    .await;
+                let text = text_of(&week);
+                let label = format!("(today/leo) {}:", today.0);
+                assert!(text.contains(&label), "{place}: {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn home_counts_on_the_households_clock_whatever_the_forecast_says() {
+        let server = server_reading("Africa/Nairobi", "2026-01-10", Some(-5 * 3600)).await;
+        let params = ForecastParams {
+            location: Some("home".to_string()),
+            ..day_params(0)
+        };
+        let result = server
+            .forecast_result(&params, None, at("2026-01-11T01:00:00Z"))
+            .await;
+        let text = text_of(&result);
+        assert!(
+            text.contains("Forecast for Sunday 11 January 2026"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_date_that_names_no_day_is_refused() {
+        let server = server_on("Europe/Moscow", "2026-11-03").await;
+        let params = ForecastParams {
+            date: Some("whenever".to_string()),
+            ..Default::default()
+        };
+        let result = server
+            .forecast_result(&params, None, at("2026-11-03T09:00:00Z"))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(text_of(&result).contains("names no day"));
     }
 
     #[tokio::test]
@@ -711,7 +1006,7 @@ mod tests {
         };
         let text = text_of(
             &server
-                .forecast_result(&params, at("2026-11-03T09:00:00Z"))
+                .forecast_result(&params, None, at("2026-11-03T09:00:00Z"))
                 .await,
         );
         assert!(
@@ -724,7 +1019,7 @@ mod tests {
     async fn a_day_beyond_the_forecast_says_what_is_covered() {
         let server = server_on("Europe/Moscow", "2026-11-03").await;
         let result = server
-            .forecast_result(&day_params(9), at("2026-11-03T09:00:00Z"))
+            .forecast_result(&day_params(9), None, at("2026-11-03T09:00:00Z"))
             .await;
         let text = text_of(&result);
         assert_eq!(result.is_error, Some(true), "{text}");
@@ -745,7 +1040,7 @@ mod tests {
         };
         let text = text_of(
             &server
-                .forecast_result(&params, at("2026-11-03T09:00:00Z"))
+                .forecast_result(&params, None, at("2026-11-03T09:00:00Z"))
                 .await,
         );
         assert!(
@@ -763,7 +1058,7 @@ mod tests {
         };
         let text = text_of(
             &server
-                .forecast_result(&params, at("2026-11-03T09:00:00Z"))
+                .forecast_result(&params, None, at("2026-11-03T09:00:00Z"))
                 .await,
         );
         assert!(!text.contains("Forecast for "), "{text}");
@@ -781,7 +1076,7 @@ mod tests {
         };
         let text = text_of(
             &server
-                .forecast_result(&params, at("2026-11-03T09:00:00Z"))
+                .forecast_result(&params, None, at("2026-11-03T09:00:00Z"))
                 .await,
         );
         assert!(text.contains("Tuesday (today/leo) 2026-11-03:"), "{text}");
@@ -797,6 +1092,214 @@ mod tests {
             text.contains("Friday 2026-11-06:"),
             "only the first three are tagged: {text}"
         );
+    }
+
+    /// Records what it was asked for: `home`, `name:<name>` or `point:<lat>,<lon>:<label>`.
+    #[derive(Default)]
+    struct Recording {
+        asked: std::sync::Mutex<Vec<String>>,
+        fails: bool,
+    }
+
+    impl Recording {
+        fn note(&self, asked: String) -> anyhow::Result<()> {
+            self.asked.lock().unwrap().push(asked);
+            anyhow::ensure!(!self.fails, "no place by that name was found");
+            Ok(())
+        }
+
+        fn reading(name: &str) -> WeatherData {
+            WeatherData {
+                temperature_c: 24.0,
+                feels_like_c: 25.0,
+                humidity_pct: 60,
+                description: "Clear sky".to_string(),
+                wind_speed_kmh: 5.0,
+                wind_gusts_kmh: 9.0,
+                wind_direction_deg: 90,
+                precipitation_mm: 0.0,
+                cloud_cover_pct: 0,
+                is_day: true,
+                sunrise: "06:20".to_string(),
+                sunset: "18:30".to_string(),
+                location_name: name.to_string(),
+                fetched_at: Utc::now(),
+            }
+        }
+
+        fn week(name: &str) -> ForecastData {
+            ForecastData {
+                location_name: name.to_string(),
+                ..forecast(&["2026-11-03", "2026-11-04"])
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WeatherProvider for Recording {
+        async fn current(&self) -> anyhow::Result<WeatherData> {
+            self.note("home".to_string())?;
+            Ok(Self::reading("Naivasha"))
+        }
+        async fn current_for(&self, location: &str) -> anyhow::Result<WeatherData> {
+            self.note(format!("name:{location}"))?;
+            Ok(Self::reading(location))
+        }
+        async fn current_at(&self, at: PlacePoint, label: &str) -> anyhow::Result<WeatherData> {
+            self.note(format!("point:{},{}:{label}", at.lat(), at.lon()))?;
+            Ok(Self::reading(label))
+        }
+        async fn forecast(&self, _days: u8) -> anyhow::Result<ForecastData> {
+            self.note("home".to_string())?;
+            Ok(Self::week("Naivasha"))
+        }
+        async fn forecast_for(&self, location: &str, _days: u8) -> anyhow::Result<ForecastData> {
+            self.note(format!("name:{location}"))?;
+            Ok(Self::week(location))
+        }
+        async fn forecast_at(
+            &self,
+            at: PlacePoint,
+            label: &str,
+            _days: u8,
+        ) -> anyhow::Result<ForecastData> {
+            self.note(format!("point:{},{}:{label}", at.lat(), at.lon()))?;
+            Ok(Self::week(label))
+        }
+    }
+
+    fn westlands() -> Option<DevicePlace> {
+        DevicePlace::new(
+            Some("Westlands, Nairobi"),
+            PlacePoint::rounded(-1.27, 36.81),
+        )
+    }
+
+    /// Asks both tools the same thing; each must look the same place up. Returns what was looked
+    /// up, and each tool's text for the model and data for the card.
+    async fn ask_both(
+        said: Option<&str>,
+        phone: Option<DevicePlace>,
+        fails: bool,
+    ) -> (String, Vec<(String, String)>) {
+        let weather = Arc::new(Recording {
+            fails,
+            ..Default::default()
+        });
+        let server = WeatherMcpServer::new(
+            Some(weather.clone()),
+            Arc::new(MockSettingsRepository::new()),
+        );
+        let now = WeatherParams {
+            location: said.map(str::to_string),
+            ..Default::default()
+        };
+        let week = ForecastParams {
+            location: said.map(str::to_string),
+            ..Default::default()
+        };
+        let results = [
+            server.current_result(&now, phone.clone()).await,
+            server
+                .forecast_result(&week, phone, at("2026-11-03T09:00:00Z"))
+                .await,
+        ];
+        let asked = weather.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "one lookup for each tool: {asked:?}");
+        assert_eq!(asked[0], asked[1], "the two tools chose different places");
+        let answers = results
+            .iter()
+            .map(|result| {
+                assert_eq!(result.is_error.unwrap_or(false), fails);
+                let blocks: Vec<String> = result
+                    .content
+                    .iter()
+                    .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                    .collect();
+                (blocks[0].clone(), blocks[1..].concat())
+            })
+            .collect();
+        (asked[0].clone(), answers)
+    }
+
+    #[tokio::test]
+    async fn here_is_where_the_phone_is() {
+        for said in [
+            None,
+            Some("my location"),
+            Some("Here."),
+            Some("Westlands, Nairobi"),
+            Some("westlands"),
+        ] {
+            let (asked, answers) = ask_both(said, westlands(), false).await;
+            assert_eq!(asked, "point:-1.27,36.81:Westlands, Nairobi", "{said:?}");
+            for (text, card) in answers {
+                assert!(
+                    text.starts_with("Where the phone is: Westlands, Nairobi.\n"),
+                    "{text}"
+                );
+                assert!(card.contains(r#""place_kind":"phone""#), "{card}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_sent_only_a_name_or_only_a_point_is_still_asked_about() {
+        let named = DevicePlace::new(Some("Westlands, Nairobi"), None);
+        let (asked, _) = ask_both(None, named, false).await;
+        assert_eq!(asked, "name:Westlands, Nairobi");
+        let unnamed = DevicePlace::new(None, PlacePoint::rounded(-1.27, 36.81));
+        let (asked, _) = ask_both(None, unnamed, false).await;
+        assert_eq!(asked, "point:-1.27,36.81:Current location");
+    }
+
+    #[tokio::test]
+    async fn home_is_home_wherever_the_phone_is() {
+        for said in ["home", "Nyumbani", "at home"] {
+            let (asked, answers) = ask_both(Some(said), westlands(), false).await;
+            assert_eq!(asked, "home", "{said}");
+            for (text, card) in answers {
+                assert!(text.starts_with("At home: Naivasha.\n"), "{text}");
+                assert!(card.contains(r#""place_kind":"home""#), "{card}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_phone_place_here_is_home_and_the_answer_says_so() {
+        for said in [None, Some("my location")] {
+            let (asked, answers) = ask_both(said, None, false).await;
+            assert_eq!(asked, "home");
+            for (text, card) in answers {
+                assert!(
+                    text.starts_with("At home: Naivasha. No phone place"),
+                    "{text}"
+                );
+                assert!(text.contains("Tell Goose where this phone is"), "{text}");
+                assert!(card.contains(r#""place_kind":"home""#), "{card}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_named_place_is_searched_for_and_not_marked() {
+        let (asked, answers) = ask_both(Some("Mombasa"), westlands(), false).await;
+        assert_eq!(asked, "name:Mombasa");
+        for (text, card) in answers {
+            assert!(text.starts_with('['), "no place line: {text}");
+            assert!(card.contains("Mombasa"), "{card}");
+            assert!(!card.contains("place_kind"), "{card}");
+        }
+    }
+
+    /// `ask_both` also proves there was no second lookup, of home.
+    #[tokio::test]
+    async fn a_phone_place_that_cannot_be_looked_up_is_said_and_home_is_not_used() {
+        let (asked, answers) = ask_both(None, westlands(), true).await;
+        assert!(asked.starts_with("point:"), "{asked}");
+        for (text, _) in answers {
+            assert!(text.contains("for where the phone is"), "{text}");
+        }
     }
 
     #[test]
