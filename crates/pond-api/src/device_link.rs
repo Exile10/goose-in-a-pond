@@ -690,7 +690,7 @@ mod tests {
             "r1".into(),
             "pond-desktop-df03baaa".into(),
             "Pond dashboard".into(),
-            "arlene".into(),
+            "halima".into(),
             Utc::now(),
         )
     }
@@ -699,9 +699,9 @@ mod tests {
     fn link_notices_go_out_in_quiet_hours() {
         for notice in [
             link_notice(&request(), None),
-            link_notice(&request(), Some("Arlene")),
+            link_notice(&request(), Some("Halima")),
             linked_with_pin_notice(&request(), None, Some("Jerry")),
-            linked_with_pin_notice(&request(), Some("Arlene"), None),
+            linked_with_pin_notice(&request(), Some("Halima"), None),
         ] {
             assert!(
                 passes_quiet_hours(&notice),
@@ -719,11 +719,11 @@ mod tests {
     #[test]
     fn the_main_member_reads_whose_the_dashboard_would_become() {
         let theirs = link_notice(&request(), None);
-        let main = link_notice(&request(), Some("Arlene"));
+        let main = link_notice(&request(), Some("Halima"));
         assert_eq!(theirs.title, "A dashboard asks to be yours");
-        assert_eq!(main.title, "A dashboard asks to be Arlene's");
+        assert_eq!(main.title, "A dashboard asks to be Halima's");
         assert!(
-            main.body.contains("Arlene's conversations"),
+            main.body.contains("Halima's conversations"),
             "{}",
             main.body
         );
@@ -749,9 +749,9 @@ mod tests {
             "{}",
             member.body
         );
-        let main = linked_with_pin_notice(&request(), Some("Arlene"), None);
+        let main = linked_with_pin_notice(&request(), Some("Halima"), None);
         assert!(
-            main.body.contains("Arlene's conversations"),
+            main.body.contains("Halima's conversations"),
             "{}",
             main.body
         );

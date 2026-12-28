@@ -162,7 +162,7 @@ mod tests {
         let db = Database::init(tmp.path()).await.unwrap();
         let member = SqliteProfileRepository::new(db.system.clone())
             .create(CreateProfileRequest {
-                display_name: "Emmanuel".to_string(),
+                display_name: "Brian".to_string(),
                 avatar_emoji: "E".to_string(),
             })
             .await
@@ -277,11 +277,11 @@ mod tests {
             .open(&request("r1", "dash-1", &member, now))
             .await
             .unwrap();
-        sqlx::query("INSERT INTO profiles (id, display_name) VALUES ('arlene', 'Arlene')")
+        sqlx::query("INSERT INTO profiles (id, display_name) VALUES ('halima', 'Halima')")
             .execute(&store.pool)
             .await
             .unwrap();
-        sqlx::query("UPDATE devices SET profile_id = 'arlene' WHERE id = 'dash-1'")
+        sqlx::query("UPDATE devices SET profile_id = 'halima' WHERE id = 'dash-1'")
             .execute(&store.pool)
             .await
             .unwrap();
@@ -289,7 +289,7 @@ mod tests {
             store.close("r1", true, "phone", now).await.unwrap(),
             LinkAnswer::AlreadyLinked
         );
-        assert_eq!(owner(&store, "dash-1").await.as_deref(), Some("arlene"));
+        assert_eq!(owner(&store, "dash-1").await.as_deref(), Some("halima"));
         assert!(
             store.open_requests(now).await.unwrap().is_empty(),
             "nobody is asked again about a dashboard that has its member"

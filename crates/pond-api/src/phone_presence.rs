@@ -418,15 +418,12 @@ mod tests {
     #[test]
     fn the_paired_list_yields_addresses_with_their_names() {
         let list =
-            "Device 70:4E:E0:F4:2E:EC Emmanuel's A57\nDevice 0F:A1:83:99:64:30 Beat Pro\nnoise\n";
+            "Device AA:BB:CC:00:04:EC Brian's A57\nDevice AA:BB:CC:00:02:30 Beat Pro\nnoise\n";
         assert_eq!(
             parse_paired_named(list),
             [
-                (
-                    "70:4E:E0:F4:2E:EC".to_string(),
-                    "Emmanuel's A57".to_string()
-                ),
-                ("0F:A1:83:99:64:30".to_string(), "Beat Pro".to_string()),
+                ("AA:BB:CC:00:04:EC".to_string(), "Brian's A57".to_string()),
+                ("AA:BB:CC:00:02:30".to_string(), "Beat Pro".to_string()),
             ]
         );
     }
@@ -436,7 +433,7 @@ mod tests {
         assert_eq!(status_body(None), json!({ "linked": false }));
     }
 
-    const ADDRESS: &str = "70:4E:E0:F4:2E:EC";
+    const ADDRESS: &str = "AA:BB:CC:00:04:EC";
 
     /// Jerry and Liz, members, and Ada, a guest. The tracker is shared by every test here, so each
     /// names phones of its own.
@@ -471,7 +468,7 @@ mod tests {
             device_id: id.into(),
             profile_id: member.into(),
             bluetooth_address: address.into(),
-            bluetooth_name: "Emmanuel's A57".into(),
+            bluetooth_name: "Brian's A57".into(),
             linked_at: Utc::now(),
         }
     }
@@ -501,7 +498,7 @@ mod tests {
         store_link(pool, &jerrys).await.unwrap();
         assert_eq!(linked(pool).await, ["taken-jerry"]);
 
-        let own = phone(pool, "taken-liz-own", "liz", "70:4E:E0:F4:2E:ED").await;
+        let own = phone(pool, "taken-liz-own", "liz", "AA:BB:CC:00:04:ED").await;
         store_link(pool, &own).await.unwrap();
         assert_eq!(linked(pool).await, ["taken-jerry", "taken-liz-own"]);
     }
@@ -549,7 +546,7 @@ mod tests {
         let store = links(pool);
         for (id, member, address) in [
             ("asked-jerry", "jerry", ADDRESS),
-            ("asked-liz", "liz", "70:4E:E0:F4:2E:ED"),
+            ("asked-liz", "liz", "AA:BB:CC:00:04:ED"),
         ] {
             let link = phone(pool, id, member, address).await;
             store.link(&link).await.unwrap();

@@ -1251,7 +1251,7 @@ async fn words_used_for_a_note_are_in_the_message_the_last_frame_names(route: &s
     let agent = VisionAgent::hearing(E2B, READY);
     let note = wav(16_000, 1_500);
     let words = Heard {
-        text: "how far is Ndenderu".to_string(),
+        text: "how far is Naivasha".to_string(),
         by: HeardBy::Whisper,
     };
     agent

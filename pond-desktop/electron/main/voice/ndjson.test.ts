@@ -95,9 +95,9 @@ describe("classifyLine: the NDJSON to shell-event mapping", () => {
   });
 
   it("maps heard to voice-heard", () => {
-    const ev = event('{"event":"heard","text":"how far is Ndenderu"}');
+    const ev = event('{"event":"heard","text":"how far is Naivasha"}');
     expect(ev.name).toBe("voice-heard");
-    expect(ev.payload).toEqual({ text: "how far is Ndenderu" });
+    expect(ev.payload).toEqual({ text: "how far is Naivasha" });
   });
 
   it("maps waiting to voice-waiting with its reason and message", () => {

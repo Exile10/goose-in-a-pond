@@ -621,7 +621,7 @@ prompt with no restart. The handler re-checks the key at call time, which covers
 
    When nothing that was read holds a name in the question, a line above the notice says so and
    that a similar name's facts are not an answer (added 2026-12-24: a distance for Ndiru had been
-   given as Ndenderu's). The line speaks only of the text read, since extraction drops short blocks.
+   given as Naivasha's). The line speaks only of the text read, since extraction drops short blocks.
    A name is a capitalised word of four letters or more that does not open its sentence; one letter
    more or less is the same name, a changed letter or a longer word is another (Niger, Nigeria).
    A word of the text under four letters never stands for a name ("may" is not Mary), nor do two

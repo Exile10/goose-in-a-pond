@@ -1227,13 +1227,13 @@ describe("Chat: asking a voice note again", () => {
   it("sends what was typed and the words the pond has, not the stored mark", async () => {
     vi.mocked(api.deleteMessagesFrom).mockResolvedValue(undefined);
     vi.mocked(api.chatStream).mockReturnValue(makeStream([{ done: true, session_id: "sess-1", type: "done" }]));
-    await openWith({ content: "For Saturday\n[Voice note]", note: { heard: { text: "how far is Ndenderu" } } });
+    await openWith({ content: "For Saturday\n[Voice note]", note: { heard: { text: "how far is Naivasha" } } });
 
     fireEvent.click(screen.getByTitle("Regenerate response"));
 
     await waitFor(() => expect(api.chatStream).toHaveBeenCalled());
     expect(api.deleteMessagesFrom).toHaveBeenCalledWith("sess-1", "user-1");
-    expect(vi.mocked(api.chatStream).mock.calls[0][0]).toBe("For Saturday\nhow far is Ndenderu");
+    expect(vi.mocked(api.chatStream).mock.calls[0][0]).toBe("For Saturday\nhow far is Naivasha");
   });
 
   it("is not offered when the pond has no words for the note", async () => {

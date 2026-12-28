@@ -3981,17 +3981,17 @@ mod tests {
         );
     }
 
-    /// A distance for Ndiru was read out as Ndenderu's.
+    /// A distance for Ndiru was read out as Naivasha's.
     #[test]
     fn both_copies_say_which_name_no_result_holds() {
         const NOTE: &str =
-            "The text read from these results does not mention \"Ndenderu\". A fact about a \
+            "The text read from these results does not mention \"Naivasha\". A fact about a \
              similar name is not an answer about it. If nothing below answers, say these results \
              did not show it and check the name.";
-        const QUESTION: &str = "distance between Ndenderu and Kisumu";
+        const QUESTION: &str = "distance between Naivasha and Kisumu";
         let hit = WebHit {
             title: "Ndiru to Kisumu".into(),
-            url: "https://distancesfrom.com/ke/x?q=Ndenderu".into(),
+            url: "https://distancesfrom.com/ke/x?q=Naivasha".into(),
             description: "Distance from Ndiru to Kisumu is 169 km by road.".into(),
             ..Default::default()
         };

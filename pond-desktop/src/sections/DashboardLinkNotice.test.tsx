@@ -13,10 +13,10 @@ const nobodys: DashboardLink = {
   device_type: "desktop",
   linked_to: null,
   pending: null,
-  main_member: { id: "emmanuel", name: "Emmanuel" },
+  main_member: { id: "brian", name: "Brian" },
   has_recovery_pin: true,
   members: [
-    { id: "emmanuel", name: "Emmanuel" },
+    { id: "brian", name: "Brian" },
     { id: "amina", name: "Amina" },
   ],
 };
@@ -28,7 +28,7 @@ const linkedTo = (id: string, name: string): DashboardLink => ({ ...nobodys, lin
 
 const told = (delivery: DashboardLinkTold["delivery"] = "reached"): DashboardLinkTold[] => [
   { profile_id: "amina", name: "Amina", delivery },
-  { profile_id: "emmanuel", name: "Emmanuel", delivery: "reached" },
+  { profile_id: "brian", name: "Brian", delivery: "reached" },
 ];
 
 /** Answers with each of `states` in turn, then the last one for good. */
@@ -58,7 +58,7 @@ const submit = () => fireEvent.click(screen.getByRole("button", { name: "Link th
 
 describe("DashboardLinkNotice", () => {
   it("says nothing on a dashboard that is already someone's", async () => {
-    const api = fakeApi([linkedTo("emmanuel", "Emmanuel")]);
+    const api = fakeApi([linkedTo("brian", "Brian")]);
     const { container } = render(<DashboardLinkNotice api={api} onLinked={() => {}} />);
     await waitFor(() => expect(api.dashboardLink).toHaveBeenCalled());
     expect(container.innerHTML).toBe("");
@@ -69,7 +69,7 @@ describe("DashboardLinkNotice", () => {
     const api = fakeApi([nobodys, waitingOn("amina", "Amina"), linkedTo("amina", "Amina")]);
     render(<DashboardLinkNotice api={api} onLinked={onLinked} pollMs={10} />);
     fireEvent.click(await screen.findByRole("button", { name: "Amina" }));
-    expect(await screen.findByText("Waiting for Emmanuel or Amina to accept, in Devices on their phone.")).toBeTruthy();
+    expect(await screen.findByText("Waiting for Brian or Amina to accept, in Devices on their phone.")).toBeTruthy();
     expect(api.requestDashboardLink).toHaveBeenCalledWith("amina");
     await waitFor(() => expect(onLinked).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.queryByText(/Waiting for/)).toBeNull());
@@ -77,15 +77,15 @@ describe("DashboardLinkNotice", () => {
 
   it("names the main member once when the dashboard would be theirs", async () => {
     render(<DashboardLinkNotice api={fakeApi([nobodys], [told()[1]])} onLinked={() => {}} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Emmanuel" }));
-    expect(await screen.findByText("Waiting for Emmanuel to accept, in Devices on their phone.")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Brian" }));
+    expect(await screen.findByText("Waiting for Brian to accept, in Devices on their phone.")).toBeTruthy();
   });
 
   it("says whose phone was not told, and why", async () => {
     render(<DashboardLinkNotice api={fakeApi([nobodys], told("failed"))} onLinked={() => {}} />);
     fireEvent.click(await screen.findByRole("button", { name: "Amina" }));
     expect(await screen.findByText(/^Amina's phone could not be told\./)).toBeTruthy();
-    expect(screen.queryByText(/^Emmanuel's phone could not be told\./)).toBeNull();
+    expect(screen.queryByText(/^Brian's phone could not be told\./)).toBeNull();
     cleanup();
     render(<DashboardLinkNotice api={fakeApi([nobodys], told("no_phone"))} onLinked={() => {}} />);
     fireEvent.click(await screen.findByRole("button", { name: "Amina" }));
@@ -95,9 +95,9 @@ describe("DashboardLinkNotice", () => {
   it("offers the members again when the request is declined or lapses", async () => {
     const api = fakeApi([nobodys]);
     render(<DashboardLinkNotice api={api} onLinked={() => {}} pollMs={10} />);
-    const emmanuel = await screen.findByRole("button", { name: "Emmanuel" });
+    const brian = await screen.findByRole("button", { name: "Brian" });
     await act(async () => {
-      fireEvent.click(emmanuel);
+      fireEvent.click(brian);
     });
     expect(await screen.findByText(/^That was declined, or nobody answered/)).toBeTruthy();
   });
@@ -208,7 +208,7 @@ describe("the pairing PIN instead of an answer", () => {
   it("says who can set one, and where, when the pond has none", async () => {
     render(<DashboardLinkNotice api={fakeApi([{ ...nobodys, has_recovery_pin: false }])} onLinked={() => {}} />);
     fireEvent.click(await screen.findByRole("button", { name: "Amina" }));
-    expect(await screen.findByText(/^No pairing PIN is set on this Pond\. Emmanuel can set one on their phone/)).toBeTruthy();
+    expect(await screen.findByText(/^No pairing PIN is set on this Pond\. Brian can set one on their phone/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Use the pairing PIN instead" })).toBeNull();
   });
 

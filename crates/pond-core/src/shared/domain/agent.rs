@@ -649,11 +649,11 @@ mod ndjson_golden_tests {
     #[test]
     fn heard_line_matches_contract() {
         let heard = WorkflowEvent::Heard {
-            text: "how far is Ndenderu".into(),
+            text: "how far is Naivasha".into(),
         };
         assert_eq!(
             heard.to_ndjson().unwrap(),
-            r#"{"event":"heard","text":"how far is Ndenderu"}"#
+            r#"{"event":"heard","text":"how far is Naivasha"}"#
         );
     }
 

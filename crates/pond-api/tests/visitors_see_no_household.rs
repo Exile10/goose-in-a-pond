@@ -255,7 +255,7 @@ async fn a_guest_links_no_phone_and_is_not_told_who_is_home() {
     let link = PhoneLink {
         device_id: device_of(&home, LIZ).await,
         profile_id: home.liz.clone(),
-        bluetooth_address: "70:4E:E0:F4:2E:EC".into(),
+        bluetooth_address: "AA:BB:CC:00:04:EC".into(),
         bluetooth_name: "Liz's phone".into(),
         linked_at: chrono::Utc::now(),
     };
