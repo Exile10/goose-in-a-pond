@@ -170,7 +170,8 @@ pub struct AddToHeartbeatParams {
     pub extra: std::collections::HashMap<String, Value>,
 }
 
-/// Adds `p` to the checklist, which is the home's own, so not for a voice Goose does not recognise.
+/// Adds `p` to the checklist, which is the home's own, so not for a voice Goose does not recognise,
+/// even one that goes on in a member's conversation.
 async fn add_to_heartbeat(
     asker: &Asker,
     meta: &RequestMetaObject,
@@ -206,6 +207,20 @@ async fn add_to_heartbeat(
             "I don't recognise who is asking, so I can't change what this home checks.",
             "You do not recognise who is asking, and this changes the home's settings. Tell them \
              a member can add it in the app.",
+        );
+    }
+    if asker.is_an_unknown_follow_up(meta) {
+        tracing::info!(
+            kind = "setting_refused",
+            tool = "add_to_heartbeat",
+            by = "unknown_follow_up",
+            "refused an unrecognised follow-up's addition to the heartbeat's checklist"
+        );
+        return refuse(
+            "I didn't recognise your voice that time. Say the wake word and ask again, or add it \
+             in the app.",
+            "You did not recognise their voice that time, and this changes the home's settings. \
+             Tell them to say the wake word and ask again, or add it in the app.",
         );
     }
     let Some(documents) = HEARTBEAT_DOCS.get().cloned() else {
@@ -840,9 +855,13 @@ mod tests {
             .with_timezone(&Utc)
     }
 
-    /// What the heartbeat's checklist says after `scope` asks to add to it in a live turn, and the
-    /// reply.
-    async fn checked_by(scope: ProfileScope, check: &str) -> (Option<String>, String) {
+    /// What the heartbeat's checklist says after `scope` asks to add to it in a live turn, an
+    /// unrecognised follow-up's or not, and the reply.
+    async fn checked_by(
+        scope: ProfileScope,
+        unknown_follow_up: bool,
+        check: &str,
+    ) -> (Option<String>, String) {
         use pond_core::prompts::HEARTBEAT;
         use pond_core::shared::domain::orchestration::DelegationAuthority;
         use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
@@ -852,7 +871,8 @@ mod tests {
             .get_or_init(|| Arc::new(MockPromptTemplateRepository::new()))
             .clone();
         let turns = Arc::new(TurnAuthorityRegistry::new());
-        let turn = DelegationAuthority::for_turn("s", scope, ["giap-schedule__add_to_heartbeat"]);
+        let turn = DelegationAuthority::for_turn("s", scope, ["giap-schedule__add_to_heartbeat"])
+            .with_unknown_follow_up(unknown_follow_up);
         let _lease = turns.publish("engine-1", turn, Default::default());
         let asker = Asker {
             turns: Some(turns),
@@ -869,12 +889,16 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_voice_adds_nothing_to_the_heartbeat_and_a_member_does() {
-        let (kept, reply) = checked_by(ProfileScope::Guest, "Is the gate open?").await;
+        let (kept, reply) = checked_by(ProfileScope::Guest, false, "Is the gate open?").await;
         assert!(!kept.unwrap_or_default().contains("gate"));
         assert!(reply.contains("recognise who is asking"), "{reply}");
 
         let member = ProfileScope::Owner("grace".into());
-        let (kept, reply) = checked_by(member, "Is the porch lamp on?").await;
+        let (kept, reply) = checked_by(member.clone(), true, "Is the shed locked?").await;
+        assert!(!kept.unwrap_or_default().contains("shed"));
+        assert!(reply.contains("say the wake word"), "{reply}");
+
+        let (kept, reply) = checked_by(member, false, "Is the porch lamp on?").await;
         let kept = kept.expect("it was saved");
         assert!(kept.contains("Is the porch lamp on?"), "{kept}: {reply}");
         assert!(!kept.contains("gate"), "{kept}");

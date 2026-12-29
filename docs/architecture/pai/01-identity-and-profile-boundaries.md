@@ -312,8 +312,8 @@ that member's particulars and notes. That is all a voice match buys:
 - `claim_session_identity` never moves a session to another member, so a different voice's wake
   starts a session of its own, and so does an unrecognised voice after a member's turns.
 - After a recognised wake, a follow-up in another enrolled member's voice is dropped; one Voice
-  Match does not recognise continues the conversation, and an unrecognised wake keeps every
-  follow-up.
+  Match does not recognise continues the conversation, since 2026-12-29 without changing a setting
+  (4r), and an unrecognised wake keeps every follow-up.
 
 Without an enrolled member nothing changes: a voice session resolves to `Household` on a pond of
 one and `Guest` otherwise.
@@ -1666,6 +1666,34 @@ checks on its own. The prompt told it that no tool of a schedule was in reach, t
 Logged as `schedule_refused` and `setting_refused` with `by = "unknown_voice"`, `schedule_held_changed`,
 and `schedule_changed` or `schedule_edit_failed` for a save over REST.
 
+### An unrecognised follow-up changes no setting (2026-12-29)
+
+Decided by the owner 2026-12-29. After Grace's recognised wake, a follow-up in a voice Voice Match does not
+recognise goes on as hers, because a short one is often too little to recognise even her. Anyone may have
+said it, so it no longer changes a setting; the rest of her reach stays.
+
+- **The mark.** The ear hands it over beside the words (`VoiceInput::take_unrecognised_follow_up`), judged on
+  each recording by its own voice. A request with a wake of its own is never marked. Words over a reply are
+  judged as a follow-up is, since the loop keeps the waker it had, unless they hold the wake word in that
+  waker's recognised voice (`woken_by` in `worker.rs`): Grace may do as the refusal says before it has
+  finished. An unrecognised wake over a reply, or Halima's, does not clear the mark. `ChatService` sets
+  `AgentRequest::unknown_follow_up` from it only where `unrecognised_turn_scope` is nobody's: in a home of
+  one, saying the wake word again would allow the change anyway.
+- **Who reads it.** `DelegationAuthority::unknown_follow_up`, then `turn_is_an_unknown_follow_up`. A helper
+  carries it (`TaskSpec`, `ChildSessionRegistry`). A long task keeps no mark: none of its runs may hold a tool
+  that changes a setting. No typed turn and no run of a schedule has it.
+- **What is refused.** `configure_vision_bus`, `set_audio_device` and `add_to_heartbeat`; reading the camera
+  settings and listing the speakers still work. The reply says the voice was not recognised that time, and to
+  say the wake word and ask again, or use the app. In a guest's own conversation `configure_vision_bus` and
+  `set_audio_device` give the guest's reply; `add_to_heartbeat` does not refuse a guest, so it gives this one.
+- **What it costs.** It will sometimes refuse Grace herself.
+
+Logged as `setting_refused` with `by = "unknown_follow_up"`, and `voice_unknown_follow_up` for each such turn.
+Tests: `pond-adapters-ear` `tests.rs`; `pond-core` `chat.rs`, `orchestration.rs`, `child_sessions.rs` and
+`long_task_runner/tests.rs`; `pond-mcp-server` `asker.rs`, `session_meta.rs`, `device.rs`, `vision.rs`,
+`todo_tools.rs`, `schedule.rs` and `device_control.rs`. They are Mac tests only; nothing has run on the Orin or
+with a real voice.
+
 ### Tests
 
 `pond-mcp-server` `schedule.rs` (`what_an_unknown_voice_may_do_with_each_schedule` holds every row),
@@ -1680,16 +1708,15 @@ and `schedule_changed` or `schedule_edit_failed` for a save over REST.
 - One an unknown voice set before this cannot be told from the home's own, and keeps the household's say.
 - A routine that switches a device itself is not checked against its maker (4o), so such a voice cannot
   change or start one, but may resume one that is paused.
-- **A decision is needed: an unrecognised follow-up has the waker's reach.** After Grace's recognised
-  wake, a follow-up in a voice Voice Match does not recognise continues as hers (`pond-adapters-ear`
-  logs it and goes on; `turn_speaker` still names the waker), so whoever speaks can change settings, set
-  her reminders, and set schedules recorded as hers. It is deliberate and older than this section: a
-  short follow-up is often too little to recognise even the waker. Closing it means carrying "this
-  follow-up was not recognised" into the turn and refusing settings for it, without dropping the
-  conversation, and would sometimes refuse the waker herself.
+- An unrecognised follow-up still sets the waker's reminders, saves and reads their memories, sets schedules
+  recorded as theirs and switches their devices. That is the decision above, not an oversight. So it can
+  set a task for Goose to do in a minute, whose run is the waker's or the home's and may change a setting.
+- Another enrolled member whose voice cuts into a reply is recognised, so nothing marks the turn, and it runs
+  as the member who woke the loop.
 - A phone linked to nobody may still start, pause or delete a household schedule from chat, which REST
   refuses it.
-- A guest the pond does recognise may still add to the list Goose checks on its own.
+- **A decision is needed:** a guest the pond does recognise may still add to the list Goose checks on its own,
+  though not change the cameras or the speaker.
 
 ---
 

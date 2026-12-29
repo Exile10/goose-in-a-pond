@@ -199,6 +199,12 @@ impl Asker {
         crate::session_meta::turn_is_an_unknown_voices(meta, self.turns.clone())
     }
 
+    /// Whether a voice Goose did not recognise is asking in a member's conversation; see
+    /// [`crate::session_meta::turn_is_an_unknown_follow_up`].
+    pub(crate) fn is_an_unknown_follow_up(&self, meta: &RequestMetaObject) -> bool {
+        crate::session_meta::turn_is_an_unknown_follow_up(meta, self.turns.clone())
+    }
+
     /// Whether this is known to be a guest's call: one speaking, or a run held as a guest's. A
     /// voice or phone nobody recognises is not one: it may be any member.
     pub(crate) async fn is_a_guest(&self, meta: &RequestMetaObject) -> bool {
@@ -215,7 +221,8 @@ impl Asker {
     }
 
     /// The reply when a guest, or someone Goose cannot recognise, asks to change a setting of the
-    /// home; `None` for anyone else.
+    /// home; `None` for anyone else. A guest's own conversation is refused as theirs whoever goes
+    /// on in it: saying the wake word again would not help them.
     pub(crate) async fn why_not_a_setting(
         &self,
         meta: &RequestMetaObject,
@@ -231,6 +238,12 @@ impl Asker {
             (
                 "guest",
                 "Nothing was changed: guests can't change this home's settings. A member can.",
+            )
+        } else if self.is_an_unknown_follow_up(meta) {
+            (
+                "unknown_follow_up",
+                "Nothing was changed: I didn't recognise your voice that time. Say the wake word \
+                 and ask again, or change it in the app.",
             )
         } else {
             return None;
@@ -392,5 +405,41 @@ mod tests {
                 assert!(why.contains("don't recognise who is asking"), "{why}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_follow_up_changes_no_setting_and_the_next_known_one_does() {
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let grace = || ProfileScope::Owner("grace".into());
+        let asker = asker(grace(), Some(turns.clone()));
+        for unknown in [true, false] {
+            let turn = DelegationAuthority::for_turn("s", grace(), ["giap-device__x"])
+                .with_unknown_follow_up(unknown);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let why = asker.why_not_a_setting(&meta(), "a_tool").await;
+            assert_eq!(why.is_some(), unknown, "{why:?}");
+            if let Some(why) = why {
+                assert!(why.contains("Say the wake word"), "{why}");
+            }
+            // What else it asks for is still hers.
+            let hers = Maker {
+                id: Some("grace".into()),
+                by_unknown: false,
+            };
+            assert_eq!(asker.maker(&meta()).await.unwrap(), hers);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guests_conversation_is_refused_as_theirs_whoever_goes_on_in_it() {
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let brian = ProfileScope::Owner("brian".into());
+        let turn = DelegationAuthority::for_turn("s", brian, ["giap-device__x"])
+            .with_unknown_follow_up(true);
+        let _lease = turns.publish("engine-1", turn, Default::default());
+        let mut asker = fakes::asked_by(Role::Guest).await;
+        asker.turns = Some(turns);
+        let why = asker.why_not_a_setting(&meta(), "a_tool").await.unwrap();
+        assert!(why.contains("guests can't"), "{why}");
     }
 }

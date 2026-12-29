@@ -4098,6 +4098,7 @@ impl GooseAdapter {
             )
             .started_unattended(request.unattended)
             .with_visitor(request.from_visitor)
+            .with_unknown_follow_up(request.unknown_follow_up)
             .with_device_locked(request.device_locked)
             .with_device_place(request.device_place.clone()),
             cancel_token.clone(),
@@ -5208,6 +5209,7 @@ impl AgentPort for GooseAdapter {
             device_locked: false,
             unattended: false,
             from_visitor: false,
+            unknown_follow_up: false,
         };
 
         let shape = if voice_mode {
@@ -7316,6 +7318,7 @@ mod tests {
         assert!(visitor < allow_set && visitor < authority);
         assert!(at("self.permitted_groups(&turn_scope, request.from_visitor)") < visitor);
         assert!(at(".with_visitor(request.from_visitor)") > authority);
+        assert!(at(".with_unknown_follow_up(request.unknown_follow_up)") > authority);
         assert!(at(".with_device_locked(request.device_locked)") > authority);
         assert!(at(".with_device_place(request.device_place.clone())") > authority);
         assert!(at("prompt_builder::visitor_rule(request.unattended)") < allow_set);
@@ -10515,6 +10518,7 @@ mod tests {
             device_locked: false,
             unattended: false,
             from_visitor: false,
+            unknown_follow_up: false,
         };
 
         let mut stream = adapter.chat_stream(request).await.unwrap();

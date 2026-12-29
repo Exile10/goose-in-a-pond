@@ -92,6 +92,11 @@ pub struct AgentRequest {
     /// [`Schedule::by_unknown`]: crate::user_data::domain::schedule::Schedule::by_unknown
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_visitor: bool,
+    /// The turn goes on in a member's conversation in the room, in a voice Voice Match did not
+    /// recognise, where such a voice is nobody's. It keeps the member's reach, but anyone may have
+    /// said it, so it changes no setting of the home. Only the voice loop sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown_follow_up: bool,
 }
 
 /// What a turn from a locked phone tells the model ([`AgentRequest::device_locked`]): why it has
@@ -722,6 +727,7 @@ mod agent_request_scope_tests {
             device_locked: false,
             unattended: false,
             from_visitor: false,
+            unknown_follow_up: false,
         }
     }
 

@@ -2261,6 +2261,26 @@ pub(crate) mod private_reminder_tests {
         (server.with_turns(turns), lease)
     }
 
+    /// Only settings are refused to a voice nobody recognised in a member's conversation.
+    #[tokio::test]
+    async fn an_unknown_follow_up_still_sets_the_members_reminder() {
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        let grace = ProfileScope::Owner("grace".into());
+        let turns =
+            Arc::new(pond_core::shared::services::turn_authority::TurnAuthorityRegistry::new());
+        let turn = DelegationAuthority::for_turn("s", grace.clone(), ["giap-schedule__set_timer"])
+            .with_unknown_follow_up(true);
+        let _lease = turns.publish("engine-1", turn, Default::default());
+        let (server, stored) = server_on(&Arc::new(Stored::default()), Some(grace));
+        let server = server.with_turns(turns);
+
+        server.timer_result(&meta(), timer(false)).await.unwrap();
+
+        let set = stored.0.lock().unwrap()[0].clone();
+        assert_eq!(set.made_by.as_deref(), Some("grace"));
+        assert!(!set.by_unknown);
+    }
+
     /// Both what the model reads and what the card draws.
     fn all_of(result: &CallToolResult) -> String {
         serde_json::to_string(&result.content).unwrap()

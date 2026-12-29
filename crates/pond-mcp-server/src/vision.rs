@@ -1427,6 +1427,7 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use async_trait::async_trait;
+    use pond_core::user_data::domain::profile::ProfileScope;
     use pond_core::user_data::domain::sensor::CameraEvent;
 
     struct StubStorage(Vec<CameraEvent>);
@@ -1500,14 +1501,25 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_voice_changes_no_camera_setting() {
+        refuses_a_camera_setting(ProfileScope::Guest, false, "don't recognise who is asking").await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_follow_up_changes_no_camera_setting() {
+        let grace = ProfileScope::Owner("grace".into());
+        refuses_a_camera_setting(grace, true, "Say the wake word").await;
+    }
+
+    /// A change asked for in a turn of `scope` saves nothing and is answered with `why`.
+    async fn refuses_a_camera_setting(scope: ProfileScope, unknown_follow_up: bool, why: &str) {
         use pond_core::shared::domain::orchestration::DelegationAuthority;
         use pond_core::shared::services::turn_authority::TurnAuthorityRegistry;
-        use pond_core::user_data::domain::profile::ProfileScope;
         use rmcp::model::RequestId;
         let mut server = server(true).await;
         let turns = Arc::new(TurnAuthorityRegistry::new());
         let tools = ["giap-vision__configure_vision_bus"];
-        let turn = DelegationAuthority::for_turn("s", ProfileScope::Guest, tools);
+        let turn = DelegationAuthority::for_turn("s", scope, tools)
+            .with_unknown_follow_up(unknown_follow_up);
         let _lease = turns.publish("engine-1", turn, Default::default());
         server.asker.turns = Some(turns);
         let (_client, stream) = tokio::io::duplex(64);
@@ -1530,11 +1542,7 @@ mod tests {
             after.vision_event_cooldown_secs,
             before.vision_event_cooldown_secs
         );
-        assert!(
-            text_of(&answer).contains("don't recognise who is asking"),
-            "{}",
-            text_of(&answer)
-        );
+        assert!(text_of(&answer).contains(why), "{}", text_of(&answer));
     }
 
     #[tokio::test]

@@ -366,6 +366,7 @@ impl AgentScheduleExecutor {
             device_locked: false,
             unattended: true,
             from_visitor: reach.for_a_guest,
+            unknown_follow_up: false,
         };
 
         tracing::info!(
@@ -451,6 +452,7 @@ impl AgentScheduleExecutor {
                 device_locked: false,
                 unattended: true,
                 from_visitor: for_a_guest,
+                unknown_follow_up: false,
             })
             .await?;
         let delivery = match (self.member_notifier)() {

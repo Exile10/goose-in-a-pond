@@ -80,6 +80,38 @@ fn a_guests_task_holds_no_camera_event_and_no_sensor_history() {
     assert_eq!(tools_of(true), [false, false, true, true]);
 }
 
+/// A task keeps no mark of an unrecognised voice having asked for it, so no run of one may hold a
+/// tool that changes a setting, whatever its role asks for.
+#[test]
+fn no_run_of_a_task_can_change_a_setting_of_the_home() {
+    let groups = ["giap-device", "giap-vision", "giap-schedule"].map(str::to_string);
+    let role = AgentRole::new(
+        "tinkerer",
+        "change what you can",
+        groups.into_iter().collect(),
+        RolePersonalData::Inherit,
+        3,
+        0.3,
+    )
+    .unwrap();
+    let request = crate::shared::domain::orchestration::TaskRequest {
+        role: "tinkerer".to_string(),
+        instructions: "use the other speaker".to_string(),
+        inputs: serde_json::json!({}),
+        background: false,
+    };
+    let spec = long_task_authority("s1", ProfileScope::Owner("ada".to_string()), false)
+        .delegate(&role, request)
+        .unwrap();
+    for tool in [
+        "giap-device__set_audio_device",
+        "giap-vision__configure_vision_bus",
+        "giap-schedule__add_to_heartbeat",
+    ] {
+        assert!(!spec.grants_tool(tool), "{tool}");
+    }
+}
+
 #[test]
 fn a_new_task_is_planned_first() {
     let task = task_in(LongTaskState::Planning, None);

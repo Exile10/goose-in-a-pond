@@ -292,6 +292,7 @@ async fn run_utterance(session_id: &str, utterance: &str) -> ChainRun {
         device_locked: false,
         unattended: false,
         from_visitor: false,
+        unknown_follow_up: false,
     };
 
     let started = Instant::now();

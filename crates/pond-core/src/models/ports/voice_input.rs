@@ -53,6 +53,13 @@ pub trait VoiceInput: Send + Sync {
     fn take_heard_audio(&self) -> Option<HeardAudio> {
         None
     }
+
+    /// Whether the last `listen()` that returned something went on in a recognised speaker's
+    /// conversation, with no wake it was primed with, in a voice nobody recognised; handed over
+    /// once. `false` from an input that tells no voices apart.
+    fn take_unrecognised_follow_up(&self) -> bool {
+        false
+    }
 }
 
 /// Whether the active chat model hears a recording itself; asked as each voice turn starts, since

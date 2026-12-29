@@ -93,6 +93,7 @@ async fn a_chat_turn_over_an_unavailable_mesh_surfaces_a_clean_error() {
         device_locked: false,
         unattended: false,
         from_visitor: false,
+        unknown_follow_up: false,
     };
 
     let mut stream = adapter.chat_stream(request).await.unwrap();

@@ -567,6 +567,8 @@ pub struct DelegationAuthority {
     unattended: bool,
     /// The turn came from a visitor's device (`AgentRequest::from_visitor`).
     from_visitor: bool,
+    /// An unrecognised voice went on in a member's conversation (`AgentRequest::unknown_follow_up`).
+    unknown_follow_up: bool,
     /// The phone that sent the turn was locked (`AgentRequest::device_locked`).
     device_locked: bool,
     /// Where the phone that sent the turn is (`AgentRequest::device_place`).
@@ -589,6 +591,7 @@ impl DelegationAuthority {
             depth: DelegationDepth::ROOT,
             unattended: false,
             from_visitor: false,
+            unknown_follow_up: false,
             device_locked: false,
             device_place: None,
         }
@@ -616,6 +619,19 @@ impl DelegationAuthority {
     /// left behind. Never true of a voice in the room or the household's own schedules.
     pub fn from_visitor(&self) -> bool {
         self.from_visitor
+    }
+
+    /// Marks the turn as an unrecognised voice's in a member's conversation, for the tools that
+    /// change a setting of the home.
+    pub fn with_unknown_follow_up(mut self, unknown_follow_up: bool) -> Self {
+        self.unknown_follow_up = unknown_follow_up;
+        self
+    }
+
+    /// Whether an unrecognised voice went on in a member's conversation, or a helper such a turn
+    /// asked for is running.
+    pub fn unknown_follow_up(&self) -> bool {
+        self.unknown_follow_up
     }
 
     /// Marks the turn as sent from a locked phone, for the tool that says who is asking.
@@ -733,6 +749,7 @@ impl DelegationAuthority {
             persona: role.instructions.clone(),
             nudge: None,
             from_visitor: self.from_visitor,
+            unknown_follow_up: self.unknown_follow_up,
         })
     }
 }
@@ -848,6 +865,8 @@ pub struct TaskSpec {
     nudge: Option<ReportNudge>,
     /// The parent's: a visitor's helper is shown no more of the household than their own turn.
     from_visitor: bool,
+    /// The parent's: a helper changes no setting its own turn could not.
+    unknown_follow_up: bool,
 }
 
 /// One more turn for a child that stopped with turns left but never reported: in its own session
@@ -905,6 +924,12 @@ impl TaskSpec {
     /// Whether a visitor's turn asked for the run ([`DelegationAuthority::from_visitor`]).
     pub fn from_visitor(&self) -> bool {
         self.from_visitor
+    }
+
+    /// Whether an unrecognised follow-up asked for the run
+    /// ([`DelegationAuthority::unknown_follow_up`]).
+    pub fn unknown_follow_up(&self) -> bool {
+        self.unknown_follow_up
     }
 
     pub fn max_turns(&self) -> u32 {
@@ -1009,6 +1034,7 @@ impl TaskSpec {
             depth: self.depth,
             unattended: false,
             from_visitor: self.from_visitor,
+            unknown_follow_up: self.unknown_follow_up,
             device_locked: false,
             device_place: None,
         }
@@ -1204,6 +1230,19 @@ mod depth_tests {
             let spec = root.delegate(&role, request("researcher", "go")).unwrap();
             assert_eq!(spec.from_visitor(), from_visitor);
             assert_eq!(spec.child_authority("c").from_visitor(), from_visitor);
+        }
+    }
+
+    #[test]
+    fn an_unknown_follow_ups_child_is_one_too() {
+        let groups: BTreeSet<String> = ["giap-weather".to_string()].into_iter().collect();
+        let role = weather_role();
+        for unknown in [true, false] {
+            let root = DelegationAuthority::root("s1", ProfileScope::Household, groups.clone())
+                .with_unknown_follow_up(unknown);
+            let spec = root.delegate(&role, request("researcher", "go")).unwrap();
+            assert_eq!(spec.unknown_follow_up(), unknown);
+            assert_eq!(spec.child_authority("c").unknown_follow_up(), unknown);
         }
     }
 

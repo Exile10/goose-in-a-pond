@@ -84,7 +84,8 @@ margin.
 - After a recognised wake, a follow-up Voice Match hears as another enrolled member is ignored
   without being transcribed (`ear: a follow-up in another member's voice ignored`, with `who`).
   One it does not recognise continues the conversation, because a short follow-up is often too
-  little to recognise even the waker. An unrecognised wake keeps every follow-up.
+  little to recognise even the waker, but it changes no setting of the home (see "A voice it does not
+  recognise"). An unrecognised wake keeps every follow-up.
 - With anyone enrolled, `interrupts` reads `enrolled_or_wake`: an enrolled voice over the reply
   for about 300 ms, or the wake word. With nobody enrolled, the wake word only.
 
@@ -121,15 +122,33 @@ saves it. See [who made a schedule](architecture/scheduling.md#who-made-it-and-w
 Where schedules are off or not running, as in `pond-server chat --voice`, the model is told that they
 are out of reach (`UNKNOWN_SPEAKER_RULE`).
 
-**This is decided at the wake, not at each sentence.** After a member's recognised wake, a follow-up in
-a voice Goose does not recognise continues their conversation (see above), so it has all of that
-member's reach: it can change the microphone and speaker or the list Goose checks on its own, set their
-reminders, and set schedules recorded as theirs. Someone else in the room can use that until the
-conversation ends. Whether to close it is a decision still to be made: 4r of the
-[PAI-1 document](architecture/pai/01-identity-and-profile-boundaries.md).
+**A follow-up it does not recognise changes no setting either** (the owner's decision, 2026-12-29).
+After a member's recognised wake, a follow-up in a voice Goose does not recognise continues their
+conversation (see above), and is refused only what changes a setting: the cameras, the microphone or
+speaker, and the list Goose checks on its own. Goose says it did not recognise the voice that time, and to
+say the wake word and ask again, or use the app. The next follow-up it does recognise may change settings
+again.
+
+- Words said over a reply are judged the same way, because the loop goes on as the member who woke it. When
+  they hold the wake word in that member's recognised voice they are theirs, however little of the rest is
+  recognised. A wake word it does not recognise, or another member's, changes nothing here.
+- A helper such a turn starts is held to the same, and no run of a long task holds a tool that changes a
+  setting.
+- In a home of one nothing is refused: there an unrecognised wake already counts as that member.
+
+Its limits:
+
+- It will sometimes refuse the member themselves, since a short sentence is often too little to recognise.
+- Everything else is still the member's: their reminders, memories, schedules and devices. Someone else in
+  the room can use those until the conversation ends. That includes a task for Goose to do later, whose run
+  is not such a follow-up and may change a setting.
+
+The log line is `setting_refused` with `by = "unknown_follow_up"`; `voice_unknown_follow_up` marks each such
+turn. More in 4r of the [PAI-1 document](architecture/pai/01-identity-and-profile-boundaries.md).
 
 ## Not verified
 
 Everything here ran in Mac unit and route tests on 2026-11-02. No enrolment, recognised wake or
 same-voice follow-up has run on the Orin, and the enrolment ear's memory with a 12 s span is
-unmeasured.
+unmeasured. The refusal of settings to an unrecognised follow-up (2026-12-29) has Mac tests only. How
+often it refuses the member themselves is unmeasured.

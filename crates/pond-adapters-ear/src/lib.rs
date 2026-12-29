@@ -20,6 +20,7 @@ pub use pond_ear::score::{Policy, Print};
 pub use pond_ear::{Household, ModelFile};
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -171,6 +172,9 @@ pub struct EarRig {
     /// The recording behind what `listen` last returned, for a model that hears, and how many
     /// samples of it are speech.
     heard_audio: Mutex<Option<(Vec<f32>, usize)>>,
+    /// What `listen` last heard went on in the waker's conversation in a voice Voice Match did not
+    /// recognise.
+    unrecognised_follow_up: AtomicBool,
 }
 
 impl EarRig {
@@ -276,6 +280,7 @@ impl EarRig {
             waker: Mutex::new(None),
             spoken,
             heard_audio: Mutex::new(None),
+            unrecognised_follow_up: AtomicBool::new(false),
         }))
     }
 
@@ -564,7 +569,11 @@ impl StreamingWakeWordDetector for EarRig {
 impl VoiceInput for EarRig {
     async fn listen(&self) -> Result<Option<String>> {
         *self.heard_audio.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.unrecognised_follow_up.store(false, Ordering::SeqCst);
         let primed = self.primed.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Its wake said whose it is. A voice over a reply is primed too, but the loop keeps the
+        // waker it had, so that is judged as a follow-up is, unless the waker's own wake is in it.
+        let mut own_wake = matches!(&primed, Some(Primed::Woke(_) | Primed::Audio(_)));
         // A follow-up with no wake of its own: an identified waker's must be in their voice.
         let follow_up = primed.is_none();
         let mut from = ListenFrom::Now;
@@ -652,22 +661,32 @@ impl VoiceInput for EarRig {
         let listening_since = Instant::now();
         let mut wake_alone = 0;
         loop {
-            let (start, end, pcm, voiced, transcript, speaker) = match self.heard(from).await? {
-                Heard::Utterance {
-                    start,
-                    end,
-                    pcm,
-                    voiced,
-                    transcript,
-                    speaker,
-                } => (start, end, pcm, voiced, transcript, speaker),
-                Heard::Silence => return self.give_up("nothing_said", begun).await,
-                Heard::Ended => {
-                    log_path("listen_ended", 0);
-                    return Ok(Some(String::new()));
-                }
-            };
+            let (start, end, pcm, voiced, transcript, speaker, woken_by) =
+                match self.heard(from).await? {
+                    Heard::Utterance {
+                        start,
+                        end,
+                        pcm,
+                        voiced,
+                        transcript,
+                        speaker,
+                        woken_by,
+                    } => (start, end, pcm, voiced, transcript, speaker, woken_by),
+                    Heard::Silence => return self.give_up("nothing_said", begun).await,
+                    Heard::Ended => {
+                        log_path("listen_ended", 0);
+                        return Ok(Some(String::new()));
+                    }
+                };
             let waker = self.waker.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            // Kept for the rest of this listen: after the wake phrase alone, the request comes next.
+            own_wake |= woken_by.is_some() && woken_by == waker;
+            // Set by each recording, as the last one is the request: a noise before it is dropped,
+            // and a request that goes on is heard again from its start.
+            self.unrecognised_follow_up.store(
+                !own_wake && waker.is_some() && speaker.is_none(),
+                Ordering::SeqCst,
+            );
             // Only another enrolled member's voice ends it: a short follow-up is often too little
             // for Voice Match to recognise even the waker.
             if follow_up {
@@ -827,6 +846,10 @@ impl VoiceInput for EarRig {
             wav: pond_ear::wav::encode_wav16(&raised, reference::RATE),
             voiced_ms: Some((voiced * 1000 / reference::RATE as usize) as u32),
         })
+    }
+
+    fn take_unrecognised_follow_up(&self) -> bool {
+        self.unrecognised_follow_up.swap(false, Ordering::SeqCst)
     }
 }
 

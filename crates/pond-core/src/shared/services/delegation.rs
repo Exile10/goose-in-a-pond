@@ -141,6 +141,7 @@ mod tests {
             device_locked: false,
             unattended: false,
             from_visitor: false,
+            unknown_follow_up: false,
         }
     }
 

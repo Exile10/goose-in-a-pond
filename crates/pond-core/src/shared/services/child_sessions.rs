@@ -9,6 +9,7 @@ struct LiveChild {
     parent: String,
     scope: ProfileScope,
     from_visitor: bool,
+    unknown_follow_up: bool,
 }
 
 /// Live children, by child engine session id.
@@ -39,6 +40,7 @@ impl ChildSessionRegistry {
                     parent: parent.to_string(),
                     scope,
                     from_visitor: false,
+                    unknown_follow_up: false,
                 },
             );
         ChildSessionLease {
@@ -74,6 +76,16 @@ impl ChildSessionRegistry {
             .is_some_and(|live| live.from_visitor)
     }
 
+    /// Whether a live child works for an unrecognised voice's follow-up; `false` for anything that
+    /// is not one.
+    pub fn is_an_unknown_follow_ups(&self, child: &str) -> bool {
+        self.children
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(child)
+            .is_some_and(|live| live.unknown_follow_up)
+    }
+
     pub fn live_children(&self) -> usize {
         self.children
             .read()
@@ -92,13 +104,24 @@ impl ChildSessionLease {
     /// Marks the child as working for a visitor's turn (`DelegationAuthority::from_visitor`), so
     /// its tools withhold what the turn's own would.
     pub fn with_visitor(self, from_visitor: bool) -> Self {
+        self.mark(|live| live.from_visitor = from_visitor);
+        self
+    }
+
+    /// Marks the child as working for an unrecognised voice's follow-up
+    /// (`DelegationAuthority::unknown_follow_up`), so its tools change no setting either.
+    pub fn with_unknown_follow_up(self, unknown_follow_up: bool) -> Self {
+        self.mark(|live| live.unknown_follow_up = unknown_follow_up);
+        self
+    }
+
+    fn mark(&self, set: impl FnOnce(&mut LiveChild)) {
         if let Some(registry) = self.registry.upgrade() {
             let mut children = registry.children.write().unwrap_or_else(|e| e.into_inner());
             if let Some(live) = children.get_mut(&self.child) {
-                live.from_visitor = from_visitor;
+                set(live);
             }
         }
-        self
     }
 }
 
@@ -173,5 +196,18 @@ mod tests {
         assert!(!registry.is_a_visitors("unknown"));
         drop(visitors);
         assert!(!registry.is_a_visitors("visitors"));
+    }
+
+    #[test]
+    fn a_child_is_an_unknown_follow_ups_only_when_its_turn_was() {
+        let registry = Arc::new(ChildSessionRegistry::new());
+        let bind = |child| registry.bind(child, "root", ProfileScope::Owner("ada".into()));
+        let _hers = bind("hers").with_unknown_follow_up(false);
+        let unknown = bind("unknown").with_unknown_follow_up(true);
+        assert!(!registry.is_an_unknown_follow_ups("hers"));
+        assert!(registry.is_an_unknown_follow_ups("unknown"));
+        assert!(!registry.is_a_visitors("unknown"), "it is not a visitor's");
+        drop(unknown);
+        assert!(!registry.is_an_unknown_follow_ups("unknown"));
     }
 }

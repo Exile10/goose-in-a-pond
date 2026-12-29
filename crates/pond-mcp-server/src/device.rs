@@ -273,12 +273,17 @@ impl DeviceMcpServer {
                     .into(),
             );
         }
-        if let Some(why) = self
-            .asker
-            .why_not_a_setting(&ctx.meta, "set_audio_device")
-            .await
-        {
-            return text(why.into());
+        let said = params.0.device.as_deref().map(str::trim).unwrap_or("");
+        // Naming no device only lists them, which a follow-up nobody recognised may still ask.
+        let only_lists = said.is_empty() && self.asker.is_an_unknown_follow_up(&ctx.meta);
+        if !only_lists {
+            let refused = self
+                .asker
+                .why_not_a_setting(&ctx.meta, "set_audio_device")
+                .await;
+            if let Some(why) = refused {
+                return text(why.into());
+            }
         }
         let Some(control) = audio::audio_control() else {
             return text("This pond is not choosing its own speaker and microphone here.".into());
@@ -301,7 +306,6 @@ impl DeviceMcpServer {
             AudioDirection::Input => &before.input,
             AudioDirection::Output => &before.output,
         };
-        let said = params.0.device.as_deref().map(str::trim).unwrap_or("");
         if said.is_empty() {
             return text(audio::listing(choice));
         }
@@ -920,6 +924,24 @@ mod tests {
             assert!(!refused.contains("USB"), "{device:?}: {refused}");
         }
         assert!(settings.set.lock().unwrap().is_empty());
+        // Said in Grace's conversation in a voice nobody recognised.
+        let (follow_up, _her_turn) = {
+            use pond_core::shared::domain::orchestration::DelegationAuthority;
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let grace = ProfileScope::Owner("grace".into());
+            let turn = DelegationAuthority::for_turn("s", grace, ["giap-device__set_audio"])
+                .with_unknown_follow_up(true);
+            let lease = turns.publish("engine-1", turn, Default::default());
+            let server = server
+                .clone()
+                .with_registries(turns, Arc::new(ChildSessionRegistry::new()));
+            (server, lease)
+        };
+        let refused = in_a_turn(follow_up.clone(), Some("the USB speaker")).await;
+        assert!(refused.contains("Say the wake word"), "{refused}");
+        assert!(settings.set.lock().unwrap().is_empty());
+        let heard = in_a_turn(follow_up, None).await;
+        assert!(heard.contains("USB PnP Audio Device"), "{heard}");
         let mut a_members = server.clone();
         a_members.asker = crate::asker::fakes::asked_by(Role::Member).await;
         let heard = in_a_turn(a_members, None).await;

@@ -4596,6 +4596,7 @@ async fn drive_turn(
         device_locked: req.device_locked,
         unattended: false,
         from_visitor,
+        unknown_follow_up: false,
     };
 
     let mut turn = TurnAccumulator::new(if settings.show_thinking && !req.voice_mode {
@@ -15996,6 +15997,7 @@ async fn agent_chat_stream(
             device_locked,
             unattended: false,
             from_visitor,
+            unknown_follow_up: false,
         };
 
         let mut agent_stream = match agent.chat_stream(request).await {

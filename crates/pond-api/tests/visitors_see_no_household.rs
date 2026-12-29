@@ -1475,6 +1475,7 @@ async fn sent_as_visitor(
     let (status, answer) = home.send(Method::POST, uri, token, Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{token} {uri}: {answer}");
     let sent = agent.last_request().expect("the turn reached the engine");
+    assert!(!sent.unknown_follow_up, "a typed turn is no voice's: {uri}");
     sent.from_visitor
 }
 

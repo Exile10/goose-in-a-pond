@@ -50,6 +50,8 @@ pub(crate) enum Heard {
         transcript: Option<String>,
         /// The household member Voice Match heard, when anyone is enrolled.
         speaker: Option<String>,
+        /// Who Voice Match heard say the wake word in it, over a reply or as one ended.
+        woken_by: Option<String>,
     },
     Silence,
     /// The listen is over whatever was said: the ear is paused, or the wake word opened a request
@@ -204,6 +206,8 @@ pub(crate) struct WorkerState {
     stash: Option<(usize, Heard)>,
     turn_start: usize,
     last_interrupt: Option<(Instant, usize)>,
+    /// The last wake: the sample its phrase began at, and who Voice Match heard say it.
+    last_wake: Option<(usize, Option<String>)>,
     last_audio: Instant,
     /// When the last push ended, and the parts' clock after it.
     last_push: (Instant, usize),
@@ -238,6 +242,7 @@ impl WorkerState {
             stash: None,
             turn_start: 0,
             last_interrupt: None,
+            last_wake: None,
             last_audio: now,
             last_push: (now, 0),
             dropped: 0,
@@ -371,6 +376,7 @@ impl Worker {
         }
         match event {
             Event::Wake { start, who, .. } => {
+                self.state.last_wake = Some((start, who.clone()));
                 let speaker = speaker_named(self.hearing.household(), who);
                 self.cue();
                 self.state.turn_start = start;
@@ -388,6 +394,7 @@ impl Worker {
                 let mut pcm = Vec::new();
                 self.hearing.audio(start, end, &mut pcm);
                 let speaker = self.speaker_of(start, end);
+                let woken_by = self.woken_by(start, end);
                 self.heard(Heard::Utterance {
                     start,
                     end,
@@ -395,6 +402,7 @@ impl Worker {
                     voiced,
                     transcript: None,
                     speaker,
+                    woken_by,
                 });
             }
             Event::Silence { .. } => self.heard(Heard::Silence),
@@ -432,6 +440,7 @@ impl Worker {
                             voiced,
                             transcript: None,
                             speaker,
+                            woken_by: None,
                         },
                     ));
                 }
@@ -453,6 +462,13 @@ impl Worker {
             return None;
         }
         self.hearing.identify(start, end)
+    }
+
+    /// Who said the last wake, when it falls in this span: the phrase is matched on its own, so it
+    /// can be placed when the whole is not.
+    fn woken_by(&self, start: usize, end: usize) -> Option<String> {
+        let (at, who) = self.state.last_wake.as_ref()?;
+        who.clone().filter(|_| (start..end).contains(at))
     }
 
     fn cue(&mut self) {
@@ -759,6 +775,7 @@ impl Worker {
                 self.hold_until_the_turn();
                 self.state.quiet_listening = false;
                 if woke.cut {
+                    self.state.last_wake = Some((woke.start, who));
                     // The rest of the request is still being said: endpoint it whole from the wake.
                     self.state.stash = None;
                     let now = self.hearing.samples();
@@ -784,7 +801,8 @@ impl Worker {
                                 pcm: woke.pcm,
                                 voiced: woke.voiced,
                                 transcript: woke.transcript,
-                                speaker: who,
+                                speaker: who.clone(),
+                                woken_by: who,
                             },
                         ));
                         self.interrupt(start, InterruptReason::WakeWord);

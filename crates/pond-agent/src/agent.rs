@@ -731,6 +731,7 @@ mod tests {
                 device_locked: false,
                 unattended: false,
                 from_visitor: false,
+                unknown_follow_up: false,
             })
             .await
             .unwrap();
@@ -762,6 +763,7 @@ mod tests {
                 device_locked: false,
                 unattended: false,
                 from_visitor: false,
+                unknown_follow_up: false,
             })
             .await
             .unwrap();
@@ -851,6 +853,7 @@ mod tests {
             device_locked: false,
             unattended: false,
             from_visitor: false,
+            unknown_follow_up: false,
         };
         let prompt = agent
             .build_system_prompt(&Settings::default(), &request)

@@ -1184,6 +1184,7 @@ impl ChatService {
             device_locked: self.device_locked,
             unattended: false,
             from_visitor: self.from_visitor,
+            unknown_follow_up: false,
         };
         let response_text = self.agent.chat(request).await?.text;
 
@@ -1635,7 +1636,7 @@ impl ChatService {
     ) -> Result<TurnOutcome> {
         // Held to the end, so nothing ends this reply early.
         let (_end, ended) = tokio::sync::oneshot::channel();
-        self.stream_response_heard(message, Vec::new(), fired_at, ended)
+        self.stream_response_heard(message, Vec::new(), false, fired_at, ended)
             .await
     }
 
@@ -1644,27 +1645,41 @@ impl ChatService {
         &self,
         message: String,
         audio: Vec<crate::models::domain::message::AudioAttachment>,
+        unrecognised_follow_up: bool,
         fired_at: std::time::Instant,
     ) -> RunningReply {
         let (end, ended) = tokio::sync::oneshot::channel();
         let svc = self.clone();
         let handle = tokio::spawn(async move {
-            svc.stream_response_heard(message, audio, fired_at, ended)
+            svc.stream_response_heard(message, audio, unrecognised_follow_up, fired_at, ended)
                 .await
         });
         RunningReply { handle, end }
     }
 
-    /// [`Self::stream_response_inner`] with the turn's recording for a model that hears it.
+    /// [`Self::stream_response_inner`] with the turn's recording for a model that hears it, and
+    /// whether it went on in the waker's conversation in a voice nobody recognised.
     async fn stream_response_heard(
         &self,
         message: String,
         audio: Vec<crate::models::domain::message::AudioAttachment>,
+        unrecognised_follow_up: bool,
         fired_at: std::time::Instant,
         mut ended: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<TurnOutcome> {
         self.ensure_session().await;
         let (profile_scope, profile_context) = self.turn_speaker().await;
+        // Where an unrecognised wake counts as the member, saying it again would allow the change,
+        // so refusing it here would protect nothing.
+        let unknown_follow_up =
+            unrecognised_follow_up && self.unrecognised_turn_scope().await.excludes_everything();
+        if unknown_follow_up {
+            tracing::info!(
+                target: "giap::trace",
+                kind = "voice_unknown_follow_up",
+                "an unrecognised follow-up goes on as the waker's and changes no setting"
+            );
+        }
         // Only the voice loop reaches this, hence `voice_mode: true` (TTS-friendly prompt).
         let request = AgentRequest {
             // A heard turn's words are the recording; Whisper's guess at them stays out of the turn.
@@ -1692,6 +1707,7 @@ impl ChatService {
             unattended: false,
             // Spoken in the room: no device sent it.
             from_visitor: false,
+            unknown_follow_up,
         };
 
         // Clear interrupts once per turn, not per sentence, so a barge-in stops the whole reply.
@@ -2307,8 +2323,12 @@ impl ChatService {
                             if !text.is_empty() && !is_dismissal_or_exit_phrase(&text) =>
                         {
                             // Non-persisting: a wrong provisional transcript leaves no turn.
-                            let reply =
-                                self.start_reply(text.clone(), Vec::new(), std::time::Instant::now());
+                            let reply = self.start_reply(
+                                text.clone(),
+                                Vec::new(),
+                                false,
+                                std::time::Instant::now(),
+                            );
                             speculative.job = Some((text, reply));
                         }
                         // Empty / dismissal / exit — let run_loop handle it normally.
@@ -2580,11 +2600,15 @@ impl ChatService {
             }
 
             let unworded = input == UNWORDED_SPEECH;
+            let unrecognised_follow_up = self.voice_input.take_unrecognised_follow_up();
 
             // ── Phantom-turn gate ───────────────────────────────────────────
-            // Reuse the speculative job only if its transcript matches: one persisted turn each.
+            // Reuse the speculative job only if its transcript matches: one persisted turn each. It
+            // was begun as the waker's own, so never for a voice nobody recognised.
             let reusable_speculative = match speculative {
-                Some((spec_transcript, reply)) if spec_transcript == input && !unworded => {
+                Some((spec_transcript, reply))
+                    if spec_transcript == input && !unworded && !unrecognised_follow_up =>
+                {
                     Some(reply)
                 }
                 Some((_, reply)) => {
@@ -2648,7 +2672,12 @@ impl ChatService {
             let mut request = self.keep_request(&input, recording).await;
 
             let mut reply = reusable_speculative.unwrap_or_else(|| {
-                self.start_reply(input.clone(), audio, std::time::Instant::now())
+                self.start_reply(
+                    input.clone(),
+                    audio,
+                    unrecognised_follow_up,
+                    std::time::Instant::now(),
+                )
             });
 
             // ── InstantActivation race guard ─────────────────────────────────
@@ -5812,6 +5841,72 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, WorkflowEvent::Ready { session_id } if *session_id == moved)));
+    }
+
+    /// Hears each scripted line, and whether its voice was one nobody recognised.
+    struct FollowUps {
+        lines: std::sync::Mutex<std::collections::VecDeque<(&'static str, bool)>>,
+        unrecognised: std::sync::Mutex<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl VoiceInput for FollowUps {
+        async fn listen(&self) -> Result<Option<String>> {
+            let next = self.lines.lock().unwrap().pop_front();
+            *self.unrecognised.lock().unwrap() = next.is_some_and(|(_, unknown)| unknown);
+            Ok(next.map(|(line, _)| line.to_string()))
+        }
+
+        fn take_unrecognised_follow_up(&self) -> bool {
+            std::mem::take(&mut *self.unrecognised.lock().unwrap())
+        }
+    }
+
+    /// In a home of one an unrecognised wake is that member's, so refusing would protect nothing.
+    #[tokio::test]
+    async fn an_unrecognised_follow_up_is_marked_only_where_such_a_voice_is_nobodys() {
+        for (living_here, marked) in [(2, true), (1, false)] {
+            let agent = Arc::new(AsksAgain::default());
+            let context: SpeakerContext =
+                Arc::new(|_: String| Box::pin(async { None::<crate::prompts::ProfileContext> }));
+            let input = FollowUps {
+                lines: std::sync::Mutex::new(
+                    [
+                        ("what is the weather", false),
+                        ("use the kitchen speaker", true),
+                        ("use the hall speaker", false),
+                    ]
+                    .into(),
+                ),
+                unrecognised: std::sync::Mutex::new(false),
+            };
+            let svc = ChatService::new(
+                agent.clone(),
+                "room".into(),
+                Arc::new(InMemorySessionStorage::new()),
+            )
+            .with_voice_input(Arc::new(input))
+            .with_voice_output(Arc::new(CapturingSpeak::default()))
+            .with_wake_word_detector(Arc::new(WakesInTurn(std::sync::Mutex::new(
+                [Some(VoiceSpeaker {
+                    profile_id: "grace".into(),
+                    name: "Grace".into(),
+                })]
+                .into(),
+            ))))
+            .with_session_on_first_turn()
+            .with_voice_identity(context)
+            .with_unrecognised_scope(unrecognised_voice_scope(Some(members(living_here).await)));
+
+            run_bounded(&svc).await.unwrap();
+
+            let requests = agent.requests.lock().unwrap();
+            let marks: Vec<bool> = requests.iter().map(|r| r.unknown_follow_up).collect();
+            assert_eq!(marks, [false, marked, false], "{living_here} living here");
+            for request in requests.iter() {
+                assert_eq!(request.profile_scope, ProfileScope::Owner("grace".into()));
+            }
+        }
     }
 
     /// Another writer holds the database until Goose speaks, so nothing written before then lands:

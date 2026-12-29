@@ -1563,7 +1563,7 @@ fn the_turn_authority_is_built_from_the_published_allow_set() {
          a Guest turn would hand a subagent the personal-data groups it was denied"
     );
 
-    let call = &code[publish_authority..(publish_authority + 700).min(code.len())];
+    let call = &code[publish_authority..(publish_authority + 800).min(code.len())];
     assert!(
         call.contains("turn_scope.clone()"),
         "the child's profile scope no longer comes from the turn's resolved scope"

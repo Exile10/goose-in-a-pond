@@ -2151,6 +2151,44 @@ pub(crate) mod tests {
         );
     }
 
+    /// Only settings are refused to a voice nobody recognised in a member's conversation.
+    #[tokio::test]
+    async fn an_unknown_follow_up_still_switches_the_members_devices() {
+        use pond_core::shared::domain::orchestration::DelegationAuthority;
+        use pond_core::user_data::mocks::mock_device_control::RecordingDeviceControl;
+
+        let control = Arc::new(RecordingDeviceControl::default());
+        let turns = Arc::new(TurnAuthorityRegistry::new());
+        let server = unrestricted_server(
+            control.clone(),
+            Arc::new(OneDevice(device("lamp-1", "Lamp", "light"))),
+        )
+        .with_registries(turns.clone(), Arc::new(ChildSessionRegistry::new()));
+        let grace = ProfileScope::Owner("grace".into());
+        let tools = ["giap-device-control__set_device_state"];
+        let turn =
+            DelegationAuthority::for_turn("s", grace.clone(), tools).with_unknown_follow_up(true);
+        let _lease = turns.publish("engine-grace", turn, Default::default());
+        server
+            .run_set_device_state(
+                &meta_for("engine-grace"),
+                &grace,
+                Some(Role::Member),
+                &UnlockCaller::Unattended,
+                SetDeviceStateParams {
+                    device_id: "lamp-1".into(),
+                    power: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            control.last_call().as_deref(),
+            Some("set_power(lamp-1, on=true)")
+        );
+    }
+
     #[tokio::test]
     async fn a_guest_may_use_a_device_in_a_granted_room() {
         let server = server_with_lamp(&["room-1"]);

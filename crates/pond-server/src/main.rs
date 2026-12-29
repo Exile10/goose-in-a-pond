@@ -11501,6 +11501,7 @@ async fn run_agent_cmd(action: AgentAction) -> Result<()> {
                 device_locked: false,
                 unattended: false,
                 from_visitor: false,
+                unknown_follow_up: false,
             };
             stream_agent_response(&agent, request).await?;
         }
@@ -11587,6 +11588,7 @@ async fn run_agent_cmd(action: AgentAction) -> Result<()> {
                     device_locked: false,
                     unattended: false,
                     from_visitor: false,
+                    unknown_follow_up: false,
                 };
                 if let Err(e) = stream_agent_response(&agent, request).await {
                     eprintln!("\n  error: {e}");

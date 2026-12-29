@@ -745,8 +745,11 @@ fn enrolled(ids: &[&str]) -> Household {
 }
 
 /// A wake recognised as `waker` (or nobody), then one follow-up heard as `voice`: what the follow-up
-/// listen returns.
-async fn follow_up_after(waker: Option<&str>, voice: Option<&str>) -> (Option<String>, usize) {
+/// listen returns, how much was transcribed, and whether it is marked as an unrecognised voice's.
+async fn follow_up_after(
+    waker: Option<&str>,
+    voice: Option<&str>,
+) -> (Option<String>, usize, bool) {
     let says = Says::new(&["Goose, what's the weather?", "and tomorrow"]);
     let (rig, ctl) = rig_for(WakeMode::Segments, says.clone(), "goose").await;
     rig.set_household(enrolled(&["amina", "zawadi"]));
@@ -766,6 +769,7 @@ async fn follow_up_after(waker: Option<&str>, voice: Option<&str>) -> (Option<St
     rig.prime_with_captured(activation.captured_audio.unwrap());
     let heard = bounded("the request", rig.listen()).await.unwrap();
     assert_eq!(heard.as_deref(), Some("what's the weather?"));
+    assert!(!rig.take_unrecognised_follow_up(), "it had its own wake");
 
     *ctl.voice.lock().unwrap() = voice.map(str::to_string);
     let listening = tokio::spawn({
@@ -776,7 +780,7 @@ async fn follow_up_after(waker: Option<&str>, voice: Option<&str>) -> (Option<St
         .await;
     ctl.emit(utterance(ctl.at() - S, ctl.at()));
     let heard = bounded("the follow-up", listening).await.unwrap().unwrap();
-    (heard, says.calls())
+    (heard, says.calls(), rig.take_unrecognised_follow_up())
 }
 
 /// While a member teaches the pond their voice, every sentence starts with the wake phrase.
@@ -822,7 +826,8 @@ async fn a_paused_ear_hears_no_wake_and_ends_a_waiting_follow_up() {
 
 #[tokio::test]
 async fn the_wakers_own_voice_continues_the_conversation() {
-    let (heard, calls) = follow_up_after(Some("amina"), Some("amina")).await;
+    let (heard, calls, unrecognised) = follow_up_after(Some("amina"), Some("amina")).await;
+    assert!(!unrecognised);
     assert_eq!(heard.as_deref(), Some("and tomorrow"));
     assert_eq!(calls, 2);
 }
@@ -830,21 +835,24 @@ async fn the_wakers_own_voice_continues_the_conversation() {
 /// A short follow-up is often too little for Voice Match to recognise even the waker.
 #[tokio::test]
 async fn a_follow_up_voice_match_does_not_recognise_continues_the_conversation() {
-    let (heard, calls) = follow_up_after(Some("amina"), None).await;
+    let (heard, calls, unrecognised) = follow_up_after(Some("amina"), None).await;
+    assert!(unrecognised);
     assert_eq!(heard.as_deref(), Some("and tomorrow"));
     assert_eq!(calls, 2);
 }
 
 #[tokio::test]
 async fn another_members_voice_is_no_follow_up_and_is_never_transcribed() {
-    let (heard, calls) = follow_up_after(Some("amina"), Some("zawadi")).await;
+    let (heard, calls, unrecognised) = follow_up_after(Some("amina"), Some("zawadi")).await;
+    assert!(!unrecognised);
     assert_eq!(heard.as_deref(), Some(""));
     assert_eq!(calls, 1, "Zawadi's words were never transcribed");
 }
 
 #[tokio::test]
 async fn a_wake_nobody_was_recognised_for_keeps_every_follow_up() {
-    let (heard, calls) = follow_up_after(None, Some("zawadi")).await;
+    let (heard, calls, unrecognised) = follow_up_after(None, Some("zawadi")).await;
+    assert!(!unrecognised, "no member's conversation to go on in");
     assert_eq!(heard.as_deref(), Some("and tomorrow"));
     assert_eq!(calls, 2);
 }
@@ -1447,6 +1455,267 @@ async fn the_wake_word_in_a_follow_up_opens_a_request_of_its_own() {
     let heard = bounded("his request", listening(&rig)).await.unwrap();
     assert_eq!(heard.unwrap().as_deref(), Some(UNWORDED_SPEECH));
     assert_eq!(recorded(&rig), S);
+}
+
+/// Grace's own "hey goose", with `voiced` samples of speech after it, and the listen it opened.
+async fn woken_by_grace(
+    rig: &Arc<EarRig>,
+    ctl: &Ctl,
+    voiced: usize,
+) -> (tokio::task::JoinHandle<Result<Option<String>>>, usize) {
+    rig.set_household(enrolled(&["grace", "halima"]));
+    let waiting = tokio::spawn({
+        let rig = rig.clone();
+        async move { rig.wait_for_activation_with_audio().await }
+    });
+    let at = ctl.at();
+    ctl.emit(Event::Wake {
+        t: 0.0,
+        p: 0.99,
+        start: at - S,
+        end: at - S / 2,
+        who: Some("grace".into()),
+        score: 0.9,
+    });
+    ctl.emit(spoken(at - S, at, voiced));
+    let activation = bounded("her wake", waiting).await.unwrap().unwrap();
+    assert_eq!(
+        activation.speaker.map(|s| s.profile_id).as_deref(),
+        Some("grace")
+    );
+    rig.prime_with_captured(activation.captured_audio.unwrap());
+    (listening(rig), at - S)
+}
+
+/// Each recording is judged by its own voice, and the last is the request.
+#[tokio::test]
+async fn a_noise_before_a_follow_up_does_not_say_whose_voice_it_is() {
+    for (noise, words, unrecognised) in [(None, Some("amina"), false), (Some("amina"), None, true)]
+    {
+        let says = Says::new(&["Goose, what's the weather?", "Thank you.", "and tomorrow?"]);
+        let (rig, ctl) = rig_for(WakeMode::Segments, says, "goose").await;
+        rig.set_household(enrolled(&["amina", "zawadi"]));
+        let speaks = |who: Option<&str>| *ctl.voice.lock().unwrap() = who.map(str::to_string);
+        speaks(Some("amina"));
+        let waiting = tokio::spawn({
+            let rig = rig.clone();
+            async move { rig.wait_for_activation_with_audio().await }
+        });
+        let at = ctl.at();
+        ctl.emit(segment(at - S, at));
+        let activation = bounded("the wake", waiting).await.unwrap().unwrap();
+        rig.prime_with_captured(activation.captured_audio.unwrap());
+        bounded("the request", rig.listen()).await.unwrap();
+
+        let follow_up = listening(&rig);
+        for (nth, who) in [(1, noise), (2, words)] {
+            ctl.until("the next listen", |l, _| l.listens.len() == nth)
+                .await;
+            speaks(who);
+            ctl.emit(utterance(ctl.at() - S / 10, ctl.at()));
+        }
+        let heard = bounded("the follow-up", follow_up).await.unwrap().unwrap();
+        assert_eq!(heard.as_deref(), Some("and tomorrow?"));
+        assert_eq!(rig.take_unrecognised_follow_up(), unrecognised, "{noise:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unrecognised_recording_is_marked_and_the_mark_reaches_no_later_listen() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let (request, _) = woken_by_grace(&rig, &ctl, S / 2).await;
+    bounded("her request", request).await.unwrap().unwrap();
+    assert!(!rig.take_unrecognised_follow_up());
+
+    let mut listens = 0;
+    for taken in [true, false] {
+        let follow_up = listening(&rig);
+        listens += 1;
+        ctl.until("the follow-up listen", |l, _| l.listens.len() == listens)
+            .await;
+        let at = ctl.at();
+        ctl.emit(spoken(at - S, at, S / 2));
+        let heard = bounded("the follow-up", follow_up).await.unwrap().unwrap();
+        assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+        if taken {
+            assert!(rig.take_unrecognised_follow_up());
+            assert!(!rig.take_unrecognised_follow_up(), "handed over once");
+        }
+    }
+
+    // The last mark was never taken, and the next request has a wake of its own.
+    let (request, _) = woken_by_grace(&rig, &ctl, S / 2).await;
+    bounded("her next request", request).await.unwrap().unwrap();
+    assert!(!rig.take_unrecognised_follow_up());
+}
+
+/// Her wake said whose the request is, however little of the rest Voice Match can place.
+#[tokio::test]
+async fn a_request_that_follows_its_own_wake_is_never_marked() {
+    let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+    let (listen, start) = woken_by_grace(&rig, &ctl, 0).await;
+    ctl.until("the ear to go on listening", |l, _| l.listens == [start])
+        .await;
+    ctl.emit(spoken(start, ctl.at(), S / 2));
+    let heard = bounded("the request", listen).await.unwrap().unwrap();
+    assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+    assert!(!rig.take_unrecognised_follow_up());
+}
+
+/// The loop keeps the waker it had, so words with no wake over the reply are judged as a follow-up
+/// is.
+#[tokio::test]
+async fn words_over_a_reply_are_marked_when_their_voice_is_not_recognised() {
+    for (voice, unrecognised) in [(None, true), (Some("grace"), false)] {
+        let (rig, ctl) = hearing_rig(WakeMode::HeyGoose, &[]).await;
+        let (request, _) = woken_by_grace(&rig, &ctl, S / 2).await;
+        bounded("her request", request).await.unwrap().unwrap();
+        let hook = rig.state_hook();
+        hook(WorkflowState::Thinking);
+        hook(WorkflowState::Speak);
+        ctl.until("Speak", |l, _| l.states.last() == Some(&State::Speak))
+            .await;
+        let watch = tokio::spawn({
+            let rig = rig.clone();
+            async move { rig.wait_for_interrupt().await }
+        });
+        let at = ctl.at();
+        let onset = at - 4_800;
+        ctl.emit(barge(onset, at, Some("grace")));
+        let interrupt = bounded("the interrupt", watch).await.unwrap();
+        rig.prime_with_onset(interrupt.onset);
+        *ctl.voice.lock().unwrap() = voice.map(str::to_string);
+        let listen = listening(&rig);
+        ctl.until("the listen from the onset", |l, _| l.listens == [onset])
+            .await;
+        ctl.emit(spoken(onset, ctl.at(), S / 2));
+        let heard = bounded("what was said", listen).await.unwrap().unwrap();
+        assert_eq!(heard.as_deref(), Some(UNWORDED_SPEECH));
+        assert_eq!(rig.take_unrecognised_follow_up(), unrecognised, "{voice:?}");
+    }
+}
+
+/// She may do as the refusal says before it has finished saying it. Nobody else's wake is hers.
+#[tokio::test]
+async fn a_wake_over_a_reply_is_the_wakers_only_when_the_waker_said_it() {
+    for (who, bare, unrecognised) in [
+        (Some("grace"), false, false),
+        (Some("grace"), true, false),
+        (None, false, true),
+        (Some("halima"), false, true),
+    ] {
+        let mut lines = vec!["Hey goose, what's the weather?"];
+        match bare {
+            true => lines.extend(["Hey goose.", "use the kitchen speaker"]),
+            false => lines.push("Hey goose, use the kitchen speaker"),
+        }
+        lines.push("and louder");
+        let (rig, ctl) = rig(WakeMode::HeyGoose, Says::new(&lines)).await;
+        let (request, _) = woken_by_grace(&rig, &ctl, S / 2).await;
+        bounded("her request", request).await.unwrap().unwrap();
+        let hook = rig.state_hook();
+        hook(WorkflowState::Thinking);
+        hook(WorkflowState::Speak);
+        ctl.until("Speak", |l, _| l.states.last() == Some(&State::Speak))
+            .await;
+        let watch = tokio::spawn({
+            let rig = rig.clone();
+            async move { rig.wait_for_interrupt().await }
+        });
+        let at = ctl.at();
+        ctl.emit(Event::Wake {
+            t: 0.0,
+            p: 0.99,
+            start: at - S,
+            end: at - S / 2,
+            who: who.map(str::to_string),
+            score: 0.9,
+        });
+        let interrupt = bounded("the interrupt", watch).await.unwrap();
+        hook(WorkflowState::Listen);
+        rig.prime_with_onset(interrupt.onset);
+        let listen = listening(&rig);
+        ctl.emit(utterance(at - S, at));
+        if bare {
+            ctl.until("the listen after the phrase", |l, _| l.listens == [at])
+                .await;
+            ctl.emit(utterance(at, ctl.at()));
+        }
+        let heard = bounded("what was said", listen).await.unwrap().unwrap();
+        assert_eq!(heard.as_deref(), Some("use the kitchen speaker"));
+        assert_eq!(
+            rig.take_unrecognised_follow_up(),
+            unrecognised,
+            "{who:?} {bare}"
+        );
+
+        // The wake was for that request, not for the next.
+        let listens = ctl.listens().len();
+        let follow_up = listening(&rig);
+        ctl.until("the follow-up listen", |l, _| l.listens.len() > listens)
+            .await;
+        let from = ctl.at();
+        ctl.until("more audio", |_, now| now > from).await;
+        ctl.emit(utterance(from, ctl.at()));
+        let heard = bounded("the follow-up", follow_up).await.unwrap().unwrap();
+        assert_eq!(heard.as_deref(), Some("and louder"));
+        assert!(rig.take_unrecognised_follow_up(), "{who:?} {bare}");
+    }
+}
+
+/// A custom phrase is found in a segment: the whole request, the phrase alone, or a request the
+/// segment's cap cut.
+#[tokio::test]
+async fn a_custom_wake_over_a_reply_is_the_wakers_only_when_the_waker_said_it() {
+    const WHOLE: &str = "Hey goose, stop the music";
+    for (opening, cut, who, unrecognised) in [
+        (WHOLE, false, None, true),
+        ("Hey goose.", false, Some("grace"), false),
+        ("Hey goose.", false, None, true),
+        (WHOLE, true, Some("grace"), false),
+        (WHOLE, true, None, true),
+    ] {
+        let rest = if cut { WHOLE } else { "stop the music" };
+        let (rig, ctl) = rig(WakeMode::Segments, Says::new(&[opening, rest])).await;
+        rig.set_household(enrolled(&["grace", "halima"]));
+        *rig.waker.lock().unwrap() = Some("grace".into());
+        let hook = rig.state_hook();
+        hook(WorkflowState::Thinking);
+        hook(WorkflowState::Speak);
+        ctl.until("Speak", |l, _| l.states.last() == Some(&State::Speak))
+            .await;
+        let watch = tokio::spawn({
+            let rig = rig.clone();
+            async move { rig.wait_for_interrupt().await }
+        });
+        *ctl.voice.lock().unwrap() = who.map(str::to_string);
+        let at = ctl.at();
+        ctl.emit(Event::Segment {
+            t: 0.0,
+            start: at - S,
+            end: at,
+            voiced: S,
+            cut,
+        });
+        let interrupt = bounded("the interrupt", watch).await.unwrap();
+        *ctl.voice.lock().unwrap() = None;
+        hook(WorkflowState::Listen);
+        rig.prime_with_onset(interrupt.onset);
+        let listen = listening(&rig);
+        if cut || opening != WHOLE {
+            ctl.until("the listen for the rest", |l, _| l.listens.len() == 1)
+                .await;
+            let start = if cut { at - S } else { at };
+            ctl.emit(utterance(start, ctl.at()));
+        }
+        let heard = bounded("the request", listen).await.unwrap().unwrap();
+        assert_eq!(heard.as_deref(), Some("stop the music"));
+        assert_eq!(
+            rig.take_unrecognised_follow_up(),
+            unrecognised,
+            "{opening} {cut} {who:?}"
+        );
+    }
 }
 
 /// With no wake word to wait for, nobody would collect the wake: it stays part of the listen.

@@ -114,6 +114,19 @@ pub(crate) fn turn_is_an_unknown_voices(
     })
 }
 
+/// Whether an unrecognised voice went on in a member's conversation to ask for the live turn behind
+/// this call, or this is a helper such a turn asked for.
+pub(crate) fn turn_is_an_unknown_follow_up(
+    meta: &RequestMetaObject,
+    turns: Option<Arc<TurnAuthorityRegistry>>,
+) -> bool {
+    match live_authority(meta, turns) {
+        Some(turn) => turn.unknown_follow_up(),
+        None => session_from_meta(meta)
+            .is_some_and(|helper| process_child_sessions().is_an_unknown_follow_ups(&helper)),
+    }
+}
+
 /// Whether the live turn behind this call is the whole household's, as in a home of one or one
 /// with no members yet. A call with no live turn is not.
 pub(crate) fn turn_is_the_households(
@@ -460,6 +473,26 @@ mod tests {
                 from_visitor,
                 "{helper}"
             );
+        }
+    }
+
+    #[test]
+    fn an_unknown_follow_up_and_its_helper_are_known_as_one() {
+        let grace = || ProfileScope::Owner("grace".into());
+        for unknown in [true, false] {
+            let turns = Arc::new(TurnAuthorityRegistry::new());
+            let turn = DelegationAuthority::for_turn("s", grace(), ["giap-device__x"])
+                .with_unknown_follow_up(unknown);
+            let _lease = turns.publish("engine-1", turn, Default::default());
+            let helper = format!("engine-grace-help-{unknown}");
+            let _bound = process_child_sessions()
+                .bind(&helper, "root", grace())
+                .with_unknown_follow_up(unknown);
+            for meta in [fakes::meta(), meta_with(SESSION_ID_META_KEY, &helper)] {
+                let read = turn_is_an_unknown_follow_up(&meta, Some(turns.clone()));
+                assert_eq!(read, unknown, "{meta:?}");
+                assert!(!turn_is_an_unknown_voices(&meta, Some(turns.clone())));
+            }
         }
     }
 
